@@ -10,6 +10,8 @@ DeepSeek Harness Web 上的 [Agent Client Protocol](https://agentclientprotocol.
 
 已在 dsh `0.2.2-rc.5` 上测试。
 
+![在 DSH Web 会话中使用 Codex 预设](screenshots/acp-codex.png)
+
 ## 前提
 
 先在终端里用官方 CLI 登录一次。会话需要工作区目录。

@@ -10,6 +10,8 @@ An [Agent Client Protocol](https://agentclientprotocol.com) (ACP) client for Dee
 
 Tested with dsh `0.2.2-rc.5`.
 
+![Codex preset in a DSH Web session](screenshots/acp-codex.png)
+
 ## Prerequisites
 
 Sign in once in a terminal with the agent's official CLI. Sessions need a workspace directory.
