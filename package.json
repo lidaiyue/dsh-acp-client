@@ -1,0 +1,77 @@
+{
+  "name": "dsh-acp-client",
+  "version": "0.3.0",
+  "description": "Use official ACP agents (CodeBuddy, Claude, Codex, Grok, and Antigravity) from the DSH Agent preset picker and main conversation.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
+    }
+  },
+  "license": "MIT",
+  "author": "lidaiyue",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lidaiyue/dsh-acp-client.git"
+  },
+  "homepage": "https://github.com/lidaiyue/dsh-acp-client#readme",
+  "bugs": {
+    "url": "https://github.com/lidaiyue/dsh-acp-client/issues"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "acp",
+    "codebuddy",
+    "agent-client-protocol",
+    "claude",
+    "codex",
+    "grok",
+    "antigravity"
+  ],
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "^0.1.5-rc.2 || ^0.2.0-rc.1",
+    "react": "^18.2.0"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.9.1"
+  }
+}

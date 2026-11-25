@@ -1,0 +1,65 @@
+# dsh-acp-client
+
+[English](README.md) | 中文
+
+DeepSeek Harness Web 上的 [Agent Client Protocol](https://agentclientprotocol.com)（ACP）客户端。在智能体预设里选中 CodeBuddy、Claude、Codex、Grok 或 Antigravity 后，DSH 主对话会走该智能体自己的 stdio ACP 进程。
+
+- 它是客户端，不是服务端：由 DSH 调用智能体。`@deepseek-ai/dsh-acp` 方向相反。
+- 不读取桌面端登录态，也不调用非官方网关；那是 `dsh-workbuddy` 的做法。
+- 这些预设不加载 DSH 工具。智能体使用自己的工具、改文件能力和权限确认。
+
+已在 dsh `0.2.2-rc.5` 上测试。
+
+## 前提
+
+先在终端里用官方 CLI 登录一次。会话需要工作区目录。
+
+| 预设 | PATH 命令 | 兜底 |
+| --- | --- | --- |
+| CodeBuddy | `codebuddy --acp` | 无（找不到 `codebuddy` 就失败） |
+| Claude | `claude-agent-acp` | `npx -y @agentclientprotocol/claude-agent-acp@0.111.0` |
+| Codex | 仅官方 `codex-acp` | `npx -y @agentclientprotocol/codex-acp@2.10.0` |
+| Grok | `grok agent stdio` | `npx -y @xai-official/grok@1.0.90 agent stdio` |
+| Antigravity | `agy acp` | `npx -y paseo-acp-agy@1.3.8` |
+
+`claude` 和 `codex` 不是 ACP 服务器，而是通过 `CLAUDE_CODE_EXECUTABLE`、`CODEX_PATH` 交给官方适配器，以复用已有登录。PATH 上旧的 `@zed-industries/codex-acp` 会被跳过。
+
+Grok：`grok login`（或设置 `XAI_API_KEY`）。Antigravity：`agy acp --login`。
+
+## 安装
+
+```sh
+dsh plugin --profile web add /absolute/path/to/dsh-acp-client
+# 或直接从 GitHub 安装
+dsh plugin --profile web add github:lidaiyue/dsh-acp-client
+```
+
+重启 `dsh web`，再硬刷新页面。智能体预设和模型适配器在宿主进程注册，只刷新页面不够。
+
+## 使用
+
+1. 新建会话时打开 **Agent / 智能体** 预设选择器，选中五个预设之一。
+2. 模型列表来自该智能体自己的目录。切换模型和推理等级走 ACP `session/set_config_option`（或 `session/set_model`）。目录加载失败时，预设显示为失败，而不是消失。
+3. 在正常输入框发送。回复、思考、工具卡、权限请求、问题和表单都出现在主对话里。工具卡只用于展示，不会变成可执行的 DSH 工具。只转发你最新的一条输入（文字和图片）和工作区，不转发 DSH 系统提示词。
+4. 停止本轮会取消等待中的请求。切换预设会新开一个 ACP 会话，旧上下文不会迁移。
+
+刷新页面或进程退出后，在智能体支持的前提下，插件会为同一会话、同一智能体重开 ACP 会话。会话 id 保存在 `~/.dsh/dsh-acp-client/sessions.json`。恢复失败时会提示你再发一条消息以开启新会话。
+
+## 配置
+
+`cordis.patch.yml` 里 `acp-client` 条目的可选字段：
+
+| 字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `command` / `args` / `env` | CodeBuddy | 仅覆盖 CodeBuddy |
+| `agents.<id>` | 内置规则 | 覆盖 `codebuddy`、`claude`、`codex`、`grok` 或 `agy` 之一 |
+
+`env` 的值不会写进日志。
+
+## 安全
+
+没有自动批准。只有会话已经是 `danger-full-access` 时，才跳过普通工具确认并选择一个智能体提供的允许选项。问题和表单仍会显示。客户端不保存“始终允许”，那份状态由智能体自己管理。
+
+## 许可证
+
+[MIT](LICENSE)

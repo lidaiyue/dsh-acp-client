@@ -1,0 +1,54 @@
+# ACP client plus CodeBuddy, Claude, Codex, Grok, and Antigravity Agent presets.
+#
+# The host plugin registers one model adapter per official ACP agent. Choosing
+# a preset on a new session routes the main DSH composer through that agent's
+# stdio ACP interface. Presets have no DSH tools — the agent uses its own.
+#
+# Optional config (all values are optional):
+#
+#   command / args / env     overlay for CodeBuddy only
+#   agents.<id>:             overlay for one agent (`codebuddy`, `claude`, `codex`, `grok`, `agy`)
+#     command, args, env
+- insert:
+    - id: acp-client
+      name: 'dsh-acp-client'
+    - id: preset-codebuddy
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: codebuddy
+        name: CodeBuddy
+        description: 通过官方 ACP 协议调用本机已登录的 CodeBuddy 编程智能体（codebuddy --acp）。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        order: 5
+        plugins: []
+    - id: preset-claude
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: claude
+        name: Claude
+        description: 通过官方 ACP 协议调用本机已登录的 Claude 编程智能体。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        order: 6
+        plugins: []
+    - id: preset-codex
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: codex
+        name: Codex
+        description: 通过官方 ACP 协议调用本机已登录的 Codex 编程智能体。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        order: 7
+        plugins: []
+    - id: preset-grok
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: grok
+        name: Grok
+        description: 通过官方 ACP 协议调用本机已登录的 Grok Build 编程智能体（grok agent stdio）。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        order: 8
+        plugins: []
+    - id: preset-agy
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy
+        name: Antigravity
+        description: 通过官方 ACP 协议调用本机已登录的 Google Antigravity CLI（agy acp）。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        order: 9
+        plugins: []
