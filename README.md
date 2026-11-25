@@ -42,7 +42,7 @@ Restart `dsh web` and hard-refresh the page. The presets and model adapters are 
 
 1. On the new-session screen, open the **Agent / 智能体** preset picker and choose one of the five presets.
 2. The model picker lists that agent's own catalog. Model and reasoning changes go through ACP `session/set_config_option` (or `session/set_model`). If the catalog fails, the preset shows a load failure instead of disappearing.
-3. Send from the normal composer. Replies, thoughts, tool cards, permission prompts, questions, and forms appear in the main transcript. Tool cards are display-only and never become executable DSH tools. Only your latest typed turn (text and images) and the workspace are forwarded, not the DSH system prompt.
+3. Send from the normal composer. Replies, thoughts, tool cards, permission prompts, questions, and forms appear in the main transcript. The session title is derived locally from your own first message — no extra model call is sent through the agent. Tool cards are display-only and never become executable DSH tools. Only your latest typed turn (text and images) and the workspace are forwarded, not the DSH system prompt.
 4. Stopping the turn cancels a pending prompt. Switching presets starts a new ACP session; the old context is not migrated.
 
 After a refresh or process exit, the plugin reopens the same ACP session for the same conversation and agent when the agent supports it. Session ids are kept in `~/.dsh/dsh-acp-client/sessions.json`. If resume fails, you are asked to send another message to start a new session.

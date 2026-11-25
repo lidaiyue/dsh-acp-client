@@ -18,7 +18,9 @@ import {
   finishError,
   selectedModelId,
   selectedReasoningEffort,
-  streamTurn
+  streamTurn,
+  titleFromTitleRequest,
+  titleMessagesOf
 } from "../lib/stream.js";
 import {
   answerPermission,
@@ -619,8 +621,59 @@ test("auxiliary purpose requests never start an ACP process", async () => {
       director,
       ctx: mockCtx(mockAgent("/tmp/unused"))
     });
-    assert.match(seen.text, /Write a README for the parser/);
+    assert.equal(seen.text, "Write a README for the");
     assert.equal(seen.finish.reason.kind, "stop");
+    assert.equal(director.hosts.size, 0);
+  } finally {
+    director.dispose();
+  }
+});
+
+function titleRequest(messages, seq = 10) {
+  return {
+    provider: "codebuddy",
+    model: "codebuddy",
+    purpose: "session-title",
+    messages: [
+      { role: "system", content: [{ type: "text", text: "Create a concise title for an AI coding-assistant session." }] },
+      {
+        role: "user",
+        content: [{
+          type: "text",
+          text: `Generate the session title from this JSON array of human messages:\n${JSON.stringify(messages.map((text) => ({ seq, text })))}`
+        }]
+      }
+    ]
+  };
+}
+
+test("session-title requests decode the framed human messages", () => {
+  assert.deepEqual(titleMessagesOf(titleRequest(["请介绍下你自己"]).messages), [{ seq: 10, text: "请介绍下你自己" }]);
+  assert.equal(titleMessagesOf([{ role: "user", content: [{ type: "text", text: "plain prompt" }] }]), null);
+  assert.equal(
+    titleFromTitleRequest({ messages: [{ role: "user", content: [{ type: "text", text: "plain prompt" }] }] }),
+    "plain prompt"
+  );
+  assert.equal(titleFromTitleRequest(titleRequest([""])), "");
+});
+
+test("session-title uses the user's words, never the instruction text", async () => {
+  const director = new AcpDirector(fakeConfig());
+  try {
+    const seen = await collectedStream(titleRequest(["请介绍下你自己"]), {
+      director,
+      ctx: mockCtx(mockAgent("/tmp/unused"))
+    });
+    assert.equal(seen.text, "请介绍下你自己");
+    assert.doesNotMatch(seen.text, /Generate the session title/);
+    assert.equal(seen.finish.reason.kind, "stop");
+    assert.equal(director.hosts.size, 0);
+
+    const ascii = await collectedStream(
+      titleRequest(["Can you fix the failing **unit** tests in `lib/stream.js`?"]),
+      { director, ctx: mockCtx(mockAgent("/tmp/unused")) }
+    );
+    assert.equal(ascii.text, "Can you fix the failing");
     assert.equal(director.hosts.size, 0);
   } finally {
     director.dispose();
