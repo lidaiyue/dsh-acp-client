@@ -114,7 +114,7 @@ test("fetchCatalog reuses an already live host sessionResult without spawning a 
   });
 });
 
-import { createAgentsRoute, createModeRoute, MODE_PATH, AGENTS_PATH } from "../lib/permission-route.js";
+import { createAgentsRoute, AGENTS_PATH } from "../lib/routes.js";
 import { listAgents } from "../lib/agents.js";
 
 test("hostFor passes the DSH session id and shared session store to AcpHost", () => {
@@ -143,31 +143,15 @@ test("evictIdle disposes inactive hosts while keeping busy or fresh ones", () =>
   director.dispose();
 });
 
-test("mode route and agents route serve same-origin GET/POST and block cross-site", async () => {
-  const catalog = new ModelCatalog();
-  catalog.apply({
-    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }],
-    currentId: "gemini-4-neon",
-    mode: {
-      id: "mode",
-      currentValue: "default",
-      options: [{ id: "default", name: "Default" }, { id: "plan", name: "Plan" }]
-    }
-  });
-  const director = new AcpDirector(fakeConfig(), { idleTtlMs: 0 });
-  const catalogs = new Map([["agy", catalog]]);
-  const modeHandler = createModeRoute({ director, catalogs });
+test("agents route serves same-origin GET and blocks cross-site", async () => {
   const agentsHandler = createAgentsRoute();
 
-  function runRoute(handler, { method = "GET", url = "/", headers = {}, body = "" } = {}) {
+  function runRoute(handler, { method = "GET", url = "/", headers = {} } = {}) {
     return new Promise((resolve) => {
-      const listeners = {};
       const req = {
         method,
         url,
-        headers: { host: "127.0.0.1:3080", ...headers },
-        on(ev, fn) { (listeners[ev] ||= []).push(fn); },
-        off(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); }
+        headers: { host: "127.0.0.1:3080", ...headers }
       };
       const res = {
         status: 0,
@@ -176,10 +160,6 @@ test("mode route and agents route serve same-origin GET/POST and block cross-sit
         end(payload) { this.body = String(payload || ""); resolve({ status: this.status, json: JSON.parse(this.body) }); }
       };
       handler(req, res);
-      if (method === "POST") {
-        if (body) for (const fn of [...(listeners.data || [])]) fn(Buffer.from(body));
-        for (const fn of [...(listeners.end || [])]) fn();
-      }
     });
   }
 
@@ -187,27 +167,10 @@ test("mode route and agents route serve same-origin GET/POST and block cross-sit
   assert.equal(agentsRes.status, 200);
   assert.deepEqual(agentsRes.json.agents.map((a) => a.id), listAgents().map((a) => a.id));
 
-  const getRes = await runRoute(modeHandler, { method: "GET", url: `${MODE_PATH}?sessionId=s1&agentId=agy` });
-  assert.equal(getRes.status, 200);
-  assert.equal(getRes.json.mode.currentValue, "default");
-
-  const crossSite = await runRoute(modeHandler, {
-    method: "POST",
-    url: MODE_PATH,
-    headers: { "sec-fetch-site": "cross-site", "content-type": "application/json" },
-    body: JSON.stringify({ sessionId: "s1", agentId: "agy", modeId: "plan" })
+  const crossSite = await runRoute(agentsHandler, {
+    method: "GET",
+    url: AGENTS_PATH,
+    headers: { "sec-fetch-site": "cross-site" }
   });
   assert.equal(crossSite.status, 403);
-
-  const postRes = await runRoute(modeHandler, {
-    method: "POST",
-    url: MODE_PATH,
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ sessionId: "s1", agentId: "agy", modeId: "plan" })
-  });
-  assert.equal(postRes.status, 200);
-  assert.equal(postRes.json.mode.currentValue, "plan");
-  assert.equal(director.modeFor("s1", "agy"), "plan");
-  director.dispose();
-  catalog.dispose();
 });

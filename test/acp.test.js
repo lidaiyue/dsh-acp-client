@@ -14,11 +14,6 @@ import {
   permissionView,
   resolveConfig
 } from "../lib/acp.js";
-import {
-  answerPermission,
-  pendingPermissionIds,
-  waitForPermissionAnswer
-} from "../lib/permission-bridge.js";
 import { createSessionStore } from "../lib/session-store.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -419,15 +414,7 @@ test("two hosts keep distinct permission waiters for the same rpc id", async () 
       assert.match(eventB.id, /:perm:9001$/);
       assert.match(eventA.id, /^s1::claude::/);
       assert.match(eventB.id, /^s2::claude::/);
-      const waitA = waitForPermissionAnswer(eventA);
-      const waitB = waitForPermissionAnswer(eventB);
-      assert.deepEqual(pendingPermissionIds().sort(), [eventA.id, eventB.id].sort());
-      assert.equal(answerPermission(eventA.id, { decision: "allow-once" }).ok, true);
-      assert.deepEqual(await waitA, { decision: "allow-once" });
-      assert.deepEqual(pendingPermissionIds(), [eventB.id]);
       await hostA.resolvePermission({ id: eventA.id, decision: "allow-once" });
-      assert.equal(answerPermission(eventB.id, { decision: "reject" }).ok, true);
-      await waitB;
       await hostB.resolvePermission({ id: eventB.id, decision: "reject" });
       const resultA = await turnA;
       const resultB = await turnB;

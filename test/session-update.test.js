@@ -5,12 +5,12 @@ import {
   applySessionUpdate,
   createSessionModel,
   eventFromUpdate,
+  mergeToolContent,
   parseSessionUpdate,
   upsertToolRecord
 } from "../lib/session-update.js";
 import { eventFromUpdate as eventFromAcp } from "../lib/acp.js";
-import { chunksFromEvent, closeAll } from "../lib/stream.js";
-import { latestToolsFromText, toolTitles } from "../lib/tool-presentation.js";
+import { mapToolCall, mapToolResult } from "../lib/tool-map.js";
 
 test("acp.js still re-exports eventFromUpdate from the new module", () => {
   assert.equal(eventFromAcp, eventFromUpdate);
@@ -269,54 +269,44 @@ test("upsertToolRecord is the shared omit/null/replace helper", () => {
   assert.equal(reset.title, "B");
 });
 
-test("stream text records one rebuildable card per toolCallId and the map keeps later content", () => {
-  const state = { nextIndex: 0 };
-  const updates = [
-    { sessionUpdate: "tool_call", toolCallId: "held", title: "WebSearch", status: "in_progress" }
-  ];
-  const events = updates.map(eventFromUpdate);
-  events.push({ type: "text", text: "partial " });
-  events.push(eventFromUpdate({
+test("mergeToolContent retains diffs and rawOutput for official tool/result mapping", () => {
+  const entry = {
+    toolCallId: "held",
+    title: "Edit file",
+    kind: "edit",
+    status: "completed"
+  };
+  const update = eventFromUpdate({
     sessionUpdate: "tool_call_update",
     toolCallId: "held",
     status: "completed",
     content: [{ type: "diff", path: "/tmp/a.ts", oldText: "a", newText: "b" }],
     rawOutput: "ok"
-  }));
-  events.push({ type: "text", text: "answer" });
-  const chunks = [];
-  for (const event of events) chunks.push(...chunksFromEvent(event, state));
-  chunks.push(...closeAll(state));
-  const text = chunks.filter((chunk) => chunk.type === "text-delta").map((chunk) => chunk.text).join("");
-  const cards = latestToolsFromText(text);
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].status, "completed");
-  assert.deepEqual(toolTitles(cards), ["WebSearch（已完成）"]);
-  assert.equal(cards[0].summary, "含差异：/tmp/a.ts  +1 −1");
-  assert.equal(cards[0].diffs[0].preview.includes("- a"), true);
-  assert.equal(cards[0].diffs[0].preview.includes("+ b"), true);
-  assert.match(text, /partial /);
-  assert.match(text, /answer/);
-  assert.equal(chunks.some((chunk) => chunk.type === "tool-call" || chunk.blockType === "tool-call"), false);
-  const entry = state.tools.get("held");
-  assert.equal(entry.status, "completed");
+  });
+  assert.equal(mergeToolContent(entry, update), true);
   assert.equal(entry.rawOutput, "ok");
   assert.equal(entry.content[0].type, "diff");
   assert.equal(entry.content[0].path, "/tmp/a.ts");
+
+  const mappedCall = mapToolCall(entry);
+  assert.equal(mappedCall.name, "edit");
+  const mappedResult = mapToolResult(entry, mappedCall);
+  assert.equal(mappedResult.isError, false);
+  assert.equal(mappedResult.content[0].text, "ok");
+  assert.deepEqual(mappedResult.meta, {
+    path: "/tmp/a.ts",
+    diffs: [{ path: "/tmp/a.ts", oldText: "a", newText: "b" }]
+  });
 });
 
-test("plan events are held on the stream state and do not become tool-call blocks", () => {
-  const state = { nextIndex: 0 };
+test("plan_update parses cleanly into normalized plan event", () => {
   const event = eventFromUpdate({
     sessionUpdate: "plan_update",
     plan: { type: "items", planId: "p1", entries: [{ content: "step", priority: "medium", status: "pending" }] }
   });
-  const chunks = [...chunksFromEvent(event, state), ...closeAll(state)];
-  assert.equal(state.plans.get("p1").plan.entries[0].content, "step");
-  assert.equal(chunks.some((chunk) => chunk.blockType === "tool-call" || chunk.type === "tool-call-delta"), false);
-  const text = chunks.filter((chunk) => chunk.type === "text-delta").map((chunk) => chunk.text).join("");
-  assert.match(text, /```dsh-acp-plan/);
-  assert.match(text, /计划了 1 项|正在执行 1 步计划/);
+  assert.equal(event.type, "plan");
+  assert.equal(event.planId, "p1");
+  assert.equal(event.plan.entries[0].content, "step");
 });
 
 describe("parseSessionUpdate uses official schema output when it accepts the payload", () => {

@@ -1,33 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { eventFromUpdate } from "../lib/acp.js";
 import { AcpDirector } from "../lib/director.js";
 import { CodeBuddyAdapter } from "../lib/adapter.js";
-import { IMAGE_READ_ERROR, NO_PROMPT_MESSAGE, NO_WORKSPACE_MESSAGE, noPromptMessage } from "../lib/prompt.js";
+import { AcpTurnRegistry, createAcpToolExecutor, executeAcpToolBatch } from "../lib/tool-executor.js";
 import {
-  agentOf,
-  chunksFromEvent,
-  closeAll,
+  FULL_ACCESS_PRESET,
   decisionFromApproval,
   isFullAccessSession,
-  finishError,
   selectedModelId,
   selectedReasoningEffort,
   streamTurn,
-  titleFromTitleRequest,
-  titleMessagesOf
+  titleFromTitleRequest
 } from "../lib/stream.js";
-import {
-  answerPermission,
-  pendingPermissionIds
-} from "../lib/permission-bridge.js";
-import { latestToolsFromText, parseToolFences, toolTitles } from "../lib/tool-presentation.js";
-import { createSessionStore } from "../lib/session-store.js";
+import { SessionLoadError } from "../lib/session-store.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(here, "fake-agent.mjs");
@@ -36,1371 +26,571 @@ function fakeConfig(env = {}) {
   return {
     command: process.execPath,
     args: [FAKE],
-    env
+    env,
+    idleToolGraceMs: 80,
+    idleQuietMs: 40
   };
 }
 
 async function withWorkspace(fn) {
-  const dir = await mkdtemp(join(tmpdir(), "dsh-acp-stream-"));
+  const dir = await mkdtemp(join(tmpdir(), "dsh-stream-"));
   try { return await fn(dir); } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
-function collect(chunks) {
-  const text = [];
-  const thoughts = [];
-  const finishes = [];
-  const usages = [];
-  for (const chunk of chunks) {
-    if (chunk.type === "text-delta") text.push(chunk.text);
-    if (chunk.type === "reasoning-delta") thoughts.push(chunk.text);
-    if (chunk.type === "finish") finishes.push(chunk);
-    if (chunk.type === "usage") usages.push(chunk.usage);
-    if (chunk.type === "tool-call" || chunk.type === "tool-call-delta" || chunk.blockType === "tool-call") {
-      throw new Error("tool-call chunks must not be emitted");
+function makeAgent({ id = "s1", cwd = "/tmp", preset = "codebuddy", permissionPreset = "workspace-write" } = {}) {
+  const events = [];
+  let seq = 0;
+  const session = {
+    id,
+    header: { cwd, agentPreset: preset },
+    events,
+    append(type, data, intent) {
+      seq += 1;
+      const ev = { seq, type, data, ...(intent ? { intent } : {}) };
+      events.push(ev);
+      return ev;
     }
-  }
-  return { text: text.join(""), thoughts: thoughts.join(""), finish: finishes.at(-1), usages, chunks };
-}
-
-function userOptions(text, extras = {}) {
-  return {
-    provider: "codebuddy",
-    model: "codebuddy",
-    messages: [
-      { role: "system", content: [{ type: "text", text: "DSH persona and tools stay here" }] },
-      { role: "user", content: [{ type: "text", text }] }
-    ],
-    ...extras
   };
-}
-
-function mockAgent(cwd, id = "session-1") {
   return {
     id,
-    session: { header: { cwd, agentPreset: "codebuddy" } },
-    model: { current() { return { provider: "codebuddy", model: "codebuddy" }; }, select() {} }
+    session,
+    _permissionPreset: permissionPreset
   };
 }
 
-function mockCtx(agent, approval, extras = {}) {
+function makeCtx(agent, { approval, userQuestions, attachments, permissionPreset } = {}) {
+  const presetValue = permissionPreset ?? (agent && agent._permissionPreset) ?? "workspace-write";
   return {
     agents: {
-      currentInitiator: () => agent,
-      get: (id) => (agent && agent.id === id ? agent : undefined)
+      currentInitiator() { return agent; },
+      get(id) { return agent && String(agent.id) === String(id) ? agent : undefined; }
     },
-    approval,
-    attachments: extras.attachments,
-    permissionPresets: extras.permissionPresets
+    permissionPresets: {
+      current() { return presetValue; }
+    },
+    ...(approval ? { approval } : {}),
+    ...(userQuestions ? { userQuestions } : {}),
+    ...(attachments ? { attachments } : {})
   };
 }
 
-const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-const PNG_BYTES = Buffer.from(PNG_BASE64, "base64");
-const IMAGE_REF = {
-  attachmentId: "sha256:abcdef0123456789deadbeef",
-  mediaType: "image/png",
-  bytes: PNG_BYTES.length,
-  width: 1,
-  height: 1
-};
+/**
+ * Simulates the official `ReactLoopAgent` step loop (`stream -> tools.execute -> stream`)
+ * so tests verify the exact multi-step official event sequence.
+ */
+async function runOfficialLoop(options, deps) {
+  const turnRegistry = deps.turnRegistry || new AcpTurnRegistry();
+  const agent = deps.agent || (deps.ctx && deps.ctx.agents && deps.ctx.agents.currentInitiator());
+  const steps = [];
+  let stepNum = 0;
 
-function readableAttachments() {
-  return {
-    async readImage(ref) {
-      return { ref, data: PNG_BYTES };
+  while (stepNum < 20) {
+    stepNum += 1;
+    const chunks = [];
+    const blocks = [];
+    let finish;
+    let usage;
+    for await (const chunk of streamTurn(options, { ...deps, turnRegistry })) {
+      chunks.push(chunk);
+      if (chunk.type === "block-end") blocks.push(chunk.block);
+      if (chunk.type === "finish") finish = chunk.reason;
+      if (chunk.type === "usage") usage = chunk.usage;
     }
+    const toolCalls = blocks.filter((b) => b.type === "tool-call");
+    steps.push({ step: stepNum, chunks, blocks, toolCalls, finish, usage });
+
+    if (!finish || finish.kind === "error" || finish.kind === "aborted" || toolCalls.length === 0) {
+      break;
+    }
+    const batch = await executeAcpToolBatch({
+      calls: toolCalls,
+      signal: options.signal,
+      agent,
+      log: { turn: 1, step: stepNum }
+    }, turnRegistry);
+    if (batch.concluded) break;
+  }
+
+  return {
+    steps,
+    sessionEvents: agent && agent.session ? agent.session.events : [],
+    finalText: steps.map((s) => s.blocks.filter((b) => b.type === "text").map((b) => b.text).join("")).join(""),
+    reasoning: steps.map((s) => s.blocks.filter((b) => b.type === "reasoning").map((b) => b.text).join("")).join("")
   };
 }
 
-function promptRequests(trace) {
-  return String(trace).trim().split("\n").filter(Boolean)
-    .map((line) => JSON.parse(line))
-    .filter((row) => row.type === "request" && row.method === "session/prompt");
-}
-
-async function collectedStream(options, deps) {
-  const chunks = [];
-  for await (const chunk of streamTurn(options, deps)) chunks.push(chunk);
-  return collect(chunks);
-}
-
-function toolLines(text) {
-  return [...String(text).matchAll(/\[工具\][^\n]*/g)].map((match) => match[0]);
-}
-
-function cardsOf(text) {
-  return latestToolsFromText(text);
-}
-
-function cardTitles(text) {
-  return toolTitles(cardsOf(text));
-}
-
-function toolBlockIndexes(chunks) {
-  const indexes = new Set();
-  for (const chunk of chunks) {
-    if (chunk.type === "text-delta" && typeof chunk.text === "string" && chunk.text.includes("```dsh-acp-tool")) {
-      indexes.add(chunk.index);
-    }
-  }
-  return [...indexes];
-}
-
-async function answerSoon(payload, timeoutMs = 3000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const ids = pendingPermissionIds();
-    if (ids.length > 0) return answerPermission(ids[0], payload);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error("no pending permission");
-}
-
-function playToolEvents(events) {
-  const state = { nextIndex: 0 };
-  const chunks = [];
-  for (const event of events) {
-    chunks.push(...chunksFromEvent(event, state));
-  }
-  chunks.push(...closeAll(state));
-  return { ...collect(chunks), chunks };
-}
-
-function playUpdates(updates, trailingEvents = []) {
-  const events = [];
-  for (const update of updates) {
-    const event = eventFromUpdate(update);
-    if (event !== null) events.push(event);
-  }
-  return playToolEvents([...events, ...trailingEvents]);
-}
-
-test("chunksFromEvent writes thoughts and tools as visible text, never tool-call blocks", () => {
-  const seen = playToolEvents([
-    { type: "thought", text: "planning" },
-    { type: "tool", title: "Edit a.ts", status: "pending" },
-    { type: "text", text: "done" }
-  ]);
-  assert.equal(seen.thoughts, "planning");
-  assert.deepEqual(cardTitles(seen.text), ["Edit a.ts（等待中）"]);
-  assert.equal(toolLines(seen.text).length, 0);
-  assert.match(seen.text, /done/);
-  assert.equal(seen.chunks.some((chunk) => chunk.blockType === "tool-call" || chunk.type === "tool-call-delta"), false);
-  assert.ok(seen.chunks.some((chunk) => chunk.type === "block-end" && chunk.block.type === "reasoning"));
-  assert.ok(seen.chunks.some((chunk) => chunk.type === "block-end" && chunk.block.type === "text"));
-});
-
-test("title-less tool_call_updates merge by toolCallId into one Chinese completed line", () => {
-  const seen = playUpdates([
-    { sessionUpdate: "tool_call", toolCallId: "s1", name: "WebSearch", kind: "search", status: "in_progress" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s1" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s1", status: "in_progress" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s1", title: "" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s1", title: '"2026年11月18日 A股收盘 情况"', status: "pending" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s1", status: "completed" },
-    { sessionUpdate: "tool_call", toolCallId: "s2", name: "WebSearch", kind: "search", status: "in_progress" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s2" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s2", toolCall: { title: '"今日A股 行情"', status: "pending" } },
-    { sessionUpdate: "tool_call_update", toolCall: { toolCallId: "s2", status: "completed" } }
-  ]);
-  const cards = cardsOf(seen.text);
-  assert.equal(cards.length, 2);
-  assert.deepEqual(toolTitles(cards), [
-    "WebSearch：「2026年11月18日 A股收盘 情况」（已完成）",
-    "WebSearch：「今日A股 行情」（已完成）"
-  ]);
-  assert.equal(cards.every((card) => card.status === "completed"), true);
-  assert.equal(seen.chunks.some((chunk) => chunk.type === "tool-call" || chunk.blockType === "tool-call"), false);
-  assert.equal(toolBlockIndexes(seen.chunks).length, 2);
-});
-
-test("two toolCallIds stay separate, and a later empty title keeps the previous one", () => {
-  const seen = playUpdates([
-    {
-      sessionUpdate: "tool_call",
-      toolCallId: "edit1",
-      title: "Edit a.ts",
-      name: "Edit",
-      kind: "edit",
-      status: "in_progress",
-      locations: [{ path: "src/a.ts" }]
+function fakeHost(script) {
+  const resolvedPermissions = [];
+  const resolvedElicitations = [];
+  const host = {
+    command: "fake-acp",
+    loginName: "CodeBuddy",
+    sessionId: "acp-parent",
+    resolvedPermissions,
+    resolvedElicitations,
+    async resolvePermission(payload) {
+      resolvedPermissions.push(payload);
     },
-    {
-      sessionUpdate: "tool_call",
-      toolCallId: "search1",
-      name: "WebSearch",
-      kind: "search",
-      status: "in_progress",
-      rawInput: { query: "今日A股 行情" }
+    async resolveElicitation(payload) {
+      resolvedElicitations.push(payload);
     },
-    { sessionUpdate: "tool_call_update", toolCallId: "edit1", title: "", status: "completed" },
-    { sessionUpdate: "tool_call_update", toolCallId: "search1", status: "failed" }
-  ]);
-  const cards = cardsOf(seen.text);
-  assert.equal(cards.length, 2);
-  assert.deepEqual(toolTitles(cards), [
-    "Edit a.ts（已完成）",
-    "WebSearch：「今日A股 行情」（失败）"
-  ]);
-});
-
-test("an unfinished tool is flushed once when assistant text starts and not again at end of turn", () => {
-  const seen = playUpdates(
-    [
-      { sessionUpdate: "tool_call", toolCallId: "held", name: "WebSearch", kind: "search", status: "in_progress" },
-      { sessionUpdate: "tool_call_update", toolCallId: "held" },
-      { sessionUpdate: "tool_call_update", toolCallId: "held" }
-    ],
-    [{ type: "text", text: "answer" }]
-  );
-  assert.deepEqual(cardTitles(seen.text), ["WebSearch（进行中）"]);
-  assert.equal(cardsOf(seen.text)[0].toolCallId, "held");
-  assert.match(seen.text, /answer/);
-});
-
-test("a title-only WebSearch announcement keeps the name when the query title arrives", () => {
-  const seen = playUpdates([
-    { sessionUpdate: "tool_call", toolCallId: "s1", title: "WebSearch", status: "in_progress" },
-    { sessionUpdate: "tool_call", toolCallId: "s2", title: "WebSearch", status: "in_progress" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s1", title: '"2026年11月18日 A股 收盘 上证指数 深证成指 创业板指 涨跌"', status: "completed" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s2", title: '"今日A股收评 2026-11-18 板块 资金"', status: "completed" },
-    { sessionUpdate: "tool_call", toolCallId: "s3", title: "WebSearch", status: "in_progress" },
-    { sessionUpdate: "tool_call", toolCallId: "s4", title: "WebSearch", status: "in_progress" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s3", title: '"11月18日 稀土板块 大跌 中国稀土 跌停 原因 有色金属"', status: "completed" },
-    { sessionUpdate: "tool_call_update", toolCallId: "s4", title: '"11月18日 A股 涨停 跌停 家数 涨跌比 情绪"', status: "completed" }
-  ]);
-  assert.deepEqual(cardTitles(seen.text), [
-    "WebSearch：「2026年11月18日 A股 收盘 上证指数 深证成指 创业板指 涨跌」（已完成）",
-    "WebSearch：「今日A股收评 2026-11-18 板块 资金」（已完成）",
-    "WebSearch：「11月18日 稀土板块 大跌 中国稀土 跌停 原因 有色金属」（已完成）",
-    "WebSearch：「11月18日 A股 涨停 跌停 家数 涨跌比 情绪」（已完成）"
-  ]);
-  assert.equal(cardsOf(seen.text).every((card) => card.status === "completed"), true);
-});
-
-test("a flushed in-progress tool is not repeated when it later completes", () => {
-  const events = [];
-  for (const update of [
-    { sessionUpdate: "tool_call", toolCallId: "held", title: "WebSearch", status: "in_progress" }
-  ]) {
-    const event = eventFromUpdate(update);
-    if (event !== null) events.push(event);
-  }
-  events.push({ type: "text", text: "partial " });
-  events.push(eventFromUpdate({
-    sessionUpdate: "tool_call_update",
-    toolCallId: "held",
-    title: '"今日A股 行情"',
-    status: "completed"
-  }));
-  events.push({ type: "text", text: "answer" });
-  const seen = playToolEvents(events);
-  const cards = cardsOf(seen.text);
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].toolCallId, "held");
-  assert.equal(cards[0].status, "completed");
-  assert.deepEqual(toolTitles(cards), ["WebSearch：「今日A股 行情」（已完成）"]);
-  assert.equal(parseToolFences(seen.text).length >= 2, true);
-  assert.equal(toolBlockIndexes(seen.chunks).length, 1);
-  assert.match(seen.text, /partial /);
-  assert.match(seen.text, /answer/);
-});
-
-test("output-only tool updates stay out of the durable text and block-end keeps one fence", () => {
-  const big = "x".repeat(50000);
-  const seen = playUpdates([
-    { sessionUpdate: "tool_call", toolCallId: "shell1", name: "Bash", kind: "execute", status: "in_progress", rawOutput: "start" },
-    { sessionUpdate: "tool_call_update", toolCallId: "shell1", status: "in_progress", rawOutput: big },
-    { sessionUpdate: "tool_call_update", toolCallId: "shell1", status: "in_progress", rawOutput: big + "more" },
-    { sessionUpdate: "tool_call_update", toolCallId: "shell1", status: "completed", rawOutput: "done-out" }
-  ]);
-  const deltas = seen.chunks.filter((chunk) => chunk.type === "text-delta" && String(chunk.text).includes("```dsh-acp-tool"));
-  assert.equal(deltas.length, 2);
-  assert.equal(deltas.some((chunk) => chunk.text.includes(big)), false);
-  assert.equal(deltas[0].text.includes("start"), false);
-  assert.match(deltas[1].text, /done-out/);
-  const ends = seen.chunks.filter((chunk) => chunk.type === "block-end" && chunk.block && String(chunk.block.text).includes("```dsh-acp-tool"));
-  assert.equal(ends.length, 1);
-  assert.equal(parseToolFences(ends[0].block.text).length, 1);
-  assert.equal(parseToolFences(ends[0].block.text)[0].status, "completed");
-  assert.match(ends[0].block.text, /done-out/);
-  assert.equal(ends[0].block.text.includes(big), false);
-  const cards = cardsOf(seen.text);
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].status, "completed");
-  assert.equal(cards[0].output, "done-out");
-});
-
-test("an in-progress tool is recorded as cancelled, not left stuck in progress", () => {
-  const state = { nextIndex: 0 };
-  const chunks = [...chunksFromEvent({
-    type: "tool",
-    toolCallId: "held",
-    title: "WebSearch",
-    status: "in_progress"
-  }, state)];
-  assert.equal(cardsOf(collect(chunks).text)[0].status, "in_progress");
-  const entry = state.tools.get("held");
-  entry.status = "cancelled";
-  chunks.push(...closeAll(state));
-  const seen = collect(chunks);
-  const cards = cardsOf(seen.text);
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].status, "cancelled");
-  assert.deepEqual(toolTitles(cards), ["WebSearch（已取消）"]);
-  assert.equal(toolBlockIndexes(seen.chunks).length, 1);
-});
-
-test("streamTurn talks ACP with the fake agent and ignores the DSH system prompt", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("hello there"), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      assert.equal(seen.thoughts, "thinking");
-      assert.equal(seen.text, "hello world (1)");
-      assert.equal(seen.finish.reason.kind, "stop");
-    } finally {
-      director.dispose();
+    async prompt(prompt, cwd, opts) {
+      return await script({ prompt, cwd, ...opts, host });
     }
+  };
+  return host;
+}
+
+test("streamTurn streams reasoning and text in one step when no tools are called", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({ type: "thought", text: "thinking..." });
+    onEvent({ type: "text", text: "Hello " });
+    onEvent({ type: "text", text: "world" });
+    onEvent({ type: "usage", usage: { inputTokens: 10, outputTokens: 5 } });
   });
-});
+  const director = { hostFor: () => host };
 
-test("streamTurn forwards only typed user text and passes cwd via session/new, not runtime-context", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    const reminder = [
-      "<system-reminder>",
-      "The following information describes your current session:",
-      "",
-      `Workspace: ${dir}`,
-      "File policy: danger-full-access.",
-      "Current DeepSeek Harness Web GUI: http://127.0.0.1:3080",
-      "</system-reminder>"
-    ].join("\n");
-    try {
-      const seen = await collectedStream({
-        provider: "codebuddy",
-        model: "codebuddy",
-        messages: [
-          { role: "system", content: [{ type: "text", text: "powered by DeepSeek Harness" }] },
-          { role: "user", content: [{ type: "text", text: "请介绍下你自己" }] },
-          {
-            role: "user",
-            source: { kind: "runtime-context", form: "snapshot", sections: [] },
-            content: [{ type: "text", text: reminder }]
-          }
-        ]
-      }, { director, ctx: mockCtx(agent) });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const rows = (await readFile(trace, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-      const created = rows.find((row) => row.type === "request" && row.method === "session/new");
-      assert.ok(created);
-      assert.equal(created.params.cwd, dir);
-      const prompt = promptRequests(await readFile(trace, "utf8"))[0].params.prompt;
-      assert.deepEqual(prompt, [{ type: "text", text: "请介绍下你自己" }]);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("a second turn in the same DSH session reuses the ACP process", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir, "same");
-    const deps = { director, ctx: mockCtx(agent) };
-    try {
-      const first = await collectedStream(userOptions("one"), deps);
-      const second = await collectedStream(userOptions("two"), deps);
-      assert.equal(first.text, "hello world (1)");
-      assert.equal(second.text, "hello world (2)");
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.deepEqual(methods, ["initialize", "session/new", "session/prompt", "session/prompt"]);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("two DSH sessions get isolated ACP hosts", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    const a = mockAgent(dir, "a");
-    const b = mockAgent(dir, "b");
-    try {
-      const first = await collectedStream(userOptions("one"), { director, ctx: mockCtx(a) });
-      const other = await collectedStream(userOptions("one"), { director, ctx: mockCtx(b) });
-      assert.equal(first.text, "hello world (1)");
-      assert.equal(other.text, "hello world (1)");
-      assert.notEqual(director.hostFor("a"), director.hostFor("b"));
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("a missing workspace or empty user prompt ends the stream with a clear error", async () => {
-  const director = new AcpDirector(fakeConfig());
-  try {
-    const missing = await collectedStream(userOptions("hi"), {
-      director,
-      ctx: mockCtx(mockAgent(""))
-    });
-    assert.equal(missing.finish.reason.kind, "error");
-    assert.equal(missing.finish.reason.failure.message, NO_WORKSPACE_MESSAGE);
-    const empty = await collectedStream(userOptions(""), {
-      director,
-      ctx: mockCtx(mockAgent("/tmp"))
-    });
-    assert.equal(empty.finish.reason.kind, "error");
-    assert.equal(empty.finish.reason.failure.message, noPromptMessage("CodeBuddy"));
-    const agyEmpty = await collectedStream({ provider: "agy", model: "gemini-4-neon", messages: [] }, {
-      director,
-      ctx: mockCtx({ id: "s-agy", session: { header: { cwd: "/tmp", agentPreset: "agy" } } })
-    });
-    assert.equal(agyEmpty.finish.reason.failure.message, noPromptMessage("Antigravity"));
-  } finally {
-    director.dispose();
-  }
-});
-
-test("permission requests go through the option overlay and never auto-approve", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      const pending = collectedStream(userOptions("need permission"), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      const answered = answerSoon({ optionId: "allow-once", decision: "allow-once" });
-      const seen = await pending;
-      assert.equal((await answered).ok, true);
-      assert.match(seen.text, /chose allow-once/);
-      const cards = cardsOf(seen.text);
-      assert.ok(cards.some((card) => card.permission && card.permission.resolved === true));
-      const outcome = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .find((row) => row.type === "permission-outcome");
-      assert.equal(outcome.outcome.outcome.outcome, "selected");
-      assert.equal(outcome.outcome.outcome.optionId, "allow-once");
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("a missing agent or overlay decision rejects, and abort cancels", async () => {
-  assert.equal(await decisionFromApproval({}, undefined, { title: "edit" }), "reject");
-  assert.equal(await decisionFromApproval({}, { id: "a" }, { title: "edit" }), "reject");
-  const allowed = decisionFromApproval({}, { id: "a" }, {
-    id: "r-allow",
-    title: "edit",
-    options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }]
-  });
-  assert.equal(answerPermission("r-allow", { optionId: "allow-once" }).ok, true);
-  assert.deepEqual(await allowed, { optionId: "allow-once" });
-  const rejected = decisionFromApproval({}, { id: "a" }, { id: "r-reject", title: "edit" });
-  assert.equal(answerPermission("r-reject", { decision: "reject" }).ok, true);
-  assert.equal(await rejected, "reject");
-  const cancelled = decisionFromApproval({}, { id: "a" }, { id: "r-cancel", title: "edit" });
-  assert.equal(answerPermission("r-cancel", { decision: "cancelled" }).ok, true);
-  assert.equal(await cancelled, "cancelled");
-  const abort = new AbortController();
-  abort.abort();
-  assert.equal(await decisionFromApproval({}, { id: "a" }, { id: "r-abort", title: "edit" }, abort.signal), "cancelled");
-});
-
-test("danger-full-access sessions allow ACP permissions without official approval.request", async () => {
-  let called = 0;
-  const agent = mockAgent("/tmp");
-  const ctx = mockCtx(agent, {
-    async request() {
-      called += 1;
-      return "rejected";
-    },
-    effectivePolicy() { return "never"; }
-  }, {
-    permissionPresets: { current() { return "danger-full-access"; } }
-  });
-  assert.equal(isFullAccessSession(ctx, agent), true);
-  assert.equal(await decisionFromApproval(ctx, agent, { title: "Bash：ls" }), "allow-once");
-  assert.equal(await decisionFromApproval(ctx, agent, {
-    title: "Bash：ls",
-    options: [{ optionId: "allow-always", name: "Always", kind: "allow_always" }]
-  }), "allow-always");
-  assert.equal(called, 0);
-});
-
-test("workspace-write sessions still go through the option overlay", async () => {
-  const agent = mockAgent("/tmp");
-  const ctx = mockCtx(agent, undefined, {
-    permissionPresets: { current() { return "workspace-write"; } }
-  });
-  assert.equal(isFullAccessSession(ctx, agent), false);
-  const pending = decisionFromApproval(ctx, agent, { id: "r-ws", title: "Bash：ls" });
-  assert.deepEqual(pendingPermissionIds(), ["r-ws"]);
-  assert.equal(answerPermission("r-ws", { decision: "allow-once" }).ok, true);
-  assert.equal(await pending, "allow-once");
-});
-
-test("aborting a mid-turn permission cancels it to the agent", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    const abort = new AbortController();
-    try {
-      const pending = collectedStream(userOptions("need permission then drop", { signal: abort.signal }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      const abortWhenAsked = (async () => {
-        const start = Date.now();
-        while (Date.now() - start < 3000) {
-          if (pendingPermissionIds().length > 0) {
-            abort.abort();
-            return;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-        throw new Error("permission never appeared");
-      })();
-      const seen = await pending;
-      await abortWhenAsked;
-      assert.equal(seen.finish.reason.kind, "aborted");
-      const deadline = Date.now() + 3000;
-      let outcome;
-      while (Date.now() < deadline) {
-        try {
-          const lines = (await readFile(trace, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-          outcome = lines.find((row) => row.type === "permission-outcome");
-          if (outcome !== undefined) break;
-        } catch {}
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      assert.ok(outcome, "agent should receive a cancelled permission outcome");
-      const result = outcome.outcome.outcome;
-      assert.equal(result.outcome, "cancelled");
-      assert.equal(result.optionId, undefined);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-
-test("aborting a hanging ACP turn ends the stream as aborted", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_PROTOCOL: "2" }));
-    const abort = new AbortController();
-    try {
-      const pending = collectedStream(userOptions("hang-prompt please", { signal: abort.signal }), {
-        director,
-        ctx: mockCtx(mockAgent(dir))
-      });
-      setTimeout(() => abort.abort(), 40);
-      const seen = await pending;
-      assert.equal(seen.finish.reason.kind, "aborted");
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("auxiliary purpose requests never start an ACP process", async () => {
-  const director = new AcpDirector(fakeConfig());
-  try {
-    const seen = await collectedStream(userOptions("Write a README for the parser", { purpose: "session-title" }), {
-      director,
-      ctx: mockCtx(mockAgent("/tmp/unused"))
-    });
-    assert.equal(seen.text, "Write a README for the");
-    assert.equal(seen.finish.reason.kind, "stop");
-    assert.equal(director.hosts.size, 0);
-  } finally {
-    director.dispose();
-  }
-});
-
-test("a compaction purpose is refused instead of answered with a title", async () => {
-  const director = new AcpDirector(fakeConfig());
-  try {
-    const seen = await collectedStream(userOptions("Summarise this long conversation", { purpose: "compaction" }), {
-      director,
-      ctx: mockCtx(mockAgent("/tmp/unused"))
-    });
-    assert.equal(seen.finish.reason.kind, "error");
-    assert.equal(seen.finish.reason.failure.code, "UNSUPPORTED");
-    // Nothing was streamed as正文: a title here would silently replace the summary.
-    assert.equal(seen.text, "");
-    assert.equal(director.hosts.size, 0);
-  } finally {
-    director.dispose();
-  }
-});
-
-function titleRequest(messages, seq = 10) {
-  return {
+  const run = await runOfficialLoop({
     provider: "codebuddy",
-    model: "codebuddy",
-    purpose: "session-title",
-    messages: [
-      { role: "system", content: [{ type: "text", text: "Create a concise title for an AI coding-assistant session." }] },
-      {
-        role: "user",
-        content: [{
-          type: "text",
-          text: `Generate the session title from this JSON array of human messages:\n${JSON.stringify(messages.map((text) => ({ seq, text })))}`
-        }]
-      }
-    ]
-  };
-}
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+  }, { director, ctx, agent });
 
-test("session-title requests decode the framed human messages", () => {
-  assert.deepEqual(titleMessagesOf(titleRequest(["请介绍下你自己"]).messages), [{ seq: 10, text: "请介绍下你自己" }]);
-  assert.equal(titleMessagesOf([{ role: "user", content: [{ type: "text", text: "plain prompt" }] }]), null);
-  assert.equal(
-    titleFromTitleRequest({ messages: [{ role: "user", content: [{ type: "text", text: "plain prompt" }] }] }),
-    "plain prompt"
-  );
-  assert.equal(titleFromTitleRequest(titleRequest([""])), "");
-  assert.equal(
-    titleFromTitleRequest(titleRequest(['@"sql/茂名工程/4. 已上线/20261127/script.sql" @mmcp/ 检查脚本中的提示词是否与测试环境一致'])),
-    "检查脚本中的提示词是"
-  );
-  assert.equal(
-    titleFromTitleRequest(titleRequest(["@dsh-acp-client/"])),
-    "@dsh-acp-client/"
-  );
+  assert.equal(run.steps.length, 1);
+  assert.equal(run.reasoning, "thinking...");
+  assert.equal(run.finalText, "Hello world");
+  assert.equal(run.steps[0].finish.kind, "stop");
+  assert.deepEqual(run.steps[0].usage, { inputTokens: 10, outputTokens: 5 });
+  assert.equal(run.sessionEvents.length, 0);
 });
 
-test("session-title uses the user's words, never the instruction text", async () => {
-  const director = new AcpDirector(fakeConfig());
-  try {
-    const seen = await collectedStream(titleRequest(["请介绍下你自己"]), {
-      director,
-      ctx: mockCtx(mockAgent("/tmp/unused"))
+test("multi-step official loop emits tool-call, tool/call, tool/result with meta.diffs, and clean final answer step", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  let finishTool;
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({ type: "thought", text: "Checking file" });
+    onEvent({
+      type: "tool",
+      toolCallId: "tc-1",
+      name: "edit_file",
+      kind: "edit",
+      title: "Edit /repo/a.js",
+      status: "in_progress",
+      rawInput: { file_path: "/repo/a.js", old_string: "a", new_string: "b" }
     });
-    assert.equal(seen.text, "请介绍下你自己");
-    assert.doesNotMatch(seen.text, /Generate the session title/);
-    assert.equal(seen.finish.reason.kind, "stop");
-    assert.equal(director.hosts.size, 0);
+    // Wait until the loop has logged `tool/call` while tool is still running!
+    await new Promise((resolve) => { finishTool = resolve; });
+    onEvent({
+      type: "tool",
+      toolCallId: "tc-1",
+      status: "completed",
+      content: [{ type: "diff", path: "/repo/a.js", oldText: "a", newText: "b" }],
+      rawOutput: "Applied edit"
+    });
+    onEvent({ type: "text", text: "Done editing." });
+  });
+  const director = { hostFor: () => host };
+  const turnRegistry = new AcpTurnRegistry();
 
-    const ascii = await collectedStream(
-      titleRequest(["Can you fix the failing **unit** tests in `lib/stream.js`?"]),
-      { director, ctx: mockCtx(mockAgent("/tmp/unused")) }
-    );
-    assert.equal(ascii.text, "Can you fix the failing");
-    assert.equal(director.hosts.size, 0);
-  } finally {
-    director.dispose();
-  }
-});
-
-test("agentOf prefers the loop initiator and falls back to session id lookup", () => {
-  const agent = mockAgent("/tmp/p", "s1");
-  assert.equal(agentOf(mockCtx(agent), { sessionId: "s1" }), agent);
-  const ctx = {
-    agents: {
-      currentInitiator: () => undefined,
-      get: (id) => id === "s1" ? agent : undefined
+  // Trigger tool completion once `tool/call` is logged in session!
+  const origAppend = agent.session.append.bind(agent.session);
+  agent.session.append = (type, data, intent) => {
+    const res = origAppend(type, data, intent);
+    if (type === "tool/call" && finishTool) {
+      setImmediate(finishTool);
     }
+    return res;
   };
-  assert.equal(agentOf(ctx, { sessionId: "s1" }), agent);
-  assert.equal(agentOf({}, {}), undefined);
-});
 
-test("finishError carries a machine code", () => {
-  const chunk = finishError("nope", "INVALID_ARGS");
-  assert.equal(chunk.reason.kind, "error");
-  assert.equal(chunk.reason.failure.code, "INVALID_ARGS");
-});
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "edit a.js" }] }]
+  }, { director, ctx, agent, turnRegistry });
 
-test("selectedModelId prefers config.model over options.model", () => {
-  assert.equal(selectedModelId({ model: "hy4std" }), "hy4std");
-  assert.equal(selectedModelId({ model: "hy4std", config: { model: "glm-5.3" } }), "glm-5.3");
-  assert.equal(selectedModelId({}), "");
-});
-
-test("selectedReasoningEffort reads official options or config", () => {
-  assert.equal(selectedReasoningEffort({ reasoningEffort: "high" }), "high");
-  assert.equal(selectedReasoningEffort({ reasoningEffort: "high", config: { reasoningEffort: "low" } }), "high");
-  assert.equal(selectedReasoningEffort({ config: { reasoningEffort: "xhigh" } }), "xhigh");
-  assert.equal(selectedReasoningEffort({}), "");
-});
-
-test("choosing a CodeBuddy model calls official session/set_config_option before prompt", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("hello there", { model: "hy4std" }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const rows = (await readFile(trace, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-      const requests = rows.filter((row) => row.type === "request");
-      assert.deepEqual(requests.map((row) => row.method), [
-        "initialize",
-        "session/new",
-        "session/set_config_option",
-        "session/prompt"
-      ]);
-      const switchReq = requests.find((row) => row.method === "session/set_config_option");
-      assert.equal(switchReq.params.configId, "model");
-      assert.equal(switchReq.params.value, "hy4std");
-      assert.equal(typeof switchReq.params.sessionId, "string");
-      assert.notEqual(switchReq.params.sessionId, "");
-    } finally {
-      director.dispose();
-    }
+  assert.equal(run.steps.length, 2);
+  // Step 1: reasoning + official tool-call block
+  assert.equal(run.steps[0].finish.kind, "tool-calls");
+  assert.equal(run.steps[0].toolCalls.length, 1);
+  assert.equal(run.steps[0].toolCalls[0].name, "edit");
+  assert.equal(run.steps[0].toolCalls[0].id, "tc-1");
+  // Official durable session events logged by AcpToolExecutor
+  assert.equal(run.sessionEvents.length, 2);
+  assert.equal(run.sessionEvents[0].type, "tool/call");
+  assert.equal(run.sessionEvents[0].data.callId, "tc-1");
+  assert.equal(run.sessionEvents[0].data.name, "edit");
+  assert.equal(run.sessionEvents[1].type, "tool/result");
+  assert.equal(run.sessionEvents[1].data.message.toolCallId, "tc-1");
+  assert.equal(run.sessionEvents[1].data.message.isError, false);
+  assert.equal(run.sessionEvents[1].data.message.content[0].text, "Applied edit");
+  assert.deepEqual(run.sessionEvents[1].data.meta, {
+    path: "/repo/a.js",
+    diffs: [{ path: "/repo/a.js", oldText: "a", newText: "b" }]
   });
+  assert.deepEqual(run.sessionEvents[1].intent, { surfaceOp: "append", sourceEventSeqs: [1] });
+  // Step 2: clean final answer with zero tool-call blocks (so official TurnProcessNodeView folds Step 1!)
+  assert.equal(run.steps[1].toolCalls.length, 0);
+  assert.equal(run.steps[1].finish.kind, "stop");
+  assert.equal(run.finalText, "Done editing.");
 });
 
-test("falls back to session/set_model when set_config_option is missing", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({
-      FAKE_ACP_TRACE: trace,
-      FAKE_ACP_NO_SET_CONFIG: "1"
-    }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("hello there", { config: { model: "kimi-k3.1-pro" } }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const requests = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request");
-      assert.deepEqual(requests.map((row) => row.method), [
-        "initialize",
-        "session/new",
-        "session/set_config_option",
-        "session/set_model",
-        "session/prompt"
-      ]);
-      const fallback = requests.find((row) => row.method === "session/set_model");
-      assert.equal(fallback.params.model, "kimi-k3.1-pro");
-      assert.equal(typeof fallback.params.sessionId, "string");
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("the dummy codebuddy model does not send a model switch", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      await collectedStream(userOptions("one", { model: "codebuddy" }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.deepEqual(methods, ["initialize", "session/new", "session/prompt"]);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-function injectError(name) {
-  return new Error(`cannot get property "${name}" without inject`);
-}
-
-function throwingCtx() {
-  return {
-    get agents() { throw injectError("agents"); },
-    get approval() { throw injectError("approval"); }
-  };
-}
-
-test("agentOf and decisionFromApproval swallow Cordis inject getter throws", async () => {
-  const ctx = throwingCtx();
-  assert.equal(agentOf(ctx, { sessionId: "s1" }), undefined);
-  assert.equal(await decisionFromApproval(ctx, { id: "a" }, { title: "edit" }), "reject");
-});
-
-test("streamTurn does not crash when agents and approval getters throw inject errors", async () => {
-  const director = new AcpDirector(fakeConfig());
-  try {
-    const seen = await collectedStream(userOptions("hi"), { director, ctx: throwingCtx() });
-    assert.equal(seen.finish.reason.kind, "error");
-    assert.equal(seen.finish.reason.failure.message, NO_WORKSPACE_MESSAGE);
-    assert.notEqual(seen.finish.reason.failure.message, injectError("agents").message);
-  } finally {
-    director.dispose();
-  }
-});
-
-test("choosing a reasoning effort calls official session/set_config_option for thought_level", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("hello there", { model: "hy4std", reasoningEffort: "high" }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const requests = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request");
-      assert.deepEqual(requests.map((row) => row.method), [
-        "initialize",
-        "session/new",
-        "session/set_config_option",
-        "session/set_config_option",
-        "session/prompt"
-      ]);
-      const configReqs = requests.filter((row) => row.method === "session/set_config_option");
-      assert.equal(configReqs[0].params.configId, "model");
-      assert.equal(configReqs[0].params.value, "hy4std");
-      assert.equal(configReqs[1].params.configId, "thought_level");
-      assert.equal(configReqs[1].params.value, "high");
-      assert.equal(typeof configReqs[1].params.sessionId, "string");
-      assert.notEqual(configReqs[1].params.sessionId, "");
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("the current thought_level value is not sent again, and config.reasoningEffort is accepted", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      await collectedStream(userOptions("hello there", { config: { reasoningEffort: "enabled" } }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.deepEqual(methods, ["initialize", "session/new", "session/prompt"]);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("ACP v2 model and effort switches send the tagged config value", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace, FAKE_ACP_PROTOCOL: "2" }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("hello there", { model: "glm-5.3", reasoningEffort: "high" }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const requests = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request");
-      const configReqs = requests.filter((row) => row.method === "session/set_config_option");
-      assert.equal(configReqs.length, 2);
-      for (const req of configReqs) {
-        // The v2 SDK validates this shape; the flat v1 shape is -32602.
-        assert.equal(req.params.type, "id");
-        assert.equal(typeof req.params.value, "string");
-      }
-      assert.equal(configReqs[0].params.configId, "model");
-      assert.equal(configReqs[0].params.value, "glm-5.3");
-      assert.equal(configReqs[1].params.configId, "thought_level");
-      assert.equal(configReqs[1].params.value, "high");
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("ACP v2 never guesses thought_level when the agent advertises no effort option", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({
-      FAKE_ACP_TRACE: trace,
-      FAKE_ACP_PROTOCOL: "2",
-      FAKE_ACP_NO_CATALOG: "1"
-    }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("hello there", { reasoningEffort: "high" }), {
-        director,
-        ctx: mockCtx(agent)
-      });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.deepEqual(methods, ["initialize", "session/new", "session/prompt"]);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("streamTurn forwards mixed text and image ACP blocks in official order", async () => {
-
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream({
-        provider: "codebuddy",
-        model: "codebuddy",
-        messages: [
-          { role: "system", content: [{ type: "text", text: "DSH persona stays here" }] },
-          { role: "user", content: [
-            { type: "text", text: "look at " },
-            { type: "image", attachment: IMAGE_REF },
-            { type: "text", text: " please" }
-          ] }
+test("ACP plan events emit official todo_write tool calls and results", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({
+      type: "plan",
+      planId: "p1",
+      action: "update",
+      plan: {
+        entries: [
+          { content: "Inspect code", status: "completed" },
+          { content: "Refactor", status: "in_progress" }
         ]
-      }, { director, ctx: mockCtx(agent, undefined, { attachments: readableAttachments() }) });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const prompt = promptRequests(await readFile(trace, "utf8"))[0].params.prompt;
-      assert.deepEqual(prompt, [
-        { type: "text", text: "look at " },
-        { type: "image", data: PNG_BASE64, mimeType: "image/png" },
-        { type: "text", text: " please" }
-      ]);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("streamTurn allows an image-only user turn", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream({
-        provider: "codebuddy",
-        model: "codebuddy",
-        messages: [{ role: "user", content: [{ type: "image", attachment: IMAGE_REF }] }]
-      }, { director, ctx: mockCtx(agent, undefined, { attachments: readableAttachments() }) });
-      assert.equal(seen.finish.reason.kind, "stop");
-      const prompt = promptRequests(await readFile(trace, "utf8"))[0].params.prompt;
-      assert.equal(prompt.length, 1);
-      assert.equal(prompt[0].type, "image");
-      assert.equal(prompt[0].mimeType, "image/png");
-      assert.equal(prompt[0].data, PNG_BASE64);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("streamTurn fails closed when an image cannot be read", async () => {
-  const director = new AcpDirector(fakeConfig());
-  try {
-    const seen = await collectedStream({
-      provider: "codebuddy",
-      model: "codebuddy",
-      messages: [{ role: "user", content: [{ type: "image", attachment: IMAGE_REF }] }]
-    }, {
-      director,
-      ctx: mockCtx(mockAgent("/tmp"), undefined, {
-        attachments: { async readImage() { throw new Error("corrupt"); } }
-      })
-    });
-    assert.equal(seen.finish.reason.kind, "error");
-    assert.equal(seen.finish.reason.failure.message, IMAGE_READ_ERROR);
-  } finally {
-    director.dispose();
-  }
-});
-
-test("streamTurn emits a usage chunk from official PromptResponse.usage and diffs later totals", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig({
-      FAKE_ACP_USAGE_TURNS: JSON.stringify([
-        { inputTokens: 100, outputTokens: 40, totalTokens: 140, cachedReadTokens: 8 },
-        { inputTokens: 250, outputTokens: 90, totalTokens: 340, cachedReadTokens: 20 }
-      ])
-    }));
-    const agent = mockAgent(dir, "usage-session");
-    const deps = { director, ctx: mockCtx(agent) };
-    try {
-      const first = await collectedStream(userOptions("one"), deps);
-      const second = await collectedStream(userOptions("two"), deps);
-      assert.deepEqual(first.usages, [{
-        inputTokens: 100,
-        outputTokens: 40,
-        totalTokens: 140,
-        cacheReadTokens: 8
-      }]);
-      assert.deepEqual(second.usages, [{
-        inputTokens: 150,
-        outputTokens: 50,
-        totalTokens: 200,
-        cacheReadTokens: 12
-      }]);
-      const finish = second.chunks.filter((chunk) => chunk.type === "finish").at(-1);
-      const usageIndex = second.chunks.findIndex((chunk) => chunk.type === "usage");
-      const finishIndex = second.chunks.lastIndexOf(finish);
-      assert.ok(usageIndex >= 0 && usageIndex < finishIndex);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("streamTurn does not invent usage when the agent reports none, and skips a non-monotonic later total", async () => {
-  await withWorkspace(async (dir) => {
-    const silent = new AcpDirector(fakeConfig());
-    const agent = mockAgent(dir, "silent");
-    try {
-      const seen = await collectedStream(userOptions("hello there"), { director: silent, ctx: mockCtx(agent) });
-      assert.deepEqual(seen.usages, []);
-    } finally {
-      silent.dispose();
-    }
-
-    const shrinking = new AcpDirector(fakeConfig({
-      FAKE_ACP_USAGE_TURNS: JSON.stringify([
-        { inputTokens: 100, outputTokens: 40, totalTokens: 140 },
-        { inputTokens: 80, outputTokens: 30, totalTokens: 110 }
-      ])
-    }));
-    const other = mockAgent(dir, "shrink");
-    const deps = { director: shrinking, ctx: mockCtx(other) };
-    try {
-      const first = await collectedStream(userOptions("one"), deps);
-      const second = await collectedStream(userOptions("two"), deps);
-      assert.equal(first.usages.length, 1);
-      assert.deepEqual(second.usages, []);
-    } finally {
-      shrinking.dispose();
-    }
-  });
-});
-
-test("usage_update size is preferred over the hardcoded context window", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig({
-      FAKE_ACP_USAGE_UPDATE: JSON.stringify({ used: 48000, size: 200000 })
-    }));
-    const adapter = new CodeBuddyAdapter({ director });
-    const before = await adapter.resolveModel("codebuddy", "glm-5.3");
-    assert.equal(before.context.contextWindow, 1_000_000);
-    try {
-      const seen = await collectedStream(userOptions("hello there"), {
-        director,
-        ctx: mockCtx(mockAgent(dir))
-      });
-      assert.equal(seen.finish.reason.kind, "stop");
-      assert.deepEqual(seen.usages, []);
-      assert.equal(director.reportedContextWindow, 200000);
-      const after = await adapter.resolveModel("codebuddy", "glm-5.3");
-      assert.equal(after.context.contextWindow, 200000);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("later session text is not blocked while a permission is waiting", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    const agent = mockAgent(dir);
-    let sawLiveText = false;
-    try {
-      const chunks = [];
-      const pending = (async () => {
-        for await (const chunk of streamTurn(userOptions("need live-permission"), {
-          director,
-          ctx: mockCtx(agent)
-        })) {
-          chunks.push(chunk);
-          const text = chunks.filter((item) => item.type === "text-delta").map((item) => item.text).join("");
-          if (text.includes("working while we wait") && !sawLiveText) {
-            sawLiveText = true;
-            const ids = pendingPermissionIds();
-            if (ids.length > 0) answerPermission(ids[0], { decision: "allow-once" });
-          }
-        }
-        return collect(chunks);
-      })();
-      const seen = await Promise.race([
-        pending,
-        new Promise((_, reject) => setTimeout(() => reject(new Error("permission blocked later session updates")), 3000))
-      ]);
-      assert.equal(sawLiveText, true);
-      assert.match(seen.text, /working while we wait/);
-      assert.match(seen.text, /chose allow-once/);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("allow_always is selected by optionId and is not remembered by the client", async () => {
-  await withWorkspace(async (dir) => {
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_TRACE: trace }));
-    const agent = mockAgent(dir);
-    try {
-      const seen = await collectedStream(userOptions("need always permission"), {
-        director,
-        ctx: mockCtx(agent, {
-          async request() {
-            return "allowed-once";
-          }
-        }, {
-          permissionPresets: { current() { return "danger-full-access"; } }
-        })
-      });
-      assert.match(seen.text, /chose allow-always/);
-      const outcome = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .find((row) => row.type === "permission-outcome");
-      assert.equal(outcome.outcome.outcome.outcome, "selected");
-      assert.equal(outcome.outcome.outcome.optionId, "allow-always");
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-
-test("danger-full-access does not auto-approve question prompts", async () => {
-  const ctx = {
-    permissionPresets: { current() { return "danger-full-access"; } }
-  };
-  const agent = { id: "a", session: {} };
-  assert.equal(isFullAccessSession(ctx, agent), true);
-  const pending = decisionFromApproval(ctx, agent, {
-    id: "r-questions",
-    title: "Ask",
-    questions: [{ question: "Which file?", options: [{ label: "a.ts" }] }],
-    options: [{ optionId: "allow-once", name: "Submit", kind: "allow_once" }]
-  });
-  assert.equal(answerPermission("r-questions", { answers: { "Which file?": "a.ts" } }).ok, true);
-  const result = await pending;
-  assert.equal(typeof result, "object");
-  assert.equal(result.answers["Which file?"], "a.ts");
-});
-
-test("streamTurn emits a plan fence in process-summary language", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    try {
-      const seen = await collectedStream(userOptions("show-plan please"), {
-        director,
-        ctx: mockCtx(mockAgent(dir))
-      });
-      assert.match(seen.text, /```dsh-acp-plan/);
-      assert.match(seen.text, /正在执行 2 步计划/);
-      assert.match(seen.text, /plan ready/);
-      assert.equal(seen.chunks.some((chunk) => chunk.type === "tool-call"), false);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("streamTurn renders notice and compaction as one-line notice fences", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    try {
-      const notice = await collectedStream(userOptions("notice-me"), {
-        director,
-        ctx: mockCtx(mockAgent(dir))
-      });
-      assert.match(notice.text, /```dsh-acp-notice/);
-      assert.match(notice.text, /agent notice/);
-      const compact = await collectedStream(userOptions("compact-me"), {
-        director,
-        ctx: mockCtx(mockAgent(dir, "session-2"))
-      });
-      assert.match(compact.text, /```dsh-acp-notice/);
-      assert.match(compact.text, /已压缩上下文|compacted/);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("subagent tools stay on the parent card instead of becoming top-level tool fences", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    try {
-      const seen = await collectedStream(userOptions("subagent-me"), {
-        director,
-        ctx: mockCtx(mockAgent(dir))
-      });
-      assert.match(seen.text, /```dsh-acp-subagent/);
-      assert.match(seen.text, /Explore/);
-      const tools = latestToolsFromText(seen.text);
-      const childTool = tools.find((item) => item.toolCallId === "child-read");
-      assert.equal(childTool, undefined);
-      const card = tools.find((item) => item.type === "subagent");
-      assert.ok(card);
-      assert.equal(card.entries[0].toolCallId, "child-read");
-      assert.match(seen.text, /parent after child/);
-    } finally {
-      director.dispose();
-    }
-  });
-});
-
-test("elicitation/create is answered through the form overlay", async () => {
-  await withWorkspace(async (dir) => {
-    const director = new AcpDirector(fakeConfig());
-    try {
-      const pending = collectedStream(userOptions("elicit-me"), {
-        director,
-        ctx: mockCtx(mockAgent(dir))
-      });
-      const started = Date.now();
-      let ids = [];
-      while (Date.now() - started < 3000) {
-        ids = pendingPermissionIds();
-        if (ids.length > 0) break;
-        await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      assert.ok(ids.length > 0, "expected a pending elicitation");
-      assert.equal(answerPermission(ids[0], { reply: JSON.stringify({ color: "red" }) }).ok, true);
-      const seen = await pending;
-      assert.match(seen.text, /```dsh-acp-elicit/);
-      assert.match(seen.text, /form accept/);
-    } finally {
-      director.dispose();
-    }
+    });
+    onEvent({ type: "text", text: "Plan ready" });
   });
+
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "plan it" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent });
+
+  assert.equal(run.steps.length, 2);
+  assert.equal(run.steps[0].toolCalls[0].name, "todo_write");
+  assert.deepEqual(JSON.parse(run.steps[0].toolCalls[0].arguments), {
+    todos: [
+      { content: "Inspect code", status: "completed" },
+      { content: "Refactor", status: "in_progress" }
+    ]
+  });
+  assert.equal(run.sessionEvents[0].type, "tool/call");
+  assert.equal(run.sessionEvents[1].type, "tool/result");
+  assert.equal(run.finalText, "Plan ready");
 });
 
-test("session/load resumes a saved ACP session and drops replayed history", async () => {
+test("subagent events emit official subagent tool call and settle on completion", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  let finishSub;
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({ type: "subagent", id: "child-1", title: "Explore repo", status: "running" });
+    onEvent({ type: "session_message", recipientSessionId: "child-1", text: "find tests" });
+    await new Promise((r) => { finishSub = r; });
+    onEvent({ type: "session_message", senderSessionId: "child-1", text: "Found 10 tests" });
+    onEvent({ type: "subagent", id: "child-1", status: "done" });
+    onEvent({ type: "text", text: "All done" });
+  });
+
+  const origAppend = agent.session.append.bind(agent.session);
+  agent.session.append = (type, data, intent) => {
+    const res = origAppend(type, data, intent);
+    if (type === "tool/call" && finishSub) setImmediate(finishSub);
+    return res;
+  };
+
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "delegate" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent });
+
+  assert.equal(run.steps[0].toolCalls[0].name, "subagent");
+  assert.equal(run.sessionEvents[1].data.message.content[0].text, "Found 10 tests");
+  assert.equal(run.finalText, "All done");
+});
+
+test("official approval.request handles tool permissions, and danger-full-access auto-allows tools only", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const requests = [];
+  const ctx = makeCtx(agent, {
+    permissionPreset: "workspace-write",
+    approval: {
+      async request(req) {
+        requests.push(req);
+        if (req.callId === "c-allow") return "allowed-once";
+        if (req.callId === "c-cancel") return "cancelled";
+        return "rejected";
+      }
+    }
+  });
+  const options = [
+    { optionId: "allow-once", kind: "allow_once" },
+    { optionId: "reject-once", kind: "reject_once" }
+  ];
+
+  assert.equal(await decisionFromApproval(ctx, agent, { id: "1", toolCallId: "c-allow", title: "Run bash", options }, undefined, "bash"), "allow-once");
+  assert.equal(await decisionFromApproval(ctx, agent, { id: "2", toolCallId: "c-deny", title: "Run bash", options }, undefined, "bash"), "reject");
+  assert.equal(await decisionFromApproval(ctx, agent, { id: "3", toolCallId: "c-cancel", title: "Run bash", options }, undefined, "bash"), "cancelled");
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].toolName, "bash");
+
+  // Full access auto-allows tool permissions without calling approval.request
+  const fullCtx = makeCtx(agent, {
+    permissionPreset: FULL_ACCESS_PRESET,
+    approval: { async request() { throw new Error("should not be called"); } }
+  });
+  assert.equal(isFullAccessSession(fullCtx, agent), true);
+  assert.equal(await decisionFromApproval(fullCtx, agent, { id: "4", title: "Run bash", options }), "allow-once");
+
+  // Missing approval service fails closed
+  const noApprovalCtx = makeCtx(agent, { permissionPreset: "workspace-write" });
+  assert.equal(await decisionFromApproval(noApprovalCtx, agent, { id: "5", title: "Run bash", options }), "reject");
+});
+
+test("question prompts and elicitations use official ctx.userQuestions.ask (never auto-approved)", async () => {
+  const agent = makeAgent({ cwd: "/repo", permissionPreset: FULL_ACCESS_PRESET });
+  const asked = [];
+  const ctx = makeCtx(agent, {
+    permissionPreset: FULL_ACCESS_PRESET,
+    userQuestions: {
+      async ask(req) {
+        asked.push(req);
+        if (req.questions[0].id === "color") {
+          return { answers: [{ id: "color", selected: ["Red"] }] };
+        }
+        return { answers: [{ id: req.questions[0].id, selected: ["a.ts"] }] };
+      }
+    }
+  });
+
+  const qResult = await decisionFromApproval(ctx, agent, {
+    id: "q1",
+    questions: [{ question: "Which file?", options: [{ label: "a.ts" }, { label: "b.ts" }] }],
+    options: [{ optionId: "submit", kind: "allow_once" }]
+  });
+  assert.deepEqual(qResult, { optionId: JSON.stringify({ "Which file?": ["a.ts"] }) });
+
+  // Elicitation inside a full turn routes through userQuestions.ask -> host.resolveElicitation
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({
+      type: "elicitation",
+      id: "e1",
+      title: "Pick color",
+      form: {
+        message: "Pick color",
+        fields: [{ name: "color", title: "Color", kind: "choice", options: [{ value: "red", label: "Red" }] }]
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    onEvent({ type: "text", text: "Color received" });
+  });
+
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "ask color" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent });
+
+  assert.equal(run.finalText, "Color received");
+  assert.equal(host.resolvedElicitations.length, 1);
+  assert.equal(host.resolvedElicitations[0].reply, JSON.stringify({ color: "red" }));
+  assert.equal(asked.length, 2);
+});
+
+test("createAcpToolExecutor serves ACP presets and delegates to root executor after switching to standard", async () => {
+  let preset = "agy";
+  const agent = makeAgent({ id: "s-switch", cwd: "/repo", preset: "agy" });
+  const turnRegistry = new AcpTurnRegistry();
+  const rootCalls = [];
+  const rootExecutor = {
+    describe: () => ({ schemas: [{ name: "bash" }], knownNames: ["bash"] }),
+    execute: async (input) => { rootCalls.push(input); return { results: [], additionalContexts: [], concluded: false }; }
+  };
+  const executor = createAcpToolExecutor({
+    agent,
+    turnRegistry,
+    rootTools: () => ({ selectExecutor: () => rootExecutor }),
+    agentPresets: () => ({ presetForSession: () => preset })
+  });
+
+  // Under ACP preset: exposes zero DSH tool schemas
+  assert.deepEqual(executor.describe([]), { schemas: [], knownNames: [] });
+
+  // After switching blank session to standard: delegates cleanly to root executor
+  preset = "standard";
+  assert.deepEqual(executor.describe([]), { schemas: [{ name: "bash" }], knownNames: ["bash"] });
+  await executor.execute({ calls: [], agent });
+  assert.equal(rootCalls.length, 1);
+});
+
+test("aborting mid-tool marks tool/result as interrupted and cleans up turnRegistry", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  const ac = new AbortController();
+  const turnRegistry = new AcpTurnRegistry();
+  const host = fakeHost(async ({ onEvent, signal }) => {
+    onEvent({
+      type: "tool",
+      toolCallId: "tc-slow",
+      name: "bash",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { command: "sleep 60" }
+    });
+    await new Promise((resolve) => {
+      signal.addEventListener("abort", resolve, { once: true });
+    });
+    throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+  });
+
+  const origAppend = agent.session.append.bind(agent.session);
+  agent.session.append = (type, data, intent) => {
+    const res = origAppend(type, data, intent);
+    if (type === "tool/call") setImmediate(() => ac.abort());
+    return res;
+  };
+
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    signal: ac.signal,
+    messages: [{ role: "user", content: [{ type: "text", text: "run slow" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent, turnRegistry });
+
+  assert.equal(run.sessionEvents[0].type, "tool/call");
+  assert.equal(run.sessionEvents[1].type, "tool/result");
+  assert.equal(run.sessionEvents[1].data.message.isError, true);
+  assert.equal(run.sessionEvents[1].data.error.code, "interrupted");
+  assert.equal(turnRegistry.get(agent.id), undefined);
+});
+
+test("end-to-end CodeBuddyAdapter + AcpDirector + fake-agent completes a real ACP turn", async () => {
   await withWorkspace(async (dir) => {
-    const store = createSessionStore({ path: join(dir, "sessions.json") });
-    const trace = join(dir, "trace.jsonl");
-    const agent = mockAgent(dir, "same");
-    const env = { FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_TRACE: trace };
-    const director = new AcpDirector(fakeConfig(env), { sessionStore: store });
+    const director = new AcpDirector(fakeConfig(), { idleTtlMs: 0 });
+    const turnRegistry = new AcpTurnRegistry();
+    const agent = makeAgent({ id: "real-1", cwd: dir, preset: "codebuddy" });
+    const ctx = makeCtx(agent, { permissionPreset: FULL_ACCESS_PRESET });
+    const adapter = new CodeBuddyAdapter({ director, ctx, turnRegistry });
     try {
-      const first = await collectedStream(userOptions("hello there"), { director, ctx: mockCtx(agent) });
-      assert.equal(first.text, "hello world (1)");
-      assert.equal(store.get("same", "codebuddy").acpSessionId, "sess-fake-1");
+      const steps = [];
+      let stepNum = 0;
+      while (stepNum < 5) {
+        stepNum += 1;
+        const blocks = [];
+        let finish;
+        for await (const chunk of adapter.stream({
+          provider: "codebuddy",
+          model: "default",
+          sessionId: agent.id,
+          messages: [{ role: "user", content: [{ type: "text", text: "hello from test" }] }]
+        })) {
+          if (chunk.type === "block-end") blocks.push(chunk.block);
+          if (chunk.type === "finish") finish = chunk.reason;
+        }
+        const toolCalls = blocks.filter((b) => b.type === "tool-call");
+        steps.push({ blocks, finish });
+        if (!finish || toolCalls.length === 0) break;
+        const res = await executeAcpToolBatch({ calls: toolCalls, agent, log: { turn: 1, step: stepNum } }, turnRegistry);
+        if (res.concluded) break;
+      }
+      const text = steps.flatMap((s) => s.blocks).filter((b) => b.type === "text").map((b) => b.text).join("");
+      assert.match(text, /hello world/);
+      assert.equal(steps.at(-1).finish.kind, "stop");
     } finally {
       director.dispose();
-    }
-    const director2 = new AcpDirector(fakeConfig(env), { sessionStore: store });
-    try {
-      const second = await collectedStream(userOptions("again"), { director: director2, ctx: mockCtx(agent) });
-      assert.equal(second.text.includes("replayed-history"), false);
-      assert.equal(second.text.includes("echo replay"), false);
-      assert.match(second.text, /hello world \(1\)/);
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.deepEqual(methods, ["initialize", "session/new", "session/prompt", "initialize", "session/load", "session/prompt"]);
-    } finally {
-      director2.dispose();
     }
   });
 });
 
-test("a failed session/load tells the user to send another message, then the next turn starts fresh", async () => {
+test("auxiliary requests, missing workspace, SessionLoadError, and helpers behave cleanly", async () => {
+  assert.equal(selectedModelId({ model: "m1" }), "m1");
+  assert.equal(selectedModelId({ config: { model: "m2" }, model: "m1" }), "m2");
+  assert.equal(selectedReasoningEffort({ reasoningEffort: "high" }), "high");
+  assert.equal(
+    titleFromTitleRequest({
+      messages: [{ role: "user", content: [{ type: "text", text: 'Generate:\n[{"text":"修复登录页白屏问题"}]' }] }]
+    }),
+    "修复登录页白屏问题"
+  );
+
+  // session-title purpose does not touch director
+  const titleChunks = [];
+  for await (const chunk of streamTurn({
+    purpose: "session-title",
+    provider: "codebuddy",
+    messages: [{ role: "user", content: [{ type: "text", text: "hello world" }] }]
+  }, {})) {
+    titleChunks.push(chunk);
+  }
+  assert.equal(titleChunks.find((c) => c.type === "text-delta").text, "hello world");
+
+  // Unsupported purpose fails cleanly
+  const unsupported = [];
+  for await (const chunk of streamTurn({ purpose: "compaction", provider: "codebuddy", messages: [] }, {})) {
+    unsupported.push(chunk);
+  }
+  assert.equal(unsupported.at(-1).reason.kind, "error");
+  assert.equal(unsupported.at(-1).reason.failure.code, "UNSUPPORTED");
+
+  // SessionLoadError surfaces clear Chinese message
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  const host = fakeHost(async () => {
+    throw new SessionLoadError("session-not-found", "missing", { agentName: "CodeBuddy" });
+  });
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent });
+  assert.equal(run.steps[0].finish.kind, "error");
+  assert.match(run.finalText, /无法恢复|会话/);
+});
+
+test("streamTurn reads image attachments and rejects missing workspace", async () => {
   await withWorkspace(async (dir) => {
-    const store = createSessionStore({ path: join(dir, "sessions.json") });
-    const trace = join(dir, "trace.jsonl");
-    const agent = mockAgent(dir, "same");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_TRACE: trace }), { sessionStore: store });
-    try {
-      await collectedStream(userOptions("hello there"), { director, ctx: mockCtx(agent) });
-    } finally {
-      director.dispose();
-    }
-    const fail = new AcpDirector(fakeConfig({
-      FAKE_ACP_LOAD_SESSION: "1",
-      FAKE_ACP_LOAD_FAIL: "1",
-      FAKE_ACP_TRACE: trace
-    }), { sessionStore: store });
-    try {
-      const seen = await collectedStream(userOptions("try again"), { director: fail, ctx: mockCtx(agent) });
-      assert.equal(seen.finish.reason.kind, "error");
-      assert.match(seen.text, /请再发送一条消息/);
-      assert.match(seen.finish.reason.failure.message, /请再发送一条消息/);
-      assert.equal(store.get("same", "codebuddy").startFresh, true);
-    } finally {
-      fail.dispose();
-    }
-    const fresh = new AcpDirector(fakeConfig({ FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_TRACE: trace }), { sessionStore: store });
-    try {
-      const third = await collectedStream(userOptions("new session"), { director: fresh, ctx: mockCtx(agent) });
-      assert.equal(third.finish.reason.kind, "stop");
-      assert.match(third.text, /hello world \(1\)/);
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.ok(methods.includes("session/load"));
-      assert.equal(methods.at(-2), "session/new");
-      assert.equal(methods.at(-1), "session/prompt");
-    } finally {
-      fresh.dispose();
-    }
-  });
-});
+    const imgPath = join(dir, "pic.png");
+    await writeFile(imgPath, Buffer.from([137, 80, 78, 71]));
+    let seenPrompt;
+    const agent = makeAgent({ cwd: dir });
+    const ctx = makeCtx(agent, {
+      attachments: {
+        async readImage() { return { ref: { mediaType: "image/png" }, data: Buffer.from([137, 80, 78, 71]) }; }
+      }
+    });
+    const host = fakeHost(async ({ prompt, onEvent }) => {
+      seenPrompt = prompt;
+      onEvent({ type: "text", text: "saw image" });
+    });
 
-test("catalog refresh does not call session/load even when a session id is stored", async () => {
-  await withWorkspace(async (dir) => {
-    const store = createSessionStore({ path: join(dir, "sessions.json") });
-    store.save("session-1", "codebuddy", { acpSessionId: "sess-fake-1", cwd: dir });
-    const trace = join(dir, "trace.jsonl");
-    const director = new AcpDirector(fakeConfig({ FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_TRACE: trace }), { sessionStore: store });
-    try {
-      await director.fetchCatalog(dir, "codebuddy");
-      const methods = (await readFile(trace, "utf8")).trim().split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((row) => row.type === "request")
-        .map((row) => row.method);
-      assert.deepEqual(methods, ["initialize", "session/new"]);
-      assert.equal(store.get("session-1", "codebuddy").acpSessionId, "sess-fake-1");
-      assert.equal(store.get("session-1", "codebuddy").startFresh, false);
-    } finally {
-      director.dispose();
-    }
-  });
-});
+    const run = await runOfficialLoop({
+      provider: "codebuddy",
+      model: "m1",
+      sessionId: agent.id,
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: "describe" },
+          { type: "image", attachment: { id: "att-1", mediaType: "image/png" } }
+        ]
+      }]
+    }, { director: { hostFor: () => host }, ctx, agent });
 
-test("a never-ask approval policy is not full access", () => {
-  // `never` means the host auto-rejects every approval question. Reading it as
-  // "nothing is asked, so allow everything" inverted the user's setting.
-  const ctx = { approval: { effectivePolicy() { return "never"; } } };
-  const agent = { id: "a", session: {} };
-  assert.equal(isFullAccessSession(ctx, agent), false);
+    assert.equal(run.finalText, "saw image");
+    assert.equal(seenPrompt.some((p) => p.type === "image"), true);
+
+    // Missing workspace returns INVALID_ARGS
+    const noWsAgent = makeAgent({ cwd: "" });
+    const noWsRun = await runOfficialLoop({
+      provider: "codebuddy",
+      model: "m1",
+      sessionId: noWsAgent.id,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }]
+    }, { director: { hostFor: () => host }, ctx: makeCtx(noWsAgent), agent: noWsAgent });
+    assert.equal(noWsRun.steps[0].finish.kind, "error");
+    assert.equal(noWsRun.steps[0].finish.failure.code, "INVALID_ARGS");
+  });
 });
