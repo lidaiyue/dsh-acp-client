@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   AGY_ACP_ARGS,
   AGY_ID,
-  AGY_NPX_SPEC,
   CLAUDE_ID,
   CLAUDE_NPX_SPEC,
   CODEBUDDY_ID,
@@ -174,7 +173,7 @@ test("grok agent id is passed through to the workspace registry", () => {
   assert.equal(launch.source, "config");
 });
 
-test("Antigravity prefers agy acp, then the agy-acp bridge, then the pinned npx bridge", () => {
+test("Antigravity stays agy acp and never falls back to agy-acp or npx", () => {
   const native = resolveLaunch("agy", {}, {
     which(name) { return name === "agy" ? "/Users/dev/.local/bin/agy" : undefined; }
   });
@@ -184,17 +183,18 @@ test("Antigravity prefers agy acp, then the agy-acp bridge, then the pinned npx 
   assert.equal(native.source, "path");
   assert.equal(native.loginName, "Antigravity");
 
-  const bridge = resolveLaunch("agy", {}, {
+  const bridgeOnly = resolveLaunch("agy", {}, {
     which(name) { return name === "agy-acp" ? "/opt/homebrew/bin/agy-acp" : undefined; }
   });
-  assert.equal(bridge.command, "/opt/homebrew/bin/agy-acp");
-  assert.deepEqual(bridge.args, ["acp"]);
-  assert.equal(bridge.source, "path");
+  assert.equal(bridgeOnly.command, "agy");
+  assert.deepEqual(bridgeOnly.args, ["acp"]);
+  assert.equal(bridgeOnly.source, "default");
 
   const missing = resolveLaunch("agy", {}, { which() { return undefined; } });
-  assert.equal(missing.command, "npx");
-  assert.deepEqual(missing.args, ["-y", AGY_NPX_SPEC, "acp"]);
-  assert.equal(missing.source, "npx");
+  assert.equal(missing.command, "agy");
+  assert.deepEqual(missing.args, ["acp"]);
+  assert.equal(missing.source, "default");
+  assert.equal(missing.command.includes("npx"), false);
 });
 
 test("agy agent id is passed through and accepts an explicit override", () => {

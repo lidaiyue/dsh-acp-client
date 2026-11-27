@@ -241,3 +241,41 @@ test("outputFromEntry keeps a 64KiB tail", () => {
   assert.equal(text.startsWith("…"), true);
   assert.ok(Buffer.byteLength(text, "utf8") <= 64 * 1024);
 });
+
+test("a backtick in the payload does not close the fence early", () => {
+  const snapshot = { type: "tool", toolCallId: "t1", text: "x ``` y" };
+  const fence = formatToolFence(snapshot);
+  const parsed = parseToolFences(fence);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].toolCallId, "t1");
+  // The escape is only on the wire; the parsed value is the original text.
+  assert.equal(parsed[0].text, "x ``` y");
+});
+
+test("the permission route refuses a cross-site label even without an Origin", async () => {
+  const http = mockHttp({
+    method: "POST",
+    headers: { host: "127.0.0.1:8787", "sec-fetch-site": "cross-site", "content-type": "application/json" },
+    body: JSON.stringify({ id: "req-site", optionId: "allow-once" })
+  });
+  const handled = handlePermissionRoute(http.req, http.res);
+  http.flush();
+  await handled;
+  const payload = await http.result;
+  assert.equal(payload.status, 403);
+  assert.equal(payload.body.reason, "origin");
+});
+
+test("the permission route refuses a body a cross-site form could send", async () => {
+  const http = mockHttp({
+    method: "POST",
+    headers: { host: "127.0.0.1:8787", "content-type": "text/plain;charset=UTF-8" },
+    body: JSON.stringify({ id: "req-plain", optionId: "allow-once" })
+  });
+  const handled = handlePermissionRoute(http.req, http.res);
+  http.flush();
+  await handled;
+  const payload = await http.result;
+  assert.equal(payload.status, 415);
+  assert.equal(payload.body.reason, "media-type");
+});

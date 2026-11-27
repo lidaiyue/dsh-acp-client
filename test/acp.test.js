@@ -599,3 +599,118 @@ test("cancelling a permission turn is not recorded as an error and the process s
     }
   });
 });
+
+test("cancelling a hung prompt respawns the wedged process on the next turn", async () => {
+  await withWorkspace(async (dir) => {
+    const host = new AcpHost(fakeConfig());
+    try {
+      const ac = new AbortController();
+      const hung = host.prompt("hang-prompt please", dir, {
+        signal: ac.signal,
+        onEvent: (event) => {
+          if (event.type === "user") setTimeout(() => ac.abort(), 10);
+        }
+      });
+      await assert.rejects(hung, (err) => err && err.code === "cancelled");
+      const stuckPid = host.child && host.child.pid;
+      const recovered = await host.prompt("hello after hang", dir);
+      assert.equal(recovered.stopReason, "end_turn");
+      assert.match(textJoined(recovered.transcript), /hello world/);
+      assert.notEqual(host.child && host.child.pid, stuckPid);
+    } finally {
+      host.dispose();
+    }
+  });
+});
+
+test("setMode uses session/set_config_option and falls back to session/set_mode", async () => {
+  await withWorkspace(async (dir) => {
+    const trace = join(dir, "trace.jsonl");
+    const host = new AcpHost(fakeConfig({ FAKE_ACP_TRACE: trace }));
+    try {
+      await host.openSession(dir);
+      assert.equal(await host.setMode("plan"), true);
+      assert.equal(host.currentModeId, "plan");
+      assert.equal(host.modeSwitchMethod, "session/set_config_option");
+    } finally {
+      host.dispose();
+    }
+
+    const fallbackTrace = join(dir, "trace-fallback.jsonl");
+    const fallbackHost = new AcpHost(fakeConfig({ FAKE_ACP_TRACE: fallbackTrace, FAKE_ACP_NO_SET_CONFIG: "1" }));
+    try {
+      await fallbackHost.openSession(dir);
+      assert.equal(await fallbackHost.setMode("auto"), true);
+      assert.equal(fallbackHost.currentModeId, "auto");
+      assert.equal(fallbackHost.modeSwitchMethod, "session/set_mode");
+    } finally {
+      fallbackHost.dispose();
+    }
+  });
+});
+
+test("v2 state_update idle usage (Codex/Claude) and v1 _meta.usage (Grok) emit per-turn usage events", async () => {
+  await withWorkspace(async (dir) => {
+    const v2Turns = [
+      { totalTokens: 14716, inputTokens: 3959, cachedReadTokens: 10752, cachedWriteTokens: 0, outputTokens: 5, thoughtTokens: 0 },
+      { totalTokens: 14730, inputTokens: 133, cachedReadTokens: 14592, cachedWriteTokens: 0, outputTokens: 5, thoughtTokens: 0 }
+    ];
+    const v2Host = new AcpHost(fakeConfig({
+      FAKE_ACP_PROTOCOL: "2",
+      FAKE_ACP_USAGE_TURNS: JSON.stringify(v2Turns)
+    }), { agentId: "codex" });
+    try {
+      const r1 = await v2Host.prompt("turn 1", dir);
+      const r2 = await v2Host.prompt("turn 2", dir);
+      assert.deepEqual(eventsOf(r1.transcript, "usage")[0].usage, {
+        inputTokens: 3959,
+        outputTokens: 5,
+        totalTokens: 14716,
+        cacheReadTokens: 10752,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0
+      });
+      assert.deepEqual(eventsOf(r2.transcript, "usage")[0].usage, {
+        inputTokens: 133,
+        outputTokens: 5,
+        totalTokens: 14730,
+        cacheReadTokens: 14592,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0
+      });
+    } finally {
+      v2Host.dispose();
+    }
+
+    const grokTurns = [
+      { inputTokens: 17261, outputTokens: 53, totalTokens: 17314, cachedReadTokens: 1664, cacheCreationTokens: 0, reasoningTokens: 52 },
+      { inputTokens: 17339, outputTokens: 15, totalTokens: 17354, cachedReadTokens: 17152, cacheCreationTokens: 0, reasoningTokens: 14 }
+    ];
+    const grokHost = new AcpHost(fakeConfig({
+      FAKE_ACP_USAGE_META: "1",
+      FAKE_ACP_USAGE_TURNS: JSON.stringify(grokTurns)
+    }), { agentId: "grok" });
+    try {
+      const r1 = await grokHost.prompt("turn 1", dir);
+      const r2 = await grokHost.prompt("turn 2", dir);
+      assert.deepEqual(eventsOf(r1.transcript, "usage")[0].usage, {
+        inputTokens: 15597,
+        outputTokens: 53,
+        totalTokens: 17314,
+        cacheReadTokens: 1664,
+        cacheWriteTokens: 0,
+        reasoningTokens: 52
+      });
+      assert.deepEqual(eventsOf(r2.transcript, "usage")[0].usage, {
+        inputTokens: 187,
+        outputTokens: 15,
+        totalTokens: 17354,
+        cacheReadTokens: 17152,
+        cacheWriteTokens: 0,
+        reasoningTokens: 14
+      });
+    } finally {
+      grokHost.dispose();
+    }
+  });
+});

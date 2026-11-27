@@ -142,10 +142,33 @@ function processTitle(node) {
   return title ? textOf(title) : "";
 }
 
+function findProcessSummaryNode(element) {
+  let found = null;
+  function scan(node) {
+    if (node == null || node === false || found) return;
+    if (Array.isArray(node)) {
+      for (const item of node) scan(item);
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (typeof node.type === "function" && node.type.name === "AcpProcessSummary") {
+      found = node;
+      return;
+    }
+    for (const child of childList(node)) scan(child);
+  }
+  scan(element);
+  return found;
+}
+
 function isProcessSummary(element, toolCallId) {
+  const summaryNode = findProcessSummaryNode(element);
   const process = findByClass(element, "dsh-acp-process");
   if (!process) return false;
   if (!toolCallId) return true;
+  if (summaryNode && summaryNode.props && Array.isArray(summaryNode.props.tools)) {
+    return summaryNode.props.tools.some((t) => t && t.toolCallId === toolCallId);
+  }
   let found = false;
   walk(process, (el) => {
     if (el && el.props && el.props["data-tool-id"] === toolCallId) found = true;
@@ -160,7 +183,20 @@ function processToolIds(element) {
       ids.push(el.props["data-tool-id"]);
     }
   });
+  if (ids.length > 0) return ids;
+  const summaryNode = findProcessSummaryNode(element);
+  if (summaryNode && summaryNode.props && Array.isArray(summaryNode.props.tools)) {
+    for (const t of summaryNode.props.tools) {
+      if (t && t.toolCallId) ids.push(t.toolCallId);
+    }
+  }
   return ids;
+}
+
+function expandProcessSummary(element) {
+  const toggleBtn = findByClass(element, "dsh-acp-process-toggle");
+  assert.ok(toggleBtn && typeof toggleBtn.props.onClick === "function", "expected toggle button");
+  toggleBtn.props.onClick();
 }
 
 function isHiddenFence(element, role) {
@@ -657,7 +693,7 @@ test("plan fences render as expandable standalone cards, not process summaries",
   assert.match(textOf(element), /正在执行 2 步计划/);
 });
 
-test("tool cards show a diff preview, not only a path summary", () => {
+test("tool cards show a diff preview when expanded and stay lazy while collapsed", () => {
   const mod = loadClient();
   const code = snapshotCode({
     toolCallId: "edit-diff",
@@ -666,9 +702,14 @@ test("tool cards show a diff preview, not only a path summary", () => {
     seq: 1,
     content: [{ type: "diff", path: "src/a.ts", oldText: "old", newText: "new" }]
   });
-  const element = renderFence(mod, { code, lang: "dsh-acp-tool", clusterKey: "turn:diff" });
-  assert.match(processTitle(element) || textOf(element), /编辑了 1 个文件|含差异|Edit a.ts|执行了|调用了/);
-  const row = textOf(element);
+  const collapsed = renderFence(mod, { code, lang: "dsh-acp-tool", clusterKey: "turn:diff" });
+  assert.match(processTitle(collapsed) || textOf(collapsed), /编辑了 1 个文件|含差异|Edit a.ts|执行了|调用了/);
+  assert.equal(findByClass(collapsed, "dsh-acp-process-body"), null, "collapsed summary should not mount heavy body DOM");
+
+  expandProcessSummary(collapsed);
+  const expanded = renderFence(mod, { code, lang: "dsh-acp-tool", clusterKey: "turn:diff" });
+  assert.equal(findByClass(expanded, "dsh-acp-process").props["data-open"], "true");
+  const row = textOf(expanded);
   assert.match(row, /含差异：src\/a\.ts/);
   assert.match(row, /\+1/);
   assert.match(row, /−1/);
@@ -686,4 +727,98 @@ test("elicitation fences render a form, not a process summary", () => {
   const element = renderFence(mod, { code, lang: FENCE_LANGS.elicitation, clusterKey: "turn:form" });
   assert.equal(findByClass(element, "dsh-acp-process"), null);
   assert.match(textOf(element), /需要填写表单|Pick a color|Color/);
+});
+
+test("plan and notice cards in different turns do not hide each other", () => {
+  const mod = loadClient();
+  const turn1Plan = fenceBody(FENCE_LANGS.plan, planSnapshot({ entries: [{ content: "step 1", status: "completed" }] }, { planId: "default", seq: 3 }));
+  const turn2Plan = fenceBody(FENCE_LANGS.plan, planSnapshot({ entries: [{ content: "step 2", status: "in_progress" }] }, { planId: "default", seq: 1 }));
+  const first = renderFence(mod, { code: turn1Plan, lang: FENCE_LANGS.plan, clusterKey: "turn:t1" });
+  const second = renderFence(mod, { code: turn2Plan, lang: FENCE_LANGS.plan, clusterKey: "turn:t2" });
+  assert.equal(fenceRole(first), "host");
+  assert.equal(fenceRole(second), "host");
+  assert.match(textOf(first), /完成了 1 步计划/);
+  assert.match(textOf(second), /正在执行 1 步计划/);
+});
+
+test("form helpers populate defaults, detect missing required fields, and format submission errors", () => {
+  const mod = loadClient();
+  const form = {
+    message: "Configure",
+    fields: [
+      { name: "env", title: "Env", kind: "choice", required: true, default: ["staging"], options: [{ value: "staging", label: "Staging" }] },
+      { name: "confirm", title: "Confirm", kind: "boolean", required: true, default: ["true"] },
+      { name: "count", title: "Count", kind: "integer", required: true, default: ["3"] },
+      { name: "note", title: "Note", kind: "text", required: true, default: [] }
+    ]
+  };
+  const defaults = JSON.parse(JSON.stringify(mod.initialFormValues(form)));
+  assert.deepEqual(defaults, { env: "staging", confirm: true, count: 3 });
+  assert.deepEqual(JSON.parse(JSON.stringify(mod.missingRequiredFields(form, defaults))), ["Note"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(mod.missingRequiredFields(form, { ...defaults, note: "ok" }))), []);
+  assert.match(mod.formatAnswerError(new Error("missing"), "zh"), /过期或已完成/);
+  assert.match(mod.formatAnswerError(new Error("network"), "en"), /Failed to submit: network/);
+});
+
+test("registerModeControl mounts AcpModeControl on conversation.input.left", () => {
+  const mod = loadClient();
+  const slots = mockSlots();
+  const dispose = mod.registerModeControl({ slots }, () => "zh");
+  assert.equal(slots.injectName, mod.MODE_SLOT);
+  assert.equal(typeof dispose, "function");
+  assert.equal(slots.registrations.length, 1);
+  assert.equal(slots.registrations[0].options.id, mod.MODE_LAYER_ID);
+});
+
+test("member fences do not bump on sibling cluster updates and icons render without ReactDOM.createRoot", () => {
+  const memberBumps = [];
+  const hostBumps = [];
+  const layouts = [];
+  let activeBumps = hostBumps;
+  let createRootCalls = 0;
+  const react = {
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children };
+    },
+    useState(init) {
+      const value = typeof init === "function" ? init() : init;
+      const bucket = activeBumps;
+      return [value, (updater) => { bucket.push(updater); }];
+    },
+    useEffect() {},
+    useLayoutEffect(fn) { layouts.push(fn); },
+    useRef(init) { return { current: init === undefined ? null : init }; }
+  };
+  const IconMock = (props) => ({ type: "svg", props, children: [] });
+  const mod = loadClient({
+    react,
+    reactDom: { createRoot() { createRootCalls += 1; return { render() {}, unmount() {} }; } },
+    primitives: {
+      IconChevronRightOutlineRegular: IconMock,
+      IconCodeOutlineRegular: IconMock
+    }
+  });
+
+  const c1 = snapshotCode({ toolCallId: "t1", title: "Bash：「ls」", status: "completed", seq: 1, name: "Bash" });
+  const c2 = snapshotCode({ toolCallId: "t2", title: "Bash：「pwd」", status: "completed", seq: 1, name: "Bash" });
+  const c3 = snapshotCode({ toolCallId: "t3", title: "Bash：「id」", status: "completed", seq: 1, name: "Bash" });
+
+  activeBumps = hostBumps;
+  const hostEl = renderFence(mod, { code: c1, clusterKey: "turn:perf" });
+  walk(hostEl, () => {});
+  assert.equal(createRootCalls, 0, "icons must render directly via React without ReactDOM.createRoot");
+
+  activeBumps = memberBumps;
+  renderFence(mod, { code: c2, clusterKey: "turn:perf" });
+
+  const disposers = layouts.map((fn) => fn());
+  hostBumps.length = 0;
+  memberBumps.length = 0;
+
+  // Adding a 3rd tool in the same turn should notify only the host, not member fences.
+  mod.upsertClusterMember("turn:perf", { toolCallId: "t3", title: "Bash：「id」", status: "completed", seq: 1, type: "tool" }, true);
+  assert.equal(hostBumps.length, 1, "host fence should update when a sibling joins");
+  assert.equal(memberBumps.length, 0, "member fences must not re-render on sibling updates");
+
+  for (const d of disposers) if (typeof d === "function") d();
 });

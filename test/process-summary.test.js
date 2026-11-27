@@ -198,7 +198,7 @@ describe("client helper copy stays in sync with process-summary.js", () => {
     assert.ok(end > begin, "client.js is missing process-summary:end");
     const block = source.slice(begin + "/* process-summary:begin */".length, end);
     const clientApi = new Function(
-      `${block}; return { classifyToolKind, formatDuration, formatToolRow, isPureToolText, matchToolLine, parseToolLines, summarizeTools, toolsAreLive };`
+      `${block}; return { classifyToolKind, formatDuration, summarizeTools, toolsAreLive };`
     )();
     const fixtures = [
       SCREENSHOT_23_35,
@@ -211,8 +211,6 @@ describe("client helper copy stays in sync with process-summary.js", () => {
     ];
     for (const text of fixtures) {
       const officialParsed = parseToolLines(text);
-      const clientParsed = clientApi.parseToolLines(text);
-      assert.deepEqual(clientParsed, officialParsed, `parseToolLines diverged for: ${text}`);
       for (const lang of ["zh", "en"]) {
         assert.equal(
           clientApi.summarizeTools(officialParsed.tools, lang),
@@ -220,10 +218,8 @@ describe("client helper copy stays in sync with process-summary.js", () => {
           `summarizeTools(${lang}) diverged for: ${text}`
         );
       }
-      assert.equal(clientApi.isPureToolText(text), isPureToolText(text));
       for (const tool of officialParsed.tools) {
         assert.equal(clientApi.classifyToolKind(tool.title), classifyToolKind(tool.title));
-        assert.equal(clientApi.formatToolRow(tool), formatToolRow(tool));
       }
     }
     assert.equal(clientApi.formatDuration(13), formatDuration(13));

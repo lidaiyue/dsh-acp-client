@@ -42,7 +42,7 @@
     "url": "https://github.com/lidaiyue/dsh-acp-client/issues"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "test": "node --test test/*.test.js"

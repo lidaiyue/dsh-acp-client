@@ -119,6 +119,36 @@ test("ordinaryCatalogFromLlm skips ACP providers and does not need buildModelCat
   assert.deepEqual(picked, { provider: "deepseek-official", model: "flash", reasoningEffort: "high" });
 });
 
+test("pickOrdinaryFromCtx fast-paths a valid ordinary default without listing all providers", async () => {
+  let listCalls = 0;
+  let resolveCalls = 0;
+  const llm = {
+    listProviders() { throw new Error("should not list providers"); },
+    async listModels() { listCalls += 1; return []; },
+    async resolveModelInfo(provider, model) {
+      resolveCalls += 1;
+      assert.equal(provider, "deepseek-official");
+      assert.equal(model, "deepseek-chat");
+      return { reasoning: { defaultEffort: "medium" } };
+    }
+  };
+  const withEffort = await pickOrdinaryFromCtx({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: "deepseek-official", model: "deepseek-chat", reasoningEffort: "high" }) }
+  });
+  assert.deepEqual(withEffort, { provider: "deepseek-official", model: "deepseek-chat", reasoningEffort: "high" });
+  assert.equal(listCalls, 0);
+  assert.equal(resolveCalls, 0);
+
+  const withoutEffort = await pickOrdinaryFromCtx({
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: "deepseek-official", model: "deepseek-chat" }) }
+  });
+  assert.deepEqual(withoutEffort, { provider: "deepseek-official", model: "deepseek-chat", reasoningEffort: "medium" });
+  assert.equal(listCalls, 0);
+  assert.equal(resolveCalls, 1);
+});
+
 test("wrapModelDirectory filters load results and rejects an out-of-scope select", async () => {
   let selected;
   const directory = {

@@ -22,7 +22,7 @@ Sign in once in a terminal with the agent's official CLI. Sessions need a worksp
 | Claude | `claude-agent-acp` | `npx -y @agentclientprotocol/claude-agent-acp@0.111.0` |
 | Codex | official `codex-acp` only | `npx -y @agentclientprotocol/codex-acp@2.10.0` |
 | Grok | `grok agent stdio` | `npx -y @xai-official/grok@1.0.90 agent stdio` |
-| Antigravity | `agy acp` | `npx -y paseo-acp-agy@1.3.8` |
+| Antigravity | `agy acp` | none (fails if `agy` is missing) |
 
 `claude` and `codex` are not ACP servers. They are passed to the official adapters through `CLAUDE_CODE_EXECUTABLE` and `CODEX_PATH`, so the existing login is reused. An older `@zed-industries/codex-acp` on PATH is skipped.
 
@@ -55,6 +55,7 @@ Optional fields on the `acp-client` bundle entry in `cordis.patch.yml`:
 | --- | --- | --- |
 | `command` / `args` / `env` | CodeBuddy | Overlay for CodeBuddy only |
 | `agents.<id>` | built-in | Overlay for `codebuddy`, `claude`, `codex`, `grok`, or `agy` |
+| `idleTtlMs` | `900000` (15 min) | Idle ACP child process eviction timeout in ms (`0` disables) |
 
 `env` values are never logged.
 

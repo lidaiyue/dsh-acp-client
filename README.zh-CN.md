@@ -22,7 +22,7 @@ DeepSeek Harness Web 上的 [Agent Client Protocol](https://agentclientprotocol.
 | Claude | `claude-agent-acp` | `npx -y @agentclientprotocol/claude-agent-acp@0.111.0` |
 | Codex | 仅官方 `codex-acp` | `npx -y @agentclientprotocol/codex-acp@2.10.0` |
 | Grok | `grok agent stdio` | `npx -y @xai-official/grok@1.0.90 agent stdio` |
-| Antigravity | `agy acp` | `npx -y paseo-acp-agy@1.3.8` |
+| Antigravity | `agy acp` | 无（找不到 `agy` 就失败） |
 
 `claude` 和 `codex` 不是 ACP 服务器，而是通过 `CLAUDE_CODE_EXECUTABLE`、`CODEX_PATH` 交给官方适配器，以复用已有登录。PATH 上旧的 `@zed-industries/codex-acp` 会被跳过。
 
@@ -55,6 +55,7 @@ dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 | --- | --- | --- |
 | `command` / `args` / `env` | CodeBuddy | 仅覆盖 CodeBuddy |
 | `agents.<id>` | 内置规则 | 覆盖 `codebuddy`、`claude`、`codex`、`grok` 或 `agy` 之一 |
+| `idleTtlMs` | `900000`（15 分钟） | 空闲 ACP 子进程自动回收时间（毫秒，`0` 关闭） |
 
 `env` 的值不会写进日志。
 

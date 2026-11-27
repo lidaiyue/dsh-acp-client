@@ -23,6 +23,7 @@ const loadSession = process.env.FAKE_ACP_LOAD_SESSION === "1";
 const loadFail = process.env.FAKE_ACP_LOAD_FAIL === "1";
 let currentModel = CURRENT_MODEL_ID;
 let currentThought = THOUGHT_LEVEL_OPTION.currentValue;
+let currentMode = "default";
 let prompts = 0;
 const pending = new Map();
 
@@ -361,11 +362,16 @@ async function runPrompt(id, params) {
   }
   const usage = usageForPrompt();
   if (protocol === 2) {
-    update({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" });
+    const idle = { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" };
+    if (usage !== undefined) idle.usage = usage;
+    update(idle);
     return;
   }
   const result = { stopReason: "end_turn" };
-  if (usage !== undefined) result.usage = usage;
+  if (usage !== undefined) {
+    if (process.env.FAKE_ACP_USAGE_META === "1") result._meta = { usage };
+    else result.usage = usage;
+  }
   send({ jsonrpc: "2.0", id, result });
 }
 
@@ -468,11 +474,30 @@ rl.on("line", (line) => {
       });
       return;
     }
-    if (params && params.configId !== "model" && params.configId !== "thought_level") {
+    if (params && params.configId !== "model" && params.configId !== "thought_level" && params.configId !== "mode") {
       send({
         jsonrpc: "2.0",
         id,
         error: { code: -32602, message: `Invalid params: Unknown config option: ${params.configId}` }
+      });
+      return;
+    }
+    if (params && params.configId === "mode" && typeof params.value === "string") {
+      currentMode = params.value;
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          id: "mode",
+          category: "mode",
+          type: "select",
+          currentValue: currentMode,
+          options: [
+            { value: "default", name: "Default" },
+            { value: "plan", name: "Plan" },
+            { value: "auto", name: "Auto" }
+          ]
+        }
       });
       return;
     }
@@ -515,6 +540,11 @@ rl.on("line", (line) => {
   if (method === "session/set_model") {
     if (params && typeof params.model === "string") currentModel = params.model;
     send({ jsonrpc: "2.0", id, result: { currentModelId: currentModel } });
+    return;
+  }
+  if (method === "session/set_mode") {
+    if (params && typeof params.modeId === "string") currentMode = params.modeId;
+    send({ jsonrpc: "2.0", id, result: { currentModeId: currentMode } });
     return;
   }
   if (method === "session/prompt") {

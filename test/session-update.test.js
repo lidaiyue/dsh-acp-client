@@ -182,6 +182,20 @@ test("tool_call_content_chunk appends instead of replacing content", () => {
   assert.match(JSON.stringify(record.content[1]), /two/);
 });
 
+test("tool_call_content_chunk caps accumulated content instead of growing unbounded", () => {
+  const model = createSessionModel();
+  for (let i = 0; i < 400; i++) {
+    applySessionUpdate(model, {
+      sessionUpdate: "tool_call_content_chunk",
+      toolCallId: "stream-big",
+      content: { type: "content", content: { type: "text", text: `line-${i}-` + "z".repeat(400) } }
+    });
+  }
+  const record = model.tools.get("stream-big");
+  assert.ok(record.content.length < 260);
+  assert.match(JSON.stringify(record.content.at(-1)), /line-399/);
+});
+
 test("cancelled is a valid tool status in the official 2.9.1 model", () => {
   const model = createSessionModel();
   applySessionUpdate(model, {

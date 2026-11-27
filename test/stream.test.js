@@ -8,7 +8,7 @@ import test from "node:test";
 import { eventFromUpdate } from "../lib/acp.js";
 import { AcpDirector } from "../lib/director.js";
 import { CodeBuddyAdapter } from "../lib/adapter.js";
-import { IMAGE_READ_ERROR, NO_PROMPT_MESSAGE, NO_WORKSPACE_MESSAGE } from "../lib/prompt.js";
+import { IMAGE_READ_ERROR, NO_PROMPT_MESSAGE, NO_WORKSPACE_MESSAGE, noPromptMessage } from "../lib/prompt.js";
 import {
   agentOf,
   chunksFromEvent,
@@ -463,7 +463,12 @@ test("a missing workspace or empty user prompt ends the stream with a clear erro
       ctx: mockCtx(mockAgent("/tmp"))
     });
     assert.equal(empty.finish.reason.kind, "error");
-    assert.equal(empty.finish.reason.failure.message, NO_PROMPT_MESSAGE);
+    assert.equal(empty.finish.reason.failure.message, noPromptMessage("CodeBuddy"));
+    const agyEmpty = await collectedStream({ provider: "agy", model: "gemini-4-neon", messages: [] }, {
+      director,
+      ctx: mockCtx({ id: "s-agy", session: { header: { cwd: "/tmp", agentPreset: "agy" } } })
+    });
+    assert.equal(agyEmpty.finish.reason.failure.message, noPromptMessage("Antigravity"));
   } finally {
     director.dispose();
   }
@@ -629,6 +634,23 @@ test("auxiliary purpose requests never start an ACP process", async () => {
   }
 });
 
+test("a compaction purpose is refused instead of answered with a title", async () => {
+  const director = new AcpDirector(fakeConfig());
+  try {
+    const seen = await collectedStream(userOptions("Summarise this long conversation", { purpose: "compaction" }), {
+      director,
+      ctx: mockCtx(mockAgent("/tmp/unused"))
+    });
+    assert.equal(seen.finish.reason.kind, "error");
+    assert.equal(seen.finish.reason.failure.code, "UNSUPPORTED");
+    // Nothing was streamed as正文: a title here would silently replace the summary.
+    assert.equal(seen.text, "");
+    assert.equal(director.hosts.size, 0);
+  } finally {
+    director.dispose();
+  }
+});
+
 function titleRequest(messages, seq = 10) {
   return {
     provider: "codebuddy",
@@ -655,6 +677,14 @@ test("session-title requests decode the framed human messages", () => {
     "plain prompt"
   );
   assert.equal(titleFromTitleRequest(titleRequest([""])), "");
+  assert.equal(
+    titleFromTitleRequest(titleRequest(['@"sql/茂名工程/4. 已上线/20261127/script.sql" @mmcp/ 检查脚本中的提示词是否与测试环境一致'])),
+    "检查脚本中的提示词是"
+  );
+  assert.equal(
+    titleFromTitleRequest(titleRequest(["@dsh-acp-client/"])),
+    "@dsh-acp-client/"
+  );
 });
 
 test("session-title uses the user's words, never the instruction text", async () => {
@@ -1365,4 +1395,12 @@ test("catalog refresh does not call session/load even when a session id is store
       director.dispose();
     }
   });
+});
+
+test("a never-ask approval policy is not full access", () => {
+  // `never` means the host auto-rejects every approval question. Reading it as
+  // "nothing is asked, so allow everything" inverted the user's setting.
+  const ctx = { approval: { effectivePolicy() { return "never"; } } };
+  const agent = { id: "a", session: {} };
+  assert.equal(isFullAccessSession(ctx, agent), false);
 });

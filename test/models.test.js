@@ -8,7 +8,7 @@ import test from "node:test";
 import { CodeBuddyAdapter } from "../lib/adapter.js";
 import { AcpDirector } from "../lib/director.js";
 import { formatCatalogFailure, logCatalogFailure } from "../lib/catalog-failure.js";
-import { ModelCatalog, catalogFromUpdate, creditBadgeFromText, parseModelCatalog, parseThoughtLevel } from "../lib/models.js";
+import { ModelCatalog, catalogFromUpdate, createCatalogCacheStore, creditBadgeFromText, isThoughtConfigOption, parseModeConfig, parseModelCatalog, parseThoughtLevel } from "../lib/models.js";
 import {
   DUMMY_MODEL,
   PRESET_ID,
@@ -387,4 +387,130 @@ test("a later catalog failure keeps the last successful list", async () => {
   const second = await adapter.listModels("claude");
   assert.deepEqual(second.map((model) => model.id), ["claude-sonnet-4-5"]);
   catalog.dispose();
+});
+
+test("isThoughtConfigOption recognizes effort and reasoning_effort", () => {
+  assert.equal(isThoughtConfigOption({ id: "effort", options: [{ value: "high" }] }), true);
+  assert.equal(isThoughtConfigOption({ id: "reasoning_effort", options: [{ value: "low" }] }), true);
+  const parsed = parseThoughtLevel({
+    configOptions: [{
+      id: "effort",
+      currentValue: "medium",
+      options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }]
+    }]
+  });
+  assert.equal(parsed.id, "effort");
+  assert.equal(parsed.currentValue, "medium");
+  assert.deepEqual(parsed.efforts.map((e) => e.id), ["low", "medium"]);
+});
+
+test("parseModeConfig and ModelCatalog track mode configOptions, legacy modes, and updates", () => {
+  const fromConfig = parseModelCatalog({
+    configOptions: [
+      { id: "model", currentValue: "m1", options: [{ value: "m1", name: "M1" }] },
+      {
+        id: "mode",
+        category: "mode",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default", description: "Ask before edits" },
+          { value: "plan", name: "Plan", description: "Plan first" }
+        ]
+      }
+    ]
+  });
+  assert.equal(fromConfig.mode.currentValue, "default");
+  assert.deepEqual(fromConfig.mode.options.map((o) => o.id), ["default", "plan"]);
+
+  const catalog = new ModelCatalog();
+  catalog.apply(fromConfig);
+  assert.equal(catalog.modeConfig().currentValue, "default");
+  catalog.apply(catalogFromUpdate({ sessionUpdate: "current_mode_update", currentModeId: "plan" }));
+  assert.equal(catalog.modeConfig().currentValue, "plan");
+  assert.deepEqual(catalog.modeConfig().options.map((o) => o.id), ["default", "plan"]);
+
+  const legacy = parseModeConfig({
+    modes: {
+      currentModeId: "auto",
+      availableModes: [{ id: "default", name: "Default" }, { id: "auto", name: "Auto" }]
+    }
+  });
+  assert.equal(legacy.currentValue, "auto");
+  assert.deepEqual(legacy.options.map((o) => o.id), ["default", "auto"]);
+  catalog.dispose();
+});
+
+test("parseModelCatalog merges per-model contextWindow and reasoning metadata from availableModels", async () => {
+  const parsed = parseModelCatalog({
+    models: {
+      currentModelId: "grok-4.7",
+      availableModels: [
+        {
+          modelId: "grok-4.7",
+          name: "Grok 4.7",
+          _meta: {
+            totalContextTokens: 256000,
+            supportsReasoningEffort: true,
+            reasoningEffort: "high",
+            reasoningEfforts: [
+              { id: "low", label: "Low" },
+              { id: "high", label: "High", default: true }
+            ]
+          }
+        },
+        {
+          modelId: "grok-lite",
+          name: "Grok Lite",
+          _meta: { totalContextTokens: 128000, supportsReasoningEffort: false }
+        }
+      ]
+    },
+    configOptions: [{
+      id: "model",
+      currentValue: "grok-4.7",
+      options: [
+        { value: "grok-4.7", name: "Grok 4.7" },
+        { value: "grok-lite", name: "Grok Lite" }
+      ]
+    }]
+  });
+  const catalog = new ModelCatalog();
+  catalog.apply(parsed);
+  const adapter = new CodeBuddyAdapter({ catalog });
+  const big = await adapter.resolveModel("grok", "grok-4.7");
+  assert.equal(big.context.contextWindow, 256000);
+  assert.deepEqual(big.reasoning.efforts.map((e) => e.id), ["low", "high"]);
+  assert.equal(big.reasoning.defaultEffort, "high");
+  const lite = await adapter.resolveModel("grok", "grok-lite");
+  assert.equal(lite.context.contextWindow, 128000);
+  assert.equal(lite.reasoning, undefined);
+  catalog.dispose();
+});
+
+test("ModelCatalog hydrates from on-disk cache immediately and persists updates", async () => {
+  await withWorkspace(async (dir) => {
+    const cachePath = join(dir, "catalogs.json");
+    const store1 = createCatalogCacheStore({ path: cachePath });
+    const first = new ModelCatalog({ cache: store1, cacheKey: "claude" });
+    first.apply(parseModelCatalog(CATALOG_FIXTURE));
+    await store1.flush();
+    first.dispose();
+
+    const store2 = createCatalogCacheStore({ path: cachePath });
+    let loaderCalls = 0;
+    const second = new ModelCatalog({
+      cache: store2,
+      cacheKey: "claude",
+      loader: async () => {
+        loaderCalls += 1;
+        return CATALOG_FIXTURE;
+      }
+    });
+    assert.equal(second.list().length, CATALOG_MODELS.length);
+    assert.equal(second.snapshot().currentId, CURRENT_MODEL_ID);
+    assert.equal(second.stale(), false, "fresh cached catalog should not immediately trigger a refresh");
+    second.scheduleRefresh();
+    assert.equal(loaderCalls, 0);
+    second.dispose();
+  });
 });
