@@ -6,15 +6,19 @@ import {
   bindModelDirectoryFilter,
   directoryStateInScope,
   filterCatalogParts,
+  filterSessionCatalog,
   guardAgentModelSelect,
+  isAcpPreset,
   isSelectionInScope,
   ordinaryCatalogFromLlm,
   pickOrdinaryFromCtx,
   pickOrdinarySelection,
+  pickSelectionInScope,
   scopeForPreset,
   wrapDirectoryStore,
   wrapModelDirectory
 } from "../lib/catalog-scope.js";
+import { apply } from "../lib/index.js";
 
 const FULL_CATALOG = {
   groups: [
@@ -43,6 +47,35 @@ test("a claude catalog failure is still visible when the group is missing", () =
   }, scopeForPreset("claude"));
   assert.deepEqual(scoped.groups, []);
   assert.deepEqual(scoped.failures, [{ id: "claude", name: "Claude", message: "ENOENT" }]);
+});
+
+test("filterSessionCatalog keeps one ACP provider and drops the rest, including routable", () => {
+  const catalog = {
+    current: { provider: "agy", model: "gemini-4-neon" },
+    routableProviders: ["deepseek-account", "zai", "workbuddy", "codebuddy", "agy"],
+    groups: [
+      { id: "deepseek-account", name: "DeepSeek Account", models: [{ id: "deepseek-v4-pro" }] },
+      { id: "zai", name: "Z.ai (GLM)", models: [{ id: "glm-5.4" }] },
+      { id: "workbuddy", name: "WorkBuddy", models: [{ id: "deepseek-v4-pro" }] },
+      { id: "codebuddy", name: "CodeBuddy", models: [{ id: "hy4" }] },
+      { id: "agy", name: "Antigravity", models: [{ id: "gemini-4-neon" }] }
+    ],
+    failures: [{ id: "claude", message: "missing" }, { id: "zai", message: "unauthorized" }]
+  };
+  const agy = filterSessionCatalog(catalog, "agy");
+  assert.deepEqual(agy.groups.map((group) => group.id), ["agy"]);
+  assert.deepEqual(agy.routableProviders, ["agy"]);
+  assert.equal(agy.routable, true);
+  assert.deepEqual(agy.failures, []);
+
+  const standard = filterSessionCatalog(catalog, "standard");
+  assert.deepEqual(standard.groups.map((group) => group.id), ["deepseek-account", "zai", "workbuddy"]);
+  assert.deepEqual(standard.routableProviders, ["deepseek-account", "zai", "workbuddy"]);
+  assert.equal(standard.routable, false);
+  assert.deepEqual(standard.failures.map((failure) => failure.id), ["zai"]);
+
+  const unset = filterSessionCatalog(catalog, null);
+  assert.deepEqual(unset.groups.map((group) => group.id), standard.groups.map((group) => group.id));
 });
 
 test("standard and other official presets hide every ACP provider, including failures", () => {
@@ -286,4 +319,56 @@ test("wrapModelDirectory store getSnapshot stays referentially stable while unus
   const first = wrapped.store.getSnapshot();
   assert.equal(wrapped.store.getSnapshot(), first);
   assert.deepEqual(first.groups.map((group) => group.id), ["deepseek-official"]);
+});
+
+test("pickSelectionInScope prefers the requested model and falls back to the first model with defaultEffort", () => {
+  const groups = [
+    {
+      id: "agy",
+      name: "Antigravity",
+      models: [
+        { id: "gemini-3-flash", name: "Flash", reasoning: { defaultEffort: "low" } },
+        { id: "gemini-4-neon", name: "Neon", reasoning: { defaultEffort: "high" } }
+      ]
+    }
+  ];
+  assert.deepEqual(
+    pickSelectionInScope(groups, "gemini-4-neon"),
+    { provider: "agy", model: "gemini-4-neon", reasoningEffort: "high" }
+  );
+  assert.deepEqual(
+    pickSelectionInScope(groups, "missing-model"),
+    { provider: "agy", model: "gemini-3-flash", reasoningEffort: "low" }
+  );
+  assert.equal(pickSelectionInScope([], "gemini-4-neon"), null);
+});
+
+test("apply publishes acpModelScope via ctx.reflect.provide", () => {
+  const provided = new Map();
+  const disposers = [];
+  const fakeCtx = {
+    reflect: {
+      provide(name, value) {
+        provided.set(name, value);
+      }
+    },
+    effect(fn) {
+      const stop = fn();
+      if (typeof stop === "function") disposers.push(stop);
+    },
+    inject() {},
+    emit() {}
+  };
+  apply(fakeCtx, {});
+  try {
+    const api = provided.get("acpModelScope");
+    assert.ok(api, "expected acpModelScope to be provided");
+    assert.equal(api.scopeForPreset, scopeForPreset);
+    assert.equal(api.filterSessionCatalog, filterSessionCatalog);
+    assert.equal(api.isAcpPreset, isAcpPreset);
+    assert.equal(api.pickSelectionInScope, pickSelectionInScope);
+    assert.equal(typeof api.preferredModelForPreset, "function");
+  } finally {
+    for (const stop of disposers) stop();
+  }
 });

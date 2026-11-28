@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { explainAgentError } from "../lib/acp.js";
-import { hasUserPrompt, isHarnessSnapshot, messageText, userPromptOf, userTurnContent } from "../lib/prompt.js";
+import { hasUserPrompt, isHarnessSnapshot, isToolContinuation, messageText, userPromptOf, userTurnContent } from "../lib/prompt.js";
 
 test("userPromptOf keeps only the latest user turn and drops system, tools, and history", () => {
   const text = userPromptOf([
@@ -180,4 +180,32 @@ test("userTurnContent keeps an image-only user turn next to runtime-context", ()
   ]);
   assert.deepEqual(content, [{ type: "image", attachment }]);
   assert.equal(hasUserPrompt(content), true);
+});
+
+test("isToolContinuation distinguishes tool continuations from empty user prompts", () => {
+  assert.equal(isToolContinuation([
+    { role: "user", content: [{ type: "text", text: "review" }] },
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", arguments: "{}" }] },
+    { role: "tool", content: [{ type: "text", text: "Cancelled" }], isError: true }
+  ]), true);
+  assert.equal(isToolContinuation([
+    { role: "user", content: [{ type: "text", text: "review" }] },
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", arguments: "{}" }] },
+    { role: "tool", content: [{ type: "text", text: "Cancelled" }], isError: true },
+    runtimeContextMessage()
+  ]), true);
+  assert.equal(isToolContinuation([
+    { role: "user", content: [{ type: "text", text: "   " }] }
+  ]), false);
+  assert.equal(isToolContinuation([
+    { role: "user", content: [{ type: "text", text: "old" }] },
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+    runtimeContextMessage()
+  ]), false);
+  assert.equal(isToolContinuation([
+    { role: "user", content: [{ type: "text", text: "old" }] },
+    { role: "tool", content: [{ type: "text", text: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "" }] }
+  ]), false);
+  assert.equal(isToolContinuation([]), false);
 });

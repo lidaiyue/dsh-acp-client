@@ -7,6 +7,8 @@ import test from "node:test";
 
 import { AcpDirector } from "../lib/director.js";
 import { CodeBuddyAdapter } from "../lib/adapter.js";
+import { apply as applyPlugin } from "../lib/index.js";
+import { pickOrdinaryFromCtx } from "../lib/catalog-scope.js";
 import { AcpTurnRegistry, createAcpToolExecutor, executeAcpToolBatch } from "../lib/tool-executor.js";
 import {
   FULL_ACCESS_PRESET,
@@ -14,10 +16,12 @@ import {
   isFullAccessSession,
   selectedModelId,
   selectedReasoningEffort,
+  serviceOf,
   streamTurn,
   titleFromTitleRequest
 } from "../lib/stream.js";
 import { SessionLoadError } from "../lib/session-store.js";
+import { placeholderStepUsage } from "../lib/usage.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(here, "fake-agent.mjs");
@@ -165,6 +169,94 @@ test("streamTurn streams reasoning and text in one step when no tools are called
   assert.equal(run.steps[0].finish.kind, "stop");
   assert.deepEqual(run.steps[0].usage, { inputTokens: 10, outputTokens: 5 });
   assert.equal(run.sessionEvents.length, 0);
+});
+
+test("a tool step carries a zero usage sample and the closing step keeps the provider usage", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  let finishTool;
+  const providerUsage = {
+    inputTokens: 100,
+    outputTokens: 40,
+    totalTokens: 150,
+    cacheReadTokens: 10,
+    cacheWriteTokens: 0,
+    reasoningTokens: 4
+  };
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({ type: "thought", text: "Look" });
+    onEvent({
+      type: "tool",
+      toolCallId: "tc-1",
+      name: "read_file",
+      kind: "read",
+      title: "Read /repo/a.js",
+      status: "in_progress",
+      rawInput: { file_path: "/repo/a.js" }
+    });
+    await new Promise((resolve) => { finishTool = resolve; });
+    onEvent({
+      type: "tool",
+      toolCallId: "tc-1",
+      status: "completed",
+      rawOutput: "contents"
+    });
+    onEvent({ type: "text", text: "Done." });
+    onEvent({ type: "usage", usage: providerUsage });
+  });
+  const director = { hostFor: () => host };
+  const turnRegistry = new AcpTurnRegistry();
+  const origAppend = agent.session.append.bind(agent.session);
+  agent.session.append = (type, data, intent) => {
+    const res = origAppend(type, data, intent);
+    if (type === "tool/call" && finishTool) setImmediate(finishTool);
+    return res;
+  };
+
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "read a.js" }] }]
+  }, { director, ctx, agent, turnRegistry });
+
+  assert.equal(run.steps.length, 2);
+  assert.equal(run.steps[0].finish.kind, "tool-calls");
+  assert.deepEqual(run.steps[0].usage, placeholderStepUsage());
+  assert.equal(run.steps[1].finish.kind, "stop");
+  assert.deepEqual(run.steps[1].usage, providerUsage);
+  assert.equal(run.finalText, "Done.");
+});
+
+test("provider usage stays on a settled tool step when the prompt has no trailing text", async () => {
+  const agent = makeAgent({ cwd: "/repo" });
+  const ctx = makeCtx(agent);
+  const providerUsage = { inputTokens: 3, outputTokens: 9, totalTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const host = fakeHost(async ({ onEvent }) => {
+    onEvent({
+      type: "tool",
+      toolCallId: "tc-1",
+      name: "read_file",
+      kind: "read",
+      title: "Read /repo/a.js",
+      status: "completed",
+      rawInput: { file_path: "/repo/a.js" },
+      rawOutput: "contents"
+    });
+    onEvent({ type: "usage", usage: providerUsage });
+  });
+
+  const run = await runOfficialLoop({
+    provider: "codebuddy",
+    model: "m1",
+    sessionId: agent.id,
+    messages: [{ role: "user", content: [{ type: "text", text: "read a.js" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent });
+
+  assert.equal(run.steps[0].finish.kind, "tool-calls");
+  assert.deepEqual(run.steps[0].usage, providerUsage);
+  const later = run.steps.slice(1).filter((step) => step.usage !== undefined);
+  assert.equal(later.length, 0);
 });
 
 test("multi-step official loop emits tool-call, tool/call, tool/result with meta.diffs, and clean final answer step", async () => {
@@ -398,20 +490,32 @@ test("question prompts and elicitations use official ctx.userQuestions.ask (neve
   assert.equal(asked.length, 2);
 });
 
-test("createAcpToolExecutor serves ACP presets and delegates to root executor after switching to standard", async () => {
+test("createAcpToolExecutor serves ACP presets and delegates to root or preset executor after switching away", async () => {
   let preset = "agy";
+  const ptcScope = {};
   const agent = makeAgent({ id: "s-switch", cwd: "/repo", preset: "agy" });
+  agent.ctx = {};
   const turnRegistry = new AcpTurnRegistry();
   const rootCalls = [];
+  const ptcCalls = [];
   const rootExecutor = {
     describe: () => ({ schemas: [{ name: "bash" }], knownNames: ["bash"] }),
     execute: async (input) => { rootCalls.push(input); return { results: [], additionalContexts: [], concluded: false }; }
   };
+  const ptcExecutor = {
+    describe: () => ({ schemas: [{ name: "run_code" }], knownNames: ["run_code"] }),
+    execute: async (input) => { ptcCalls.push(input); return { results: [], additionalContexts: [], concluded: false }; }
+  };
   const executor = createAcpToolExecutor({
     agent,
     turnRegistry,
-    rootTools: () => ({ selectExecutor: () => rootExecutor }),
-    agentPresets: () => ({ presetForSession: () => preset })
+    rootTools: () => ({
+      selectExecutor: (scope) => (scope === ptcScope ? ptcExecutor : rootExecutor)
+    }),
+    agentPresets: () => ({
+      presetForSession: () => preset,
+      generationFor: () => (preset === "ptc" ? { key: ptcScope } : undefined)
+    })
   });
 
   // Under ACP preset: exposes zero DSH tool schemas
@@ -422,6 +526,133 @@ test("createAcpToolExecutor serves ACP presets and delegates to root executor af
   assert.deepEqual(executor.describe([]), { schemas: [{ name: "bash" }], knownNames: ["bash"] });
   await executor.execute({ calls: [], agent });
   assert.equal(rootCalls.length, 1);
+
+  // After switching blank session to ptc: delegates cleanly to preset-scoped executor
+  preset = "ptc";
+  assert.deepEqual(executor.describe([]), { schemas: [{ name: "run_code" }], knownNames: ["run_code"] });
+  await executor.execute({ calls: [], agent });
+  assert.equal(ptcCalls.length, 1);
+});
+
+test("plugin session hooks resolve uninjected Cordis services via ctx.get() when switching ACP -> standard", async () => {
+  // Reproduces real Cordis behavior: reading ctx[key] without declaring `key` in
+  // `ctx.inject(...)` throws `cannot get property "<key>" without inject`, while
+  // `ctx.get(key)` returns the live service.
+  let livePreset = "agy";
+  let installedExecutor;
+  const listeners = new Map();
+  const disposes = [];
+  const rootCalls = [];
+  const rootExecutor = {
+    describe: () => ({ schemas: [{ name: "bash" }], knownNames: ["bash"] }),
+    execute: async (input) => { rootCalls.push(input); return { results: [], additionalContexts: [], concluded: false }; }
+  };
+  const agent = makeAgent({ id: "s-cordis", cwd: "/repo", preset: "agy" });
+  const selectedModels = [];
+  agent.model = {
+    current: () => ({ provider: "agy", model: "gemini-4-neon" }),
+    select: (sel) => { selectedModels.push(sel); }
+  };
+  agent.ctx = {
+    inject(deps, fn) {
+      if (deps.includes("tools")) {
+        fn({ tools: { setExecutor: (ex) => { installedExecutor = ex; } } });
+      }
+    }
+  };
+  const services = {
+    agents: { get: (id) => (id === agent.id ? agent : undefined) },
+    tools: { selectExecutor: () => rootExecutor },
+    agentPresets: {
+      composedPreset: () => livePreset,
+      presetForSession: () => livePreset
+    },
+    llm: {
+      listProviders: () => [{ id: "workbuddy", name: "WorkBuddy" }],
+      listModels: async () => [{ id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" }],
+      resolveModelInfo: async () => ({ reasoning: { defaultEffort: "high" } })
+    },
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: "workbuddy", model: "deepseek-v4.1-flash" })
+    },
+    userQuestions: { ask: async () => ({}) }
+  };
+
+  function makeStrictCordisCtx(injected = new Set()) {
+    const obj = {
+      logger: { info() {}, warn() {}, debug() {} },
+      reflect: { provide() {} },
+      effect(fn) {
+        const stop = fn();
+        if (typeof stop === "function") disposes.push(stop);
+        return stop;
+      },
+      emit() {},
+      get(key) { return services[key]; },
+      on(event, handler) {
+        listeners.set(event, handler);
+        return () => listeners.delete(event);
+      },
+      inject(deps, fn) {
+        const set = new Set(Array.isArray(deps) ? deps : Object.keys(deps || {}));
+        if ([...set].every((k) => services[k] !== undefined)) {
+          fn(makeStrictCordisCtx(set));
+        }
+      }
+    };
+    for (const key of Object.keys(services)) {
+      Object.defineProperty(obj, key, {
+        configurable: true,
+        get() {
+          if (!injected.has(key)) {
+            throw new Error(`cannot get property "${key}" without inject`);
+          }
+          return services[key];
+        }
+      });
+    }
+    return obj;
+  }
+
+  const rootCtx = makeStrictCordisCtx();
+  applyPlugin(rootCtx);
+  try {
+    // 1. Blank session starts on ACP preset ("agy") and installs AcpToolExecutor.
+    listeners.get("agent/created")({ agent, source: "create" });
+    assert.ok(installedExecutor, "AcpToolExecutor must be installed on ACP preset");
+    assert.deepEqual(installedExecutor.describe([]), { schemas: [], knownNames: [] });
+
+    // 2. User switches blank session from "agy" to "standard" (header stays "agy").
+    livePreset = "standard";
+    listeners.get("agent-preset/selected")(agent.id, "standard");
+
+    // 3. Tools MUST delegate to rootExecutor instead of returning empty schemas.
+    assert.deepEqual(installedExecutor.describe([]), { schemas: [{ name: "bash" }], knownNames: ["bash"] });
+    await installedExecutor.execute({ calls: [], agent });
+    assert.equal(rootCalls.length, 1);
+
+    // 4. Ordinary default model selection and optional services resolve via ctx.get().
+    const strictAgentsOnlyCtx = makeStrictCordisCtx(new Set(["agents"]));
+    assert.deepEqual(await pickOrdinaryFromCtx(strictAgentsOnlyCtx), {
+      provider: "workbuddy",
+      model: "deepseek-v4.1-flash",
+      reasoningEffort: "high"
+    });
+    assert.equal(serviceOf(strictAgentsOnlyCtx, "userQuestions"), services.userQuestions);
+
+    // Give deferred model select macrotask a chance to run and verify it picked workbuddy.
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(selectedModels, [{
+      provider: "workbuddy",
+      model: "deepseek-v4.1-flash",
+      reasoningEffort: "high"
+    }]);
+  } finally {
+    for (const stop of disposes) {
+      try { stop(); } catch {}
+    }
+  }
 });
 
 test("aborting mid-tool marks tool/result as interrupted and cleans up turnRegistry", async () => {
@@ -593,4 +824,121 @@ test("streamTurn reads image attachments and rejects missing workspace", async (
     assert.equal(noWsRun.steps[0].finish.kind, "error");
     assert.equal(noWsRun.steps[0].finish.failure.code, "INVALID_ARGS");
   });
+});
+
+test("releasing turnRegistry mid-tool aborts the continuation step instead of misreporting INVALID_ARGS", async () => {
+  const agent = makeAgent({ id: "sess-rel", cwd: "/repo", preset: "agy" });
+  const ctx = makeCtx(agent);
+  const turnRegistry = new AcpTurnRegistry();
+  const ac1 = new AbortController();
+  let promptCount = 0;
+
+  const host = fakeHost(async ({ onEvent }) => {
+    promptCount += 1;
+    if (promptCount === 1) {
+      onEvent({
+        type: "tool",
+        toolCallId: "tc-rel",
+        name: "bash",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { command: "grok --fix" }
+      });
+      // Stay pending until released (simulating host/session disposal while DSH signal is still alive).
+      await new Promise(() => {});
+    }
+    onEvent({ type: "text", text: "recovered on next turn" });
+  });
+
+  const origAppend = agent.session.append.bind(agent.session);
+  agent.session.append = (type, data, intent) => {
+    const res = origAppend(type, data, intent);
+    if (type === "tool/call") setImmediate(() => turnRegistry.release(agent.id));
+    return res;
+  };
+
+  // Step 1: emits tool-call and hands off to executeAcpToolBatch
+  const messages = [{ role: "user", content: [{ type: "text", text: "review plugins" }] }];
+  const step1Blocks = [];
+  let step1Finish;
+  for await (const chunk of streamTurn({
+    provider: "agy",
+    model: "gemini-4-neon",
+    sessionId: agent.id,
+    signal: ac1.signal,
+    messages
+  }, { director: { hostFor: () => host }, ctx, agent, turnRegistry })) {
+    if (chunk.type === "block-end") step1Blocks.push(chunk.block);
+    if (chunk.type === "finish") step1Finish = chunk.reason;
+  }
+  assert.equal(step1Finish.kind, "tool-calls");
+  const toolCalls = step1Blocks.filter((b) => b.type === "tool-call");
+  const batch = await executeAcpToolBatch({
+    calls: toolCalls,
+    signal: ac1.signal,
+    agent,
+    log: { turn: 1, step: 1 }
+  }, turnRegistry);
+  assert.equal(batch.results[0].result.error.info.code, "interrupted");
+
+  // Step 2: DSH appends assistant tool-call + tool result + runtime-context and calls streamTurn again
+  messages.push(
+    { role: "assistant", content: toolCalls },
+    { role: "tool", toolCallId: toolCalls[0].id, content: batch.results[0].result.content, isError: true },
+    { role: "user", source: { kind: "runtime-context" }, content: [{ type: "text", text: "<system-reminder>cwd</system-reminder>" }] }
+  );
+  let step2Finish;
+  for await (const chunk of streamTurn({
+    provider: "agy",
+    model: "gemini-4-neon",
+    sessionId: agent.id,
+    signal: ac1.signal,
+    messages
+  }, { director: { hostFor: () => host }, ctx, agent, turnRegistry })) {
+    if (chunk.type === "finish") step2Finish = chunk.reason;
+  }
+  assert.equal(step2Finish.kind, "aborted");
+  assert.equal(step2Finish.failure.code, "ABORTED");
+  assert.match(step2Finish.failure.message, /中断/);
+  assert.equal(promptCount, 1);
+
+  // Even on a brand-new empty turnRegistry (e.g. plugin reload), a tool continuation must not report INVALID_ARGS
+  let reloadFinish;
+  for await (const chunk of streamTurn({
+    provider: "agy",
+    model: "gemini-4-neon",
+    sessionId: agent.id,
+    signal: new AbortController().signal,
+    messages
+  }, { director: { hostFor: () => host }, ctx, agent, turnRegistry: new AcpTurnRegistry() })) {
+    if (chunk.type === "finish") reloadFinish = chunk.reason;
+  }
+  assert.equal(reloadFinish.kind, "aborted");
+  assert.equal(reloadFinish.failure.code, "ABORTED");
+
+  // A subsequent real user turn with a fresh signal starts cleanly
+  const ac2 = new AbortController();
+  const nextRun = await runOfficialLoop({
+    provider: "agy",
+    model: "gemini-4-neon",
+    sessionId: agent.id,
+    signal: ac2.signal,
+    messages: [{ role: "user", content: [{ type: "text", text: "continue please" }] }]
+  }, { director: { hostFor: () => host }, ctx, agent, turnRegistry });
+  assert.equal(nextRun.finalText, "recovered on next turn");
+  assert.equal(nextRun.steps[0].finish.kind, "stop");
+
+  // A genuinely empty new user turn still returns INVALID_ARGS
+  let emptyFinish;
+  for await (const chunk of streamTurn({
+    provider: "agy",
+    model: "gemini-4-neon",
+    sessionId: agent.id,
+    signal: new AbortController().signal,
+    messages: [{ role: "user", content: [{ type: "text", text: "   " }] }]
+  }, { director: { hostFor: () => host }, ctx, agent, turnRegistry })) {
+    if (chunk.type === "finish") emptyFinish = chunk.reason;
+  }
+  assert.equal(emptyFinish.kind, "error");
+  assert.equal(emptyFinish.failure.code, "INVALID_ARGS");
 });
