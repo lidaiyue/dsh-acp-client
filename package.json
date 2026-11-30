@@ -41,9 +41,6 @@
   "engines": {
     "node": ">=22.19.0"
   },
-  "scripts": {
-    "test": "node --test test/*.test.js"
-  },
   "keywords": [
     "dsh",
     "dsh-plugin",
