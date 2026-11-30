@@ -17,7 +17,7 @@
       config:
         id: codebuddy
         name: CodeBuddy
-        description: 通过官方 ACP 协议调用本机已登录的 CodeBuddy 编程智能体（codebuddy --acp）。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        description: 经 ACP 接入本机 CodeBuddy CLI
         order: 5
         plugins: []
     - id: preset-claude
@@ -25,7 +25,7 @@
       config:
         id: claude
         name: Claude
-        description: 通过官方 ACP 协议调用本机已登录的 Claude 编程智能体。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        description: 经 ACP 接入本机 Claude CLI
         order: 6
         plugins: []
     - id: preset-codex
@@ -33,7 +33,7 @@
       config:
         id: codex
         name: Codex
-        description: 通过官方 ACP 协议调用本机已登录的 Codex 编程智能体。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        description: 经 ACP 接入本机 Codex CLI
         order: 7
         plugins: []
     - id: preset-grok
@@ -41,7 +41,7 @@
       config:
         id: grok
         name: Grok
-        description: 通过官方 ACP 协议调用本机已登录的 Grok Build 编程智能体（grok agent stdio）。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        description: 经 ACP 接入本机 Grok Build CLI
         order: 8
         plugins: []
     - id: preset-agy
@@ -49,6 +49,6 @@
       config:
         id: agy
         name: Antigravity
-        description: 通过官方 ACP 协议调用本机已登录的 Google Antigravity CLI（agy acp）。使用它自己的工具与权限确认，而不是 DSH 的工具。
+        description: 经 ACP 接入本机 Antigravity CLI
         order: 9
         plugins: []
