@@ -163,14 +163,28 @@ test("agents route serves same-origin GET and blocks cross-site", async () => {
     });
   }
 
-  const agentsRes = await runRoute(agentsHandler, { method: "GET", url: AGENTS_PATH });
+  const agentsRes = await runRoute(agentsHandler, {
+    method: "GET",
+    url: AGENTS_PATH,
+    headers: { origin: "http://127.0.0.1:3080" }
+  });
   assert.equal(agentsRes.status, 200);
   assert.deepEqual(agentsRes.json.agents.map((a) => a.id), listAgents().map((a) => a.id));
+
+  const missingOrigin = await runRoute(agentsHandler, { method: "GET", url: AGENTS_PATH });
+  assert.equal(missingOrigin.status, 403);
 
   const crossSite = await runRoute(agentsHandler, {
     method: "GET",
     url: AGENTS_PATH,
-    headers: { "sec-fetch-site": "cross-site" }
+    headers: { origin: "http://127.0.0.1:3080", "sec-fetch-site": "cross-site" }
   });
   assert.equal(crossSite.status, 403);
+
+  const ipv6 = await runRoute(agentsHandler, {
+    method: "GET",
+    url: AGENTS_PATH,
+    headers: { host: "[::1]:3080", origin: "http://[::1]:3080" }
+  });
+  assert.equal(ipv6.status, 200);
 });
