@@ -16,6 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { isAbs, str, trimmed } from "../util.js";
+import { extractTodosFromCall } from "./tool-mapper.js";
 
 export const SUBAGENT_DESCRIPTOR_VERSION = 3;
 const PERSIST_WAIT_MS = 2000;
@@ -447,6 +448,12 @@ export function startMirroredSubagent(options = {}) {
           rec.resultWritten = true;
           const content = outcome && Array.isArray(outcome.content) ? outcome.content : [textBlock("")];
           const isError = Boolean(outcome && outcome.isError);
+          if (trimmed(mappedCall.name) === "todo_write" && !isError) {
+            const todos = extractTodosFromCall(undefined, mappedCall);
+            if (todos !== undefined) {
+              appendSafe(session, "todo/write", { todos });
+            }
+          }
           const data = {
             turn,
             step,

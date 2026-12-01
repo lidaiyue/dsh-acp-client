@@ -9,7 +9,7 @@
 
 import { deferred, isObject, trimmed } from "../util.js";
 import { extractLinkedSessionIds, mergeToolContent } from "../protocol/schema.js";
-import { isGenericTitle, isTerminalStatus, isWeakSubagentLabel, looksLikeToolName } from "../dsh/tool-mapper.js";
+import { detectOfficialName, isGenericTitle, isIncrementalTodoTool, isTerminalStatus, isWeakSubagentLabel, looksLikeToolName } from "../dsh/tool-mapper.js";
 
 function takeField(target, key, value) {
   if (value === undefined || value === null) return false;
@@ -222,6 +222,14 @@ export class ToolCallStore {
 export function isToolReady(entry) {
   if (!isObject(entry)) return false;
   if (isTerminalStatus(entry.status)) return true;
+  if (isIncrementalTodoTool(entry)) return false;
+  if (detectOfficialName(entry) === "todo_write") {
+    const input = isObject(entry.rawInput) ? entry.rawInput : {};
+    return Array.isArray(input.todos)
+      || Array.isArray(input.steps)
+      || Array.isArray(input.entries)
+      || (isObject(entry.plan) && Array.isArray(entry.plan.entries));
+  }
   if (!isGenericTitle(entry.title)) return true;
   if (isObject(entry.rawInput) && Object.keys(entry.rawInput).length > 0) return true;
   if (typeof entry.rawInput === "string" && entry.rawInput.trim() !== "") return true;

@@ -18,7 +18,12 @@ import { SessionLoadError } from "../protocol/session-store.js";
 import { ToolCallStore, isToolReady } from "./tool-store.js";
 import { SubagentRouter } from "./subagent-router.js";
 import {
+  applyIncrementalTodo,
+  createTaskBoard,
+  detectOfficialName,
   extractOutputText,
+  extractTodosFromCall,
+  isIncrementalTodoTool,
   isOfficialSubagentTool,
   isTerminalStatus,
   isWeakSubagentEntry,
@@ -235,6 +240,7 @@ export class TurnMachine {
     this.streamQueue = [];
     this.rootTools = new ToolCallStore();
     this.planSeq = 0;
+    this.lastTodoSnapshot = "";
     this.permissionTasks = [];
     this.weakSubagentTimers = new Map();
     this.weakSubagentGuardMs = Number.isFinite(weakSubagentGuardMs)
@@ -255,6 +261,16 @@ export class TurnMachine {
       });
       this.ownsSubagentRouter = true;
     }
+    if (!this.subagentRouter.rootTaskBoard) {
+      this.subagentRouter.rootTaskBoard = createTaskBoard();
+    } else if (
+      this.subagentRouter.rootTaskBoard.items.size > 0
+      && [...this.subagentRouter.rootTaskBoard.items.values()].every((t) => t.status === "completed")
+    ) {
+      this.subagentRouter.rootTaskBoard.items.clear();
+      this.subagentRouter.rootTaskBoard.nextId = 1;
+    }
+    this.rootTaskBoard = this.subagentRouter.rootTaskBoard;
 
     this.tailText = "";
     this.heldText = "";
@@ -424,6 +440,12 @@ export class TurnMachine {
     if (node) {
       this.subagentRouter.ensureMirror(node);
       this.#attachNodeToTrack(track, node);
+    }
+    if (detectOfficialName(track.entry) === "todo_write") {
+      const todos = extractTodosFromCall(track.entry);
+      if (todos !== undefined) {
+        this.lastTodoSnapshot = todos.length > 0 ? JSON.stringify(todos) : "";
+      }
     }
     track.enqueued = true;
     this.#releaseHeldText();
@@ -607,9 +629,17 @@ export class TurnMachine {
     }
 
     if (event.type === "plan") {
-      if (event.action === "remove") return;
-      const todos = normalizeTodos(event.plan && event.plan.entries);
-      if (todos.length === 0) return;
+      const isRemove = event.action === "remove";
+      const todos = isRemove ? [] : normalizeTodos(event.plan && event.plan.entries);
+      const prevSnap = owner.kind === "child" ? (owner.node.lastTodoSnapshot || "") : this.lastTodoSnapshot;
+      if (todos.length === 0) {
+        if (prevSnap === "") return;
+      }
+      const nextSnap = todos.length > 0 ? JSON.stringify(todos) : "";
+      if (nextSnap === prevSnap) return;
+      if (owner.kind === "child") owner.node.lastTodoSnapshot = nextSnap;
+      else this.lastTodoSnapshot = nextSnap;
+
       this.planSeq += 1;
       const callId = `plan:${event.planId || "default"}:${this.planSeq}`;
       const mapped = mapToolCall({ toolCallId: callId, name: "todo_write", rawInput: { todos }, status: "completed" });
@@ -641,6 +671,18 @@ export class TurnMachine {
     const { track, inputChanged, newlyLinkedSessionIds } = this.rootTools.upsert(event);
     const entry = track.entry;
     this.#enrichTerminalContent(entry, event.sessionId);
+
+    // CodeBuddy / Claude incremental task tools (TaskCreate / TaskUpdate / TaskDelete)
+    // synthesize the full canonical DSH `todo_write` snapshot upon completion.
+    if (isIncrementalTodoTool(entry) && isTerminalStatus(entry.status) && !track.taskBoardApplied) {
+      track.taskBoardApplied = true;
+      if (entry.status === "completed") {
+        const todos = applyIncrementalTodo(this.rootTaskBoard, entry);
+        entry.name = "todo_write";
+        entry.rawInput = { todos };
+        track.streamingArgs = false;
+      }
+    }
 
     // Explicit ACP v2 `{ type: "session", sessionId }` (or Grok `<subagent_meta>id=...`) links 1:1 to a child session!
     let explicitChildSid = newlyLinkedSessionIds.length > 0 ? newlyLinkedSessionIds[0] : "";
@@ -697,12 +739,26 @@ export class TurnMachine {
   #onChildToolEvent(node, event) {
     const { track } = node.tools.upsert(event);
     this.#enrichTerminalContent(track.entry, event.sessionId);
+    if (isIncrementalTodoTool(track.entry) && isTerminalStatus(track.entry.status) && !track.taskBoardApplied) {
+      track.taskBoardApplied = true;
+      if (track.entry.status === "completed") {
+        if (!node.taskBoard) node.taskBoard = createTaskBoard();
+        const todos = applyIncrementalTodo(node.taskBoard, track.entry);
+        track.entry.name = "todo_write";
+        track.entry.rawInput = { todos };
+        track.streamingArgs = false;
+      }
+    }
     const mirror = this.subagentRouter.ensureMirror(node);
     if (!mirror) return;
     const terminal = isTerminalStatus(track.entry.status);
     // Hold streaming-args child tool frames (e.g. CodeBuddy partial file_path) until complete or terminal.
     if (terminal || (!track.streamingArgs && isToolReady(track.entry))) {
       const mapped = mapToolCall(track.entry);
+      if (mapped.name === "todo_write") {
+        const todos = extractTodosFromCall(track.entry, mapped);
+        if (todos !== undefined) node.lastTodoSnapshot = todos.length > 0 ? JSON.stringify(todos) : "";
+      }
       const outcome = terminal ? mapToolResult(track.entry, mapped) : undefined;
       mirror.recordTool(mapped, outcome, terminal);
     }
@@ -989,6 +1045,7 @@ function* emitPlainText(state, text) {
 export async function* drainTurnStep(turn, signal, label) {
   const state = { nextIndex: 0, text: undefined, thought: undefined };
   let emittedTools = 0;
+  let emittedTodoWrite = false;
 
   while (true) {
     if ((signal && signal.aborted) || (turn.settled && isCancelledError(turn.endError, signal))) break;
@@ -1015,6 +1072,15 @@ export async function* drainTurnStep(turn, signal, label) {
       yield* emitHandoffUsage(turn);
       yield finishToolCalls();
       return;
+    }
+    if (emittedTodoWrite && next.type === "tool") {
+      const peek = turn.rootTools.get(next.callId);
+      if (peek && !peek.emitted && detectOfficialName(peek.entry) === "todo_write") {
+        yield* closeBlock(state, "all");
+        yield* emitHandoffUsage(turn);
+        yield finishToolCalls();
+        return;
+      }
     }
 
     turn.streamQueue.shift();
@@ -1043,6 +1109,7 @@ export async function* drainTurnStep(turn, signal, label) {
       const index = state.nextIndex++;
       track.emitted = true;
       emittedTools += 1;
+      if (mapped.name === "todo_write") emittedTodoWrite = true;
       yield { type: "block-start", index, blockType: "tool-call" };
       yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
       yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };

@@ -13,12 +13,15 @@ const GENERIC_TITLES = new Set([
 const BASH_NAMES = /^(?:bash|shell|sh|zsh|exec|execute|run_command|terminal|command|pwsh|powershell|run_terminal_cmd)$/i;
 const READ_NAMES = /^(?:read|read_file|view_file|cat|open_file|get_file|view_file_outline|view_code_item)$/i;
 const WRITE_NAMES = /^(?:write|write_file|write_to_file|create_file)$/i;
-const EDIT_NAMES = /^(?:edit|edit_file|str_replace|str_replace_editor|replace_file_content|multi_replace_file_content|patch|apply_patch|modify_file|notebook_edit)$/i;
+const EDIT_NAMES = /^(?:edit|edit_file|search_replace|str_replace|str_replace_editor|replace_file_content|multi_replace_file_content|patch|apply_patch|modify_file|notebook_edit)$/i;
 const GREP_NAMES = /^(?:grep|grep_search|ripgrep|rg|search_content|find_in_files|codebase_search)$/i;
 const GLOB_NAMES = /^(?:glob|find_files|find_by_name|list_files|list_dir|ls)$/i;
 const WEB_SEARCH_NAMES = /^(?:web_search|search_web|google_search|internet_search)$/i;
 const WEB_FETCH_NAMES = /^(?:web_fetch|fetch_url|read_url|read_url_content|browse|http_get|fetch)$/i;
 const TODO_NAMES = /^(?:todo_write|todowrite|update_plan|update_steps|write_todos|plan)$/i;
+const INCREMENTAL_TODO_CREATE_NAMES = /^(?:task_?create|create_?task)$/i;
+const INCREMENTAL_TODO_UPDATE_NAMES = /^(?:task_?update|update_?task)$/i;
+const INCREMENTAL_TODO_DELETE_NAMES = /^(?:task_?delete|delete_?task)$/i;
 const SUBAGENT_NAMES = /^(?:subagent|invoke_subagent|spawn_subagent|run_subagent|call_subagent|create_subagent|dispatch_subagent|task|agent|delegate|agent_task)$/i;
 
 const WEAK_SUBAGENT_LABELS = new Set([
@@ -84,27 +87,128 @@ function positiveInt(v) {
 
 function normalizeTodoStatus(status) {
   const raw = trimmed(status).toLowerCase();
-  if (raw === "completed" || raw === "done") return "completed";
-  if (raw === "in_progress" || raw === "running" || raw === "active") return "in_progress";
+  if (raw === "completed" || raw === "done" || raw === "complete" || raw === "finished") return "completed";
+  if (raw === "in_progress" || raw === "in-progress" || raw === "inprogress" || raw === "running" || raw === "active" || raw === "working" || raw === "started") {
+    return "in_progress";
+  }
   return "pending";
 }
 
 export function normalizeTodos(list) {
   const items = Array.isArray(list) ? list : [];
   const out = [];
+  const indexByContent = new Map();
   for (const item of items) {
+    let content = "";
+    let status = "pending";
     if (typeof item === "string" && item.trim() !== "") {
-      out.push({ content: item.trim(), status: "pending" });
-      continue;
+      content = item.trim();
+    } else if (isObject(item)) {
+      content = firstString(item, ["content", "title", "text", "task", "description"]);
+      status = normalizeTodoStatus(item.status);
     }
-    if (!isObject(item)) continue;
-    const content = firstString(item, ["content", "title", "text", "task", "description"]);
     if (content === "") continue;
-    const entry = { content, status: normalizeTodoStatus(item.status) };
-    if (trimmed(item.priority) !== "") entry.priority = trimmed(item.priority);
-    out.push(entry);
+    const existingIdx = indexByContent.get(content);
+    if (existingIdx !== undefined) {
+      out[existingIdx] = { content, status };
+    } else {
+      indexByContent.set(content, out.length);
+      out.push({ content, status });
+    }
   }
   return out;
+}
+
+export function extractTodosFromCall(entry, mappedCall) {
+  const input = isObject(entry && entry.rawInput) ? entry.rawInput : undefined;
+  const rawList = (input && (input.todos || input.steps || input.entries))
+    || (entry && isObject(entry.plan) && entry.plan.entries);
+  if (Array.isArray(rawList)) return normalizeTodos(rawList);
+  if (mappedCall && typeof mappedCall.arguments === "string") {
+    try {
+      const parsed = JSON.parse(mappedCall.arguments);
+      if (isObject(parsed) && Array.isArray(parsed.todos)) return normalizeTodos(parsed.todos);
+    } catch {}
+  }
+  return undefined;
+}
+
+export function formatTodoSummary(todos) {
+  const list = Array.isArray(todos) ? todos : [];
+  let pending = 0;
+  let inProgress = 0;
+  let completed = 0;
+  for (const item of list) {
+    if (item && item.status === "completed") completed += 1;
+    else if (item && item.status === "in_progress") inProgress += 1;
+    else pending += 1;
+  }
+  return `Updated todo list: ${pending} pending, ${inProgress} in progress, ${completed} completed.`;
+}
+
+export function incrementalTodoKind(entry) {
+  if (!isObject(entry)) return "";
+  const name = trimmed(entry.name);
+  const title = trimmed(entry.title);
+  const candidate = name || (looksLikeToolName(title) ? title : "");
+  if (candidate === "") return "";
+  const n = normalizeCandidate(candidate);
+  if (INCREMENTAL_TODO_CREATE_NAMES.test(n)) return "create";
+  if (INCREMENTAL_TODO_UPDATE_NAMES.test(n)) return "update";
+  if (INCREMENTAL_TODO_DELETE_NAMES.test(n)) return "delete";
+  return "";
+}
+
+export function isIncrementalTodoTool(entry) {
+  return incrementalTodoKind(entry) !== "";
+}
+
+export function createTaskBoard() {
+  return { items: new Map(), nextId: 1 };
+}
+
+export function applyIncrementalTodo(board, entry) {
+  const kind = incrementalTodoKind(entry);
+  if (!board || !board.items || kind === "") return [];
+  const input = isObject(entry && entry.rawInput) ? entry.rawInput : {};
+  const outText = extractOutputText(entry);
+
+  if (kind === "create") {
+    const outIdMatch = outText.match(/Task\s*#([A-Za-z0-9_-]+)/i);
+    const id = firstString(input, ["taskId", "task_id", "id"])
+      || (outIdMatch ? outIdMatch[1] : "")
+      || String(board.nextId);
+    const num = Number(id);
+    if (Number.isInteger(num) && num >= board.nextId) board.nextId = num + 1;
+    else board.nextId += 1;
+    const outSubjectMatch = outText.match(/Task\s*#[A-Za-z0-9_-]+\s+created(?:\s+successfully)?:\s*(.+)/i);
+    const content = firstString(input, ["subject", "content", "title", "activeForm", "description"])
+      || (outSubjectMatch ? outSubjectMatch[1].trim() : "");
+    const status = trimmed(input.status) !== "" ? normalizeTodoStatus(input.status) : "pending";
+    if (content !== "") board.items.set(id, { id, content, status });
+  } else if (kind === "update") {
+    const outIdMatch = outText.match(/(?:Updated\s+)?task\s*#([A-Za-z0-9_-]+)/i);
+    const id = firstString(input, ["taskId", "task_id", "id"]) || (outIdMatch ? outIdMatch[1] : "");
+    const rawStatus = trimmed(input.status).toLowerCase();
+    if (rawStatus === "deleted" || rawStatus === "removed" || rawStatus === "delete") {
+      if (id !== "") board.items.delete(id);
+    } else if (id !== "") {
+      const existing = board.items.get(id);
+      const content = firstString(input, ["subject", "content", "title", "activeForm"])
+        || (existing && existing.content)
+        || firstString(input, ["description"]);
+      const status = rawStatus !== ""
+        ? normalizeTodoStatus(rawStatus)
+        : ((existing && existing.status) || "pending");
+      if (content !== "") board.items.set(id, { id, content, status });
+    }
+  } else if (kind === "delete") {
+    const outIdMatch = outText.match(/task\s*#([A-Za-z0-9_-]+)/i);
+    const id = firstString(input, ["taskId", "task_id", "id"]) || (outIdMatch ? outIdMatch[1] : "");
+    if (id !== "") board.items.delete(id);
+  }
+
+  return normalizeTodos([...board.items.values()]);
 }
 
 function normalizeCandidate(name) {
@@ -239,8 +343,12 @@ function buildOfficialArgs(toolName, entry) {
       if (filePath !== "") args.file_path = filePath;
       if (typeof input.old_string === "string") args.old_string = input.old_string;
       else if (typeof input.old_str === "string") args.old_string = input.old_str;
+      else if (typeof input.old_text === "string") args.old_string = input.old_text;
+      else if (typeof input.search === "string") args.old_string = input.search;
       if (typeof input.new_string === "string") args.new_string = input.new_string;
       else if (typeof input.new_str === "string") args.new_string = input.new_str;
+      else if (typeof input.new_text === "string") args.new_string = input.new_text;
+      else if (typeof input.replace === "string") args.new_string = input.replace;
       if (typeof input.replace_all === "boolean") args.replace_all = input.replace_all;
       if (Object.keys(args).length === 0 && Object.keys(input).length > 0) return input;
       return Object.keys(args).length > 0 ? args : (title ? { description: title } : {});
@@ -275,7 +383,10 @@ function buildOfficialArgs(toolName, entry) {
       return url !== "" ? { url } : {};
     }
     case "todo_write": {
-      return { todos: normalizeTodos(input.todos || input.steps || input.entries || (entry.plan && entry.plan.entries)) };
+      const rawList = input.todos || input.steps || input.entries || (entry.plan && entry.plan.entries);
+      if (Array.isArray(rawList)) return { todos: normalizeTodos(rawList) };
+      if (Object.keys(input).length > 0) return input;
+      return {};
     }
     case "subagent": {
       const name = subagentActivationName(entry, "");
@@ -372,7 +483,10 @@ export function mapToolResult(entry, mappedCall) {
 
   const diffs = extractOfficialDiffs(entry && entry.content);
   let text = extractOutputText(entry);
-  if (text === "" && mappedCall && mappedCall.name === "todo_write") text = "Updated todo list";
+  if (text === "" && !isError && mappedCall && mappedCall.name === "todo_write") {
+    const todos = extractTodosFromCall(entry, mappedCall);
+    text = todos !== undefined ? formatTodoSummary(todos) : "Updated todo list";
+  }
   if (text === "" && diffs.length > 0) text = diffs.map((d) => `Updated ${d.path}`).join("\n");
   if (text === "" && cancelled) text = "Cancelled";
   if (text === "" && rejected) text = trimmed(entry && entry.error) || "Tool execution rejected";

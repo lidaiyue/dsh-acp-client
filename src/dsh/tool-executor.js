@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { createToolResultMessage as dshCreateToolResultMessage } from "@deepseek-ai/dsh-llm";
 import { isAcpPreset, presetOf } from "./preset.js";
-import { mapToolResult } from "./tool-mapper.js";
+import { extractTodosFromCall, mapToolResult } from "./tool-mapper.js";
 
 function buildToolResultMessage({ callId, content, isError }) {
   if (typeof dshCreateToolResultMessage === "function") {
@@ -108,6 +108,12 @@ export async function executeAcpToolBatch(input, turnRegistry) {
     const block = calls[i];
     const outcome = mapToolResult(settledEntries[i], block);
     if (canLog) {
+      if (block.name === "todo_write" && !outcome.isError) {
+        const todos = extractTodosFromCall(settledEntries[i], block);
+        if (todos !== undefined) {
+          session.append("todo/write", { todos });
+        }
+      }
       session.append("tool/result", {
         turn: log.turn,
         step: log.step,

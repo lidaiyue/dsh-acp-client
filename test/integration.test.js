@@ -542,3 +542,259 @@ test("End-to-end: Grok spawn_subagent links child sessionId via exact child user
   const sessA = created.find((s) => s.id === resA.meta.subagentId);
   assert.ok(sessA.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/package.json")));
 });
+
+test("End-to-end: todo_write & ACP plan emit official todo/write events in tool/call -> todo/write -> tool/result order, dedupe redundant plan, and clear on plan_removed", async () => {
+  const { created, service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-todo",
+    header: { cwd: tmpdir(), agentPreset: "grok" },
+    append(type, data) {
+      const seq = parentEvents.length + 1;
+      parentEvents.push({ seq, type, data });
+      return { seq };
+    }
+  };
+  const agent = { id: "dsh-todo", session: parentSession };
+
+  const host = {
+    sessionId: "grok-todo-root",
+    command: "grok",
+    loginName: "Grok",
+    async prompt(_input, _cwd, hooks) {
+      // 1. Empty initial frame for todo_write should wait until todos arrive!
+      hooks.onEvent({ type: "tool", sessionId: "grok-todo-root", toolCallId: "tw-1", name: "todo_write", title: "Update todo list", status: "in_progress", rawInput: {} });
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "grok-todo-root",
+        toolCallId: "tw-1",
+        status: "completed",
+        rawInput: {
+          todos: [
+            { content: "Write harness", status: "in-progress", priority: "high" },
+            { content: "Write harness", status: "in_progress" }, // duplicate content -> deduped
+            { content: "Run tests", status: "pending" }
+          ]
+        }
+      });
+      // 2. Identical mirror ACP `plan` notification right after should be deduped!
+      hooks.onEvent({
+        type: "plan",
+        sessionId: "grok-todo-root",
+        action: "update",
+        planId: "default",
+        plan: {
+          entries: [
+            { content: "Write harness", status: "in_progress", priority: "high" },
+            { content: "Run tests", status: "pending" }
+          ]
+        }
+      });
+      // 3. Grok search_replace maps to official `edit`
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "grok-todo-root",
+        toolCallId: "sr-1",
+        name: "search_replace",
+        status: "completed",
+        rawInput: { file_path: "/tmp/a.js", old_string: "foo", new_string: "bar" }
+      });
+      // 4. Updated ACP `plan` notification (status changed) -> emitted!
+      hooks.onEvent({
+        type: "plan",
+        sessionId: "grok-todo-root",
+        action: "update",
+        planId: "default",
+        plan: {
+          entries: [
+            { content: "Write harness", status: "completed" },
+            { content: "Run tests", status: "in_progress" }
+          ]
+        }
+      });
+      // 5. Subagent with its own todo plan
+      hooks.onEvent({ type: "subagent", sessionId: "grok-todo-root", childSessionId: "child-todo", hasTitle: true, title: "Child Planner", hasState: true, status: "running" });
+      hooks.onEvent({
+        type: "plan",
+        sessionId: "child-todo",
+        action: "update",
+        planId: "default",
+        plan: { entries: [{ content: "Inspect file", status: "completed" }] }
+      });
+      hooks.onEvent({ type: "subagent_state", sessionId: "child-todo", status: "done" });
+      // 6. plan_removed clears active plan on root
+      hooks.onEvent({ type: "plan", sessionId: "grok-todo-root", action: "remove", planId: "default", plan: null });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  const allCalls = [];
+  const allResults = [];
+  let stepNum = 0;
+  let concluded = false;
+  while (!concluded && stepNum < 6) {
+    stepNum += 1;
+    const chunks = [];
+    const req = stepNum === 1
+      ? { provider: "grok", sessionId: "dsh-todo", messages: [{ role: "user", content: "go" }] }
+      : { provider: "grok", sessionId: "dsh-todo", messages: [{ role: "user", content: "go" }, { role: "tool", content: "ok" }] };
+    for await (const c of streamTurn(req, deps)) chunks.push(c);
+    const stepCalls = chunks.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+    allCalls.push(...stepCalls);
+    if (stepCalls.length === 0) break;
+    const batch = await executeAcpToolBatch({ calls: stepCalls, agent, log: { turn: 1, step: stepNum } }, registry);
+    allResults.push(...batch.results);
+    concluded = batch.concluded;
+  }
+
+  // Redundant plan after tw-1 must be deduped -> only tw-1, plan:default:1 (updated), plan:default:2 (removed)
+  const todoCalls = allCalls.filter((c) => c.name === "todo_write");
+  assert.equal(todoCalls.length, 3);
+  assert.deepEqual(JSON.parse(todoCalls[0].arguments).todos, [
+    { content: "Write harness", status: "in_progress" },
+    { content: "Run tests", status: "pending" }
+  ]);
+  assert.deepEqual(JSON.parse(todoCalls[1].arguments).todos, [
+    { content: "Write harness", status: "completed" },
+    { content: "Run tests", status: "in_progress" }
+  ]);
+  assert.deepEqual(JSON.parse(todoCalls[2].arguments).todos, []);
+
+  // search_replace -> edit
+  const editCall = allCalls.find((c) => c.id === "sr-1");
+  assert.equal(editCall.name, "edit");
+  assert.deepEqual(JSON.parse(editCall.arguments), { file_path: "/tmp/a.js", old_string: "foo", new_string: "bar" });
+
+  // Verify exact interleaving across all 3 todo_write calls:
+  // call1 < write1 < result1 < call2 < write2 < result2 < call3 < write3 < result3
+  const todoWrites = parentEvents.filter((e) => e.type === "todo/write");
+  assert.equal(todoWrites.length, 3);
+  assert.deepEqual(todoWrites[0].data.todos, [
+    { content: "Write harness", status: "in_progress" },
+    { content: "Run tests", status: "pending" }
+  ]);
+  assert.deepEqual(todoWrites[1].data.todos, [
+    { content: "Write harness", status: "completed" },
+    { content: "Run tests", status: "in_progress" }
+  ]);
+  assert.deepEqual(todoWrites[2].data.todos, []);
+
+  for (let i = 0; i < 3; i += 1) {
+    const callId = todoCalls[i].id;
+    const callEv = parentEvents.find((e) => e.type === "tool/call" && e.data.callId === callId);
+    const resEv = parentEvents.find((e) => e.type === "tool/result" && e.data.message.toolCallId === callId);
+    assert.ok(callEv.seq < todoWrites[i].seq && todoWrites[i].seq < resEv.seq, `ordering violated for todo #${i}`);
+    if (i > 0) {
+      assert.ok(todoWrites[i - 1].seq < callEv.seq, `todo/write #${i - 1} must precede tool/call #${i} for TodoRow diff baseline`);
+    }
+  }
+
+  // Verify official summary string format
+  const tw1Res = allResults.find((r) => r.callId === "tw-1").result;
+  assert.equal(tw1Res.content[0].text, "Updated todo list: 1 pending, 1 in progress, 0 completed.");
+
+  // Verify child mirror session ALSO received tool/call -> todo/write -> tool/result
+  assert.equal(created.length, 1);
+  const childEvs = created[0].events;
+  const cCallIdx = childEvs.findIndex((e) => e.type === "tool/call" && e.data.name === "todo_write");
+  const cWriteIdx = childEvs.findIndex((e) => e.type === "todo/write");
+  const cResIdx = childEvs.findIndex((e) => e.type === "tool/result");
+  assert.ok(cCallIdx >= 0 && cCallIdx < cWriteIdx && cWriteIdx < cResIdx);
+  assert.deepEqual(childEvs[cWriteIdx].data.todos, [{ content: "Inspect file", status: "completed" }]);
+});
+
+test("End-to-end: CodeBuddy streaming TaskCreate/TaskUpdate synthesizes official todo_write + todo/write events and Grok non-array todo_write does not wipe panel", async () => {
+  const { service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-cb-todo",
+    header: { cwd: tmpdir(), agentPreset: "codebuddy" },
+    append(type, data) {
+      const seq = parentEvents.length + 1;
+      parentEvents.push({ seq, type, data });
+      return { seq };
+    }
+  };
+  const agent = { id: "dsh-cb-todo", session: parentSession };
+
+  const host = {
+    sessionId: "cb-todo-root",
+    command: "codebuddy",
+    loginName: "CodeBuddy",
+    async prompt(_input, _cwd, hooks) {
+      // Streaming TaskCreate #1
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tc-1", title: "TaskCreate", status: "in_progress", rawInput: {} });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tc-1", status: "pending", rawInput: { subject: "读 README", description: "阅读 README" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tc-1", status: "completed", rawOutput: { type: "text", text: "Task #1 created successfully: 读 README" } });
+
+      // Streaming TaskCreate #2
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tc-2", title: "TaskCreate", status: "in_progress", rawInput: {} });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tc-2", status: "pending", rawInput: { subject: "总结差异" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tc-2", status: "completed", rawOutput: { type: "text", text: "Task #2 created successfully: 总结差异" } });
+
+      // Streaming TaskUpdate #1 -> in_progress
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-1", title: "TaskUpdate", status: "in_progress", rawInput: {} });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-1", status: "pending", rawInput: { taskId: "1", status: "in_progress" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-1", status: "completed", rawOutput: { type: "text", text: "Updated task #1 status" } });
+
+      // Streaming TaskUpdate #1 -> completed
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-2", title: "TaskUpdate", status: "in_progress", rawInput: {} });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-2", status: "pending", rawInput: { taskId: "1", status: "completed" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-2", status: "completed", rawOutput: { type: "text", text: "Updated task #1 status" } });
+
+      // Non-array todo_write (like Grok incremental update without todos array) must NOT emit todo/write: { todos: [] }
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tw-nonarray", name: "todo_write", status: "completed", rawInput: { id: "2", status: "in_progress" } });
+
+      // TaskUpdate #2 -> deleted removes task #2
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-3", title: "TaskUpdate", status: "pending", rawInput: { taskId: "2", status: "deleted" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-todo-root", toolCallId: "tu-3", status: "completed", rawOutput: { type: "text", text: "Updated task #2 status" } });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  let stepNum = 0;
+  let concluded = false;
+  while (!concluded && stepNum < 10) {
+    stepNum += 1;
+    const chunks = [];
+    const req = stepNum === 1
+      ? { provider: "codebuddy", sessionId: "dsh-cb-todo", messages: [{ role: "user", content: "go" }] }
+      : { provider: "codebuddy", sessionId: "dsh-cb-todo", messages: [{ role: "user", content: "go" }, { role: "tool", content: "ok" }] };
+    for await (const c of streamTurn(req, deps)) chunks.push(c);
+    const stepCalls = chunks.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+    if (stepCalls.length === 0) break;
+    const batch = await executeAcpToolBatch({ calls: stepCalls, agent, log: { turn: 1, step: stepNum } }, registry);
+    concluded = batch.concluded;
+  }
+
+  const todoWrites = parentEvents.filter((e) => e.type === "todo/write");
+  assert.equal(todoWrites.length, 5, "5 incremental task mutations emit 5 todo/write events; non-array todo_write must not wipe");
+  assert.deepEqual(todoWrites[0].data.todos, [{ content: "读 README", status: "pending" }]);
+  assert.deepEqual(todoWrites[1].data.todos, [
+    { content: "读 README", status: "pending" },
+    { content: "总结差异", status: "pending" }
+  ]);
+  assert.deepEqual(todoWrites[2].data.todos, [
+    { content: "读 README", status: "in_progress" },
+    { content: "总结差异", status: "pending" }
+  ]);
+  assert.deepEqual(todoWrites[3].data.todos, [
+    { content: "读 README", status: "completed" },
+    { content: "总结差异", status: "pending" }
+  ]);
+  assert.deepEqual(todoWrites[4].data.todos, [{ content: "读 README", status: "completed" }]);
+});
