@@ -1,0 +1,535 @@
+/**
+ * ACP model & reasoning effort catalog parser + stale-while-revalidate disk cache.
+ */
+
+import { readFileSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { isObject, redact, trimmed } from "../util.js";
+import { explainAgentError } from "../protocol/runtime.js";
+
+export const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+export const RETRY_INTERVAL_MS = 30 * 1000;
+export const DUMMY_MODEL = "codebuddy";
+export const EMPTY_CATALOG_CODE = "empty-catalog";
+
+export function defaultCatalogCachePath() {
+  return join(homedir(), ".dsh", "dsh-acp-client", "catalogs.json");
+}
+
+function readCacheFile(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return isObject(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function createCatalogCacheStore({ path } = {}) {
+  const file = trimmed(path) || defaultCatalogCachePath();
+  const data = readCacheFile(file);
+  let writeChain = Promise.resolve();
+  let dirty = false;
+  let scheduled = false;
+  let seq = 0;
+
+  const flush = () => {
+    scheduled = false;
+    if (!dirty) return;
+    dirty = false;
+    const payload = JSON.stringify(data, null, 2) + "\n";
+    seq += 1;
+    const tmp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
+    writeChain = writeChain.then(async () => {
+      try {
+        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+        await rename(tmp, file);
+      } catch {
+        try { await unlink(tmp); } catch {}
+      }
+    });
+  };
+
+  return {
+    path: file,
+    get(key) {
+      const k = trimmed(key);
+      if (k === "") return undefined;
+      const entry = data[k];
+      return isObject(entry) && Array.isArray(entry.models) && entry.models.length > 0 ? entry : undefined;
+    },
+    save(key, snapshot) {
+      const k = trimmed(key);
+      if (k === "" || !snapshot || !Array.isArray(snapshot.models) || snapshot.models.length === 0) return;
+      data[k] = {
+        models: snapshot.models.map((m) => ({ ...m })),
+        currentId: typeof snapshot.currentId === "string" ? snapshot.currentId : "",
+        thoughtLevel: snapshot.thoughtLevel || null,
+        updatedAt: Number.isFinite(snapshot.updatedAt) ? snapshot.updatedAt : Date.now()
+      };
+      dirty = true;
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(flush);
+      }
+    },
+    flush() {
+      flush();
+      return writeChain;
+    }
+  };
+}
+
+export function isWellFormedModelId(id) {
+  if (typeof id !== "string") return false;
+  const v = id.trim();
+  return v !== "" && v.length <= 200 && !/\s/.test(v) && !/[\u0000-\u001f]/.test(v);
+}
+
+function stringifyId(v) {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return "";
+}
+
+function compactCredit(raw) {
+  const t = String(raw ?? "").trim().replace(/\s+/g, " ");
+  if (t === "") return "";
+  const x = t.match(/^x(\d+(?:\.\d+)?)\s+credits?$/i);
+  if (x) return `x${x[1]}`;
+  const p = t.match(/^(\d+(?:\.\d+)?)\s+credits?$/i);
+  if (p) return `x${p[1]}`;
+  return t;
+}
+
+export function creditBadgeFromText(...parts) {
+  const text = parts.filter((p) => typeof p === "string" && p.trim() !== "").join(" ");
+  if (text.trim() === "") return undefined;
+  const hasFree = /(?:^|[^\p{L}\p{N}])(?:free|免费)(?:$|[^\p{L}\p{N}])/iu.test(text);
+  const zeroCredits = text.match(/\bx\s*0(?:\.0+)?\s*credits?\b/i) || text.match(/(?:^|[^\w])0(?:\.0+)?\s*credits?\b/i);
+  const zeroPoints = text.match(/0(?:\.0+)?\s*积分/);
+  if (hasFree || zeroCredits || zeroPoints) {
+    if (/免费/.test(text)) return { text: "免费", tone: "success" };
+    if (/\bfree\b/i.test(text)) return { text: "free", tone: "success" };
+    if (zeroPoints) return { text: compactCredit(zeroPoints[0]), tone: "success" };
+    if (zeroCredits) return { text: compactCredit(zeroCredits[0]), tone: "success" };
+    return { text: "免费", tone: "success" };
+  }
+  const points = text.match(/(\d+(?:\.\d+)?)\s*积分/);
+  if (points) return { text: compactCredit(points[0]), tone: "neutral" };
+  const xCredits = text.match(/\bx\s*(\d+(?:\.\d+)?)\s*credits?\b/i);
+  if (xCredits) return { text: `x${xCredits[1]}`, tone: "neutral" };
+  const plainCredits = text.match(/\b(\d+(?:\.\d+)?)\s*credits?\b/i);
+  if (plainCredits) return { text: `x${plainCredits[1]}`, tone: "neutral" };
+  return undefined;
+}
+
+function positiveWindow(v) {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : undefined;
+}
+
+function modelMetaFromItem(item) {
+  if (!isObject(item)) return {};
+  const meta = isObject(item._meta) ? item._meta : {};
+  const contextWindow = positiveWindow(
+    item.contextWindow ?? item.maxContextTokens ?? meta.totalContextTokens ?? meta.contextWindow ?? meta.maxContextTokens
+  );
+  let reasoning;
+  const rawEfforts = Array.isArray(meta.reasoningEfforts)
+    ? meta.reasoningEfforts
+    : (Array.isArray(item.reasoningEfforts) ? item.reasoningEfforts : null);
+  if (rawEfforts && meta.supportsReasoningEffort !== false) {
+    const efforts = [];
+    const seen = new Set();
+    let defaultEffort = stringifyId(meta.reasoningEffort ?? item.reasoningEffort);
+    for (const raw of rawEfforts) {
+      if (!isObject(raw)) continue;
+      const id = stringifyId(raw.id ?? raw.value);
+      if (id === "" || seen.has(id)) continue;
+      seen.add(id);
+      const entry = { id, name: trimmed(raw.label) || trimmed(raw.name) || id };
+      if (trimmed(raw.description) !== "") entry.description = raw.description;
+      efforts.push(entry);
+      if (defaultEffort === "" && raw.default === true) defaultEffort = id;
+    }
+    if (efforts.length > 0) {
+      reasoning = { efforts };
+      if (defaultEffort && efforts.some((e) => e.id === defaultEffort)) reasoning.defaultEffort = defaultEffort;
+    }
+  }
+  return { contextWindow, reasoning };
+}
+
+function modelEntry(id, name, description, meta = {}) {
+  const entry = { id, name: trimmed(name) || id };
+  if (trimmed(description) !== "") entry.description = description;
+  const badge = creditBadgeFromText(description, name);
+  if (badge) entry.badge = badge;
+  if (meta.contextWindow !== undefined) entry.contextWindow = meta.contextWindow;
+  if (meta.reasoning !== undefined) entry.reasoning = meta.reasoning;
+  return entry;
+}
+
+function modelsFromList(list, primaryKey) {
+  if (!Array.isArray(list)) return [];
+  const models = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!isObject(item)) continue;
+    const id = primaryKey === "modelId"
+      ? stringifyId(item.modelId ?? item.value ?? item.id)
+      : stringifyId(item.value ?? item.modelId ?? item.id);
+    if (!isWellFormedModelId(id) || seen.has(id)) continue;
+    seen.add(id);
+    models.push(modelEntry(id, item.name, item.description, modelMetaFromItem(item)));
+  }
+  return models;
+}
+
+function normalizeConfigKey(v) {
+  return stringifyId(v).toLowerCase().replace(/-/g, "_");
+}
+
+function isModelConfigOption(item) {
+  return isObject(item) && (item.id === "model" || item.category === "model");
+}
+
+export function isThoughtConfigOption(item) {
+  if (!isObject(item)) return false;
+  const keys = [item.id, item.category, item.configId].map(normalizeConfigKey);
+  return keys.some((k) => (
+    k === "thought_level" || k === "thoughtlevel" || k === "thinking"
+    || k === "reasoning" || k === "reasoning_effort" || k === "reasoningeffort" || k === "effort"
+  ));
+}
+
+function isModeConfigOption(item) {
+  if (!isObject(item)) return false;
+  return [item.id, item.category, item.configId].map(normalizeConfigKey).some((k) => k === "mode");
+}
+
+function effortsFromOptions(options) {
+  if (!Array.isArray(options)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of options) {
+    if (!isObject(item)) continue;
+    const id = stringifyId(item.value ?? item.id);
+    if (id === "" || seen.has(id)) continue;
+    seen.add(id);
+    const entry = { id, name: trimmed(item.name) || id };
+    if (trimmed(item.description) !== "") entry.description = item.description;
+    out.push(entry);
+  }
+  return out;
+}
+
+function thoughtFromOption(opt) {
+  if (!isThoughtConfigOption(opt)) return null;
+  const id = stringifyId(opt.id ?? opt.configId) || "thought_level";
+  const currentValue = stringifyId(opt.currentValue ?? opt.value);
+  const efforts = effortsFromOptions(opt.options);
+  if (efforts.length === 0 && currentValue === "") return null;
+  return { id, currentValue, efforts };
+}
+
+export function parseThoughtLevel(result) {
+  if (!isObject(result)) return null;
+  if (Array.isArray(result.configOptions)) {
+    const found = result.configOptions.find(isThoughtConfigOption);
+    if (found) return thoughtFromOption(found);
+  }
+  return isThoughtConfigOption(result) ? thoughtFromOption(result) : null;
+}
+
+export function parseModelCatalog(result) {
+  if (!isObject(result)) return { models: [], currentId: "", thoughtLevel: null };
+  let models = [];
+  let currentId = "";
+
+  const modelOpt = (Array.isArray(result.configOptions) && result.configOptions.find(isModelConfigOption))
+    || (isModelConfigOption(result) ? result : null);
+  if (modelOpt) {
+    currentId = stringifyId(modelOpt.currentValue ?? modelOpt.value ?? modelOpt.currentModelId);
+    models = modelsFromList(modelOpt.options, "value");
+  }
+
+  const packed = isObject(result.models) ? result.models : null;
+  const available = packed ? modelsFromList(packed.availableModels, "modelId") : [];
+  if (models.length === 0 && packed) {
+    if (!currentId) currentId = stringifyId(packed.currentModelId);
+    models = available;
+  } else if (packed) {
+    if (!currentId) currentId = stringifyId(packed.currentModelId);
+    if (available.length > 0) {
+      const byId = new Map(available.map((m) => [m.id, m]));
+      models = models.map((m) => {
+        const extra = byId.get(m.id);
+        if (!extra) return m;
+        return {
+          ...m,
+          ...(m.contextWindow === undefined && extra.contextWindow !== undefined ? { contextWindow: extra.contextWindow } : {}),
+          ...(m.reasoning === undefined && extra.reasoning !== undefined ? { reasoning: extra.reasoning } : {})
+        };
+      });
+    }
+  }
+
+  if (models.length === 0 && Array.isArray(result.models)) {
+    models = modelsFromList(result.models, "modelId");
+  }
+
+  if (!currentId) {
+    const allowCur = (!isThoughtConfigOption(result) && !isModeConfigOption(result))
+      || Array.isArray(result.configOptions)
+      || isModelConfigOption(result);
+    currentId = stringifyId(
+      result.currentId ?? result.currentModelId ?? (allowCur ? result.currentValue : "") ?? (allowCur ? result.model : "")
+    );
+  }
+  if (currentId && !isWellFormedModelId(currentId)) currentId = "";
+
+  const parsed = { models, currentId };
+  if (Array.isArray(result.configOptions) || isThoughtConfigOption(result)) {
+    parsed.thoughtLevel = parseThoughtLevel(result);
+  }
+  return parsed;
+}
+
+export function catalogFromUpdate(update) {
+  if (!isObject(update)) return null;
+  const kind = trimmed(update.sessionUpdate);
+  const looksLikeConfig = kind === "config_option_update"
+    || kind === "config_options_update"
+    || kind === "session_config_option_update"
+    || kind === "session_info_update";
+  if (looksLikeConfig || update.configOptions || isModelConfigOption(update) || isThoughtConfigOption(update) || update.models) {
+    const parsed = parseModelCatalog(update);
+    if (!isThoughtConfigOption(update) && !Array.isArray(update.configOptions) && parsed.thoughtLevel == null) {
+      delete parsed.thoughtLevel;
+    }
+    if (parsed.models.length > 0 || parsed.currentId !== "" || Object.hasOwn(parsed, "thoughtLevel")) return parsed;
+  }
+  if ((update.configId === "model" || update.id === "model") && (update.currentValue !== undefined || update.value !== undefined)) {
+    const cur = stringifyId(update.currentValue ?? update.value);
+    return { models: modelsFromList(update.options, "value"), currentId: isWellFormedModelId(cur) ? cur : "" };
+  }
+  if (isThoughtConfigOption(update) && (update.currentValue !== undefined || update.value !== undefined || update.options)) {
+    const thoughtLevel = parseThoughtLevel(update) || {
+      id: stringifyId(update.id ?? update.configId) || "thought_level",
+      currentValue: stringifyId(update.currentValue ?? update.value),
+      efforts: effortsFromOptions(update.options)
+    };
+    return { models: [], currentId: "", thoughtLevel };
+  }
+  return null;
+}
+
+function sameModels(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].name !== b[i].name || (a[i].description || "") !== (b[i].description || "")) return false;
+    const ba = a[i].badge;
+    const bb = b[i].badge;
+    if (Boolean(ba) !== Boolean(bb) || (ba && (ba.text !== bb.text || ba.tone !== bb.tone))) return false;
+  }
+  return true;
+}
+
+function cloneEfforts(list) {
+  return list.map((e) => ({ id: e.id, name: e.name, ...(e.description !== undefined ? { description: e.description } : {}) }));
+}
+
+function sameThought(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a.id !== b.id || a.currentValue !== b.currentValue || a.efforts.length !== b.efforts.length) return false;
+  return a.efforts.every((e, i) => e.id === b.efforts[i].id && e.name === b.efforts[i].name);
+}
+
+function mergeThought(prev, incoming) {
+  if (incoming === null) return null;
+  if (incoming === undefined) return prev;
+  const base = isObject(prev) ? prev : { id: "thought_level", currentValue: "", efforts: [] };
+  const efforts = incoming.efforts && incoming.efforts.length > 0 ? cloneEfforts(incoming.efforts) : cloneEfforts(base.efforts);
+  if (efforts.length === 0) return null;
+  return {
+    id: incoming.id || base.id || "thought_level",
+    currentValue: incoming.currentValue || base.currentValue || "",
+    efforts
+  };
+}
+
+export function formatCatalogFailure(err, { name, command } = {}) {
+  const label = trimmed(name) || "ACP";
+  if (err && typeof err === "object" && err.code === EMPTY_CATALOG_CODE) {
+    const t = trimmed(err.message);
+    return redact(t && t !== "empty catalog" ? t : `${label} 模型目录为空（ACP session/new 没有返回可用模型）。`);
+  }
+  const explained = explainAgentError(err, trimmed(command) || label, label);
+  return redact(trimmed(explained) || `${label} catalog refresh failed`);
+}
+
+export function logCatalogFailure(logger, provider, message) {
+  const line = `[dsh-acp-client] ${trimmed(provider) || "acp"} catalog refresh failed: ${trimmed(message) || "catalog refresh failed"}`;
+  try { if (logger && typeof logger.warn === "function") { logger.warn(line); return line; } } catch {}
+  try { console.warn(line); } catch {}
+  return line;
+}
+
+export class ModelCatalog {
+  constructor({ loader, cwd, onListChange, onError, formatError, cache, cacheKey } = {}) {
+    this.loader = typeof loader === "function" ? loader : undefined;
+    this.cwd = trimmed(cwd) || tmpdir();
+    this.onListChange = typeof onListChange === "function" ? onListChange : undefined;
+    this.onError = typeof onError === "function" ? onError : undefined;
+    this.formatError = typeof formatError === "function" ? formatError : (e) => formatCatalogFailure(e);
+    this.cache = cache && typeof cache.get === "function" && typeof cache.save === "function" ? cache : undefined;
+    this.cacheKey = trimmed(cacheKey);
+
+    this.models = [];
+    this.currentId = "";
+    this.thoughtLevel = null;
+    this.updatedAt = 0;
+    this.lastAttemptAt = 0;
+    this.lastError = null;
+    this.refreshing = null;
+    this.listeners = new Set();
+    this.disposed = false;
+    this.#hydrate();
+  }
+
+  #hydrate() {
+    if (!this.cache || !this.cacheKey) return;
+    let cached;
+    try { cached = this.cache.get(this.cacheKey); } catch { cached = undefined; }
+    if (!cached || !Array.isArray(cached.models)) return;
+    const valid = cached.models.filter((m) => isObject(m) && isWellFormedModelId(m.id));
+    if (valid.length === 0) return;
+    this.models = valid.map((m) => ({ ...m }));
+    const cur = trimmed(cached.currentId);
+    this.currentId = isWellFormedModelId(cur) && cur !== DUMMY_MODEL ? cur : this.models[0].id;
+    this.thoughtLevel = cached.thoughtLevel ? mergeThought(null, cached.thoughtLevel) : null;
+    this.updatedAt = Number.isFinite(cached.updatedAt) && cached.updatedAt > 0 ? cached.updatedAt : 0;
+  }
+
+  snapshot() {
+    return {
+      models: this.models.map((m) => ({ ...m })),
+      currentId: this.currentId,
+      thoughtLevel: this.thoughtLevel
+        ? { id: this.thoughtLevel.id, currentValue: this.thoughtLevel.currentValue, efforts: cloneEfforts(this.thoughtLevel.efforts) }
+        : null,
+      updatedAt: this.updatedAt,
+      error: this.lastError
+    };
+  }
+
+  list() { return this.models.map((m) => ({ ...m })); }
+  failure() { return trimmed(this.lastError) || undefined; }
+
+  reasoning() {
+    const t = this.thoughtLevel;
+    if (!t || !Array.isArray(t.efforts) || t.efforts.length === 0) return undefined;
+    const efforts = cloneEfforts(t.efforts);
+    const info = { efforts };
+    if (t.currentValue && efforts.some((e) => e.id === t.currentValue)) info.defaultEffort = t.currentValue;
+    return info;
+  }
+
+  stale() {
+    if (this.models.length === 0) return !this.lastAttemptAt || Date.now() - this.lastAttemptAt >= RETRY_INTERVAL_MS;
+    return !this.updatedAt || Date.now() - this.updatedAt >= REFRESH_INTERVAL_MS;
+  }
+
+  onChange(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  apply(parsed) {
+    if (!isObject(parsed)) return false;
+    const incoming = Array.isArray(parsed.models) ? parsed.models : [];
+    const nextModels = incoming.length > 0 ? incoming.map((m) => ({ ...m })) : this.models;
+    let nextCurrent = trimmed(parsed.currentId);
+    if (nextCurrent && !isWellFormedModelId(nextCurrent)) nextCurrent = "";
+    if (!nextCurrent) nextCurrent = this.currentId;
+    if (nextCurrent === DUMMY_MODEL) nextCurrent = this.currentId === DUMMY_MODEL ? "" : this.currentId;
+    if (!nextCurrent && nextModels.length > 0) nextCurrent = nextModels[0].id;
+    const nextThought = Object.hasOwn(parsed, "thoughtLevel") ? mergeThought(this.thoughtLevel, parsed.thoughtLevel) : this.thoughtLevel;
+
+    const listChanged = !sameModels(this.models, nextModels);
+    const currentChanged = nextCurrent !== this.currentId;
+    const thoughtChanged = !sameThought(this.thoughtLevel, nextThought);
+    if (incoming.length > 0) {
+      this.models = nextModels;
+      this.updatedAt = Date.now();
+      this.lastError = null;
+    }
+    this.currentId = nextCurrent;
+    this.thoughtLevel = nextThought;
+    if (this.cache && this.cacheKey && this.models.length > 0 && (incoming.length > 0 || listChanged || currentChanged || thoughtChanged)) {
+      try { this.cache.save(this.cacheKey, this.snapshot()); } catch {}
+    }
+    if (listChanged || currentChanged || thoughtChanged) {
+      for (const fn of this.listeners) { try { fn(this.snapshot()); } catch {} }
+    }
+    if ((listChanged || thoughtChanged) && this.onListChange) {
+      try { this.onListChange(this.snapshot()); } catch {}
+    }
+    return listChanged || currentChanged || thoughtChanged;
+  }
+
+  scheduleRefresh() {
+    if (this.disposed || !this.stale() || this.refreshing) return;
+    this.refresh().catch(() => {});
+  }
+
+  async refresh({ force = false } = {}) {
+    if (this.disposed) return this.snapshot();
+    if (this.refreshing) return this.refreshing;
+    if (!force && !this.stale()) return this.snapshot();
+    this.refreshing = this.#refreshOnce().finally(() => { this.refreshing = null; });
+    return this.refreshing;
+  }
+
+  async #refreshOnce() {
+    this.lastAttemptAt = Date.now();
+    if (!this.loader) return this.snapshot();
+    try {
+      const result = await this.loader(this.cwd);
+      if (this.disposed) return this.snapshot();
+      this.apply(parseModelCatalog(result));
+      if (this.models.length === 0) {
+        const err = Object.assign(new Error("empty catalog"), { code: EMPTY_CATALOG_CODE });
+        this.#fail(err);
+        throw err;
+      }
+      return this.snapshot();
+    } catch (err) {
+      if (!this.disposed) this.#fail(err);
+      throw err;
+    }
+  }
+
+  #fail(err) {
+    this.lastError = trimmed(this.formatError(err)) || "catalog refresh failed";
+    if (this.onError) { try { this.onError(this.lastError, err); } catch {} }
+    for (const fn of this.listeners) { try { fn(this.snapshot()); } catch {} }
+    if (this.onListChange) { try { this.onListChange(this.snapshot()); } catch {} }
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.listeners.clear();
+    this.refreshing = null;
+    if (this.cache && typeof this.cache.flush === "function") { try { void this.cache.flush(); } catch {} }
+  }
+}
+
+export function refreshCwd(cwd) {
+  return trimmed(cwd) || tmpdir();
+}

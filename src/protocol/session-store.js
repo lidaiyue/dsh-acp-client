@@ -1,20 +1,19 @@
 /**
- * Persist ACP session ids beside a DSH session so a later process can
- * call session/load or session/resume for the same DSH session and the same agent.
- * Catalog refreshes and live-process reuse do not use this store.
+ * Atomic, bounded on-disk mapping from (dshSessionId, agentId) -> { acpSessionId, cwd }.
  */
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-
-import { negotiateInitialize } from "./dialect.js";
+import { trimmed } from "../util.js";
 
 export const REPLAY_GRACE_MS = 300;
+export const MAX_SESSIONS = 500;
 
 export class SessionLoadError extends Error {
   constructor(message, { agentName = "agent", cause } = {}) {
-    const name = typeof agentName === "string" && agentName.trim() !== "" ? agentName.trim() : "agent";
-    const detail = typeof message === "string" && message.trim() !== "" ? message.trim() : "unknown error";
+    const name = trimmed(agentName) || "agent";
+    const detail = trimmed(message) || "unknown error";
     super(
       `Couldn't reopen this conversation's ${name} session: ${detail}\n\n`
       + "Send the message again to continue in a new session. The agent won't see the earlier conversation."
@@ -43,54 +42,60 @@ export function storeKey(dshSessionId, agentId) {
   const session = dshSessionId === undefined || dshSessionId === null || String(dshSessionId) === ""
     ? "default"
     : String(dshSessionId);
-  const agent = typeof agentId === "string" && agentId.trim() !== "" ? agentId.trim() : "";
-  return session + "::" + agent;
+  return `${session}::${trimmed(agentId)}`;
 }
 
-function readAll(path) {
+function readAll(file) {
   try {
-    const raw = readFileSync(path, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
 }
 
-/**
- * Replace the store atomically. A direct `writeFileSync` that dies mid-write
- * leaves invalid JSON, and `readAll` then answers `{}` — one crash would lose
- * every conversation-to-agent mapping on the machine. The temp file also keeps
- * the map private, since it names session ids and working directories.
- */
-function writeAll(path, data) {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = path + "." + process.pid + ".tmp";
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, path);
+function writeAll(file, data) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function prune(data, limit = MAX_SESSIONS) {
+  const keys = Object.keys(data);
+  if (keys.length <= limit) return data;
+  keys.sort((a, b) => {
+    const ta = Number.isFinite(data[a] && data[a].updatedAt) ? data[a].updatedAt : 0;
+    const tb = Number.isFinite(data[b] && data[b].updatedAt) ? data[b].updatedAt : 0;
+    return ta - tb;
+  });
+  for (let i = 0; i < keys.length - limit; i += 1) delete data[keys[i]];
+  return data;
 }
 
 export function createSessionStore({ path } = {}) {
-  const file = typeof path === "string" && path.trim() !== "" ? path.trim() : defaultStorePath();
+  const file = trimmed(path) || defaultStorePath();
   let cache = null;
-  let cacheMtimeMs = -1;
-  let cacheSize = -1;
+  let mtimeMs = -1;
+  let size = -1;
 
   function loadAll() {
     try {
       const info = statSync(file);
-      if (cache !== null && info.mtimeMs === cacheMtimeMs && info.size === cacheSize) {
-        return cache;
-      }
-      const next = readAll(file);
-      cache = next;
-      cacheMtimeMs = info.mtimeMs;
-      cacheSize = info.size;
-      return next;
+      if (cache !== null && info.mtimeMs === mtimeMs && info.size === size) return cache;
+      cache = readAll(file);
+      mtimeMs = info.mtimeMs;
+      size = info.size;
+      return cache;
     } catch {
       cache = {};
-      cacheMtimeMs = -1;
-      cacheSize = -1;
+      mtimeMs = -1;
+      size = -1;
       return cache;
     }
   }
@@ -100,21 +105,20 @@ export function createSessionStore({ path } = {}) {
     cache = data;
     try {
       const info = statSync(file);
-      cacheMtimeMs = info.mtimeMs;
-      cacheSize = info.size;
+      mtimeMs = info.mtimeMs;
+      size = info.size;
     } catch {
-      cacheMtimeMs = -1;
-      cacheSize = -1;
+      mtimeMs = -1;
+      size = -1;
     }
   }
 
   return {
     path: file,
     get(dshSessionId, agentId) {
-      const all = loadAll();
-      const entry = all[storeKey(dshSessionId, agentId)];
+      const entry = loadAll()[storeKey(dshSessionId, agentId)];
       if (!entry || typeof entry !== "object") return undefined;
-      const acpSessionId = typeof entry.acpSessionId === "string" ? entry.acpSessionId.trim() : "";
+      const acpSessionId = trimmed(entry.acpSessionId);
       if (acpSessionId === "") return undefined;
       return {
         acpSessionId,
@@ -125,7 +129,7 @@ export function createSessionStore({ path } = {}) {
       };
     },
     save(dshSessionId, agentId, { acpSessionId, cwd } = {}) {
-      const id = typeof acpSessionId === "string" ? acpSessionId.trim() : "";
+      const id = trimmed(acpSessionId);
       if (id === "") return;
       const all = { ...loadAll() };
       all[storeKey(dshSessionId, agentId)] = {
@@ -135,7 +139,7 @@ export function createSessionStore({ path } = {}) {
         startFresh: false,
         updatedAt: Date.now()
       };
-      saveAll(all);
+      saveAll(prune(all));
     },
     markFresh(dshSessionId, agentId) {
       const all = { ...loadAll() };
@@ -154,17 +158,6 @@ export function createSessionStore({ path } = {}) {
   };
 }
 
-/**
- * Whether initialize can reopen a saved session.
- * v2: any `capabilities.session` object (resume is baseline; claude-agent-acp
- * does not advertise a separate `resume` key). v1: `loadSession`, or
- * `sessionCapabilities.resume` / `load`.
- */
-export function canLoadSession(init) {
-  return negotiateInitialize(init).loadSession;
-}
-
-/** Session-state updates that should still apply while history is replayed. */
 export const SESSION_STATE_UPDATES = new Set([
   "session_info_update",
   "config_option_update",

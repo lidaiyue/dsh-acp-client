@@ -1,0 +1,525 @@
+/**
+ * Single-source-of-truth DSH child Session mirror for ACP subagents.
+ *
+ * Compared to dual-state-machine approaches (manual Session + fake `startActivation`
+ * with `AsyncLocalStorage`), this mirror writes ONLY the official DSH session log
+ * facts verified against `@deepseek-ai/dsh-subagent`:
+ * - Child session header (`origin: "subagent"`, `parentSession`, `delegationDepth`)
+ * - `subagent/descriptor` (`version: 3`, `mode: "one-shot"`, `provider: "acp"`, `label`)
+ * - Parent `subagent/catalog` (`version: 1`, `mode: "one-shot"`, `childId`, `childCreatedAt`, `label`)
+ * - Coalesced delta persistence via `sessionPersistence`
+ *
+ * Supports multi-turn reuse: `endTurn()` closes the current turn without sealing the
+ * mirror; subsequent activity on the same ACP child session opens `turn + 1` cleanly.
+ * `close()` flushes and closes the durable file handle at parent turn cleanup.
+ */
+
+import { randomUUID } from "node:crypto";
+import { isAbs, str, trimmed } from "../util.js";
+
+export const SUBAGENT_DESCRIPTOR_VERSION = 3;
+const PERSIST_WAIT_MS = 2000;
+const DEFAULT_STREAM_FLUSH_INTERVAL_MS = 1500;
+const STREAM_FLUSH_TEXT_MIN_CHARS = 120;
+const STREAM_FLUSH_THOUGHT_MIN_CHARS = 240;
+
+const SURFACE_TYPES = new Set([
+  "system/message",
+  "developer/message",
+  "user/message",
+  "assistant/message",
+  "tool/result"
+]);
+
+const PERSIST_HEADER_KEYS = new Set([
+  "version",
+  "id",
+  "createdAt",
+  "isSeeded",
+  "delegationDepth",
+  "cwd",
+  "parentSession",
+  "origin",
+  "agentPreset"
+]);
+
+function textBlock(text) {
+  return { type: "text", text: str(text) };
+}
+
+function appendSafe(session, type, data, opts) {
+  if (!session || typeof session.append !== "function") return undefined;
+  try {
+    if (SURFACE_TYPES.has(type)) {
+      return session.append(type, data, opts && typeof opts === "object" ? opts : { surfaceOp: "append" });
+    }
+    return session.append(type, data);
+  } catch {
+    return undefined;
+  }
+}
+
+function withTimeout(promise, ms) {
+  if (!promise || typeof promise.then !== "function") return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(undefined);
+    }, ms);
+    if (typeof timer.unref === "function") timer.unref();
+    promise.then(
+      (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
+      () => { if (!settled) { settled = true; clearTimeout(timer); resolve(undefined); } }
+    );
+  });
+}
+
+function snapshotEvents(session) {
+  if (!session) return [];
+  if (typeof session.snapshotEvents === "function") {
+    try {
+      const evs = session.snapshotEvents();
+      return Array.isArray(evs) ? [...evs] : [];
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(session.events) ? [...session.events] : [];
+}
+
+function eventLogOf(session) {
+  return snapshotEvents(session).filter((ev) => ev && typeof ev === "object" && ev.type && ev.type !== "session");
+}
+
+function persistenceHeaderOf(session) {
+  if (!session) return undefined;
+  const src = session.header && typeof session.header === "object" ? session.header : {};
+  const id = src.id !== undefined && src.id !== null ? src.id : session.id;
+  if (id === undefined || id === null || String(id).trim() === "") return undefined;
+  const createdAt = typeof src.createdAt === "number" && Number.isSafeInteger(src.createdAt) && src.createdAt >= 0
+    ? src.createdAt
+    : Date.now();
+  const header = {
+    version: typeof src.version === "number" && Number.isSafeInteger(src.version) ? src.version : 4,
+    id,
+    createdAt,
+    isSeeded: src.isSeeded === true
+  };
+  if (trimmed(src.cwd) !== "") header.cwd = src.cwd;
+  if (src.parentSession !== undefined && src.parentSession !== null) header.parentSession = src.parentSession;
+  if (src.origin === "subagent") header.origin = "subagent";
+  if (typeof src.delegationDepth === "number" && Number.isSafeInteger(src.delegationDepth) && src.delegationDepth >= 0) {
+    header.delegationDepth = src.delegationDepth;
+  }
+  if (trimmed(src.agentPreset) !== "") header.agentPreset = trimmed(src.agentPreset);
+  for (const key of Object.keys(header)) {
+    if (!PERSIST_HEADER_KEYS.has(key)) delete header[key];
+  }
+  return header;
+}
+
+function isAlreadyExists(err) {
+  if (!err) return false;
+  return err.name === "SessionAlreadyExistsError" || /already exists/i.test(String(err.message || err));
+}
+
+async function readStoredCount(file) {
+  if (!file || typeof file.read !== "function") return 0;
+  try {
+    const res = await file.read();
+    const events = res && Array.isArray(res.events) ? res.events : (Array.isArray(res) ? res : []);
+    return events.filter((e) => e && e.type !== "session").length;
+  } catch {
+    return 0;
+  }
+}
+
+export function preferFinalText(primary, streamed) {
+  const a = trimmed(primary);
+  const b = trimmed(streamed);
+  if (a === "") return b;
+  if (b === "") return a;
+  if (a === b || a.includes(b)) return a;
+  if (b.includes(a)) return b;
+  return a;
+}
+
+function buildAssistantMessage(thought, text) {
+  const content = [];
+  if (trimmed(thought) !== "") content.push({ type: "reasoning", text: thought });
+  if (trimmed(text) !== "") content.push(textBlock(text));
+  if (content.length === 0) return null;
+  return {
+    id: randomUUID(),
+    role: "assistant",
+    content,
+    source: { kind: "model", provider: "acp", model: "acp" }
+  };
+}
+
+function buildAssistantStream(text) {
+  if (typeof text !== "string" || text === "") return [];
+  return [{ type: "text-chunks", time0: Date.now(), index: 0, dt: [0], texts: [text] }];
+}
+
+function buildUserMessage(text) {
+  return {
+    id: randomUUID(),
+    role: "user",
+    content: [textBlock(text)],
+    source: { kind: "user" }
+  };
+}
+
+function buildToolResultMessage(callId, content, isError) {
+  const blocks = Array.isArray(content) && content.length > 0 ? content : [textBlock("")];
+  return {
+    id: randomUUID(),
+    role: "tool",
+    source: { kind: "tool", callId },
+    toolCallId: callId,
+    content: blocks,
+    isError: Boolean(isError)
+  };
+}
+
+export function startMirroredSubagent(options = {}) {
+  try {
+    const sessions = options.sessions;
+    if (!sessions || typeof sessions.create !== "function") return null;
+
+    const parentAgent = options.parentAgent;
+    const parentSession = (parentAgent && parentAgent.session) || options.parentSession || undefined;
+    const name = trimmed(options.name) || "agent";
+    const label = trimmed(options.label) || name;
+    const initialPrompt = trimmed(options.prompt) || label;
+
+    const rawCwd = trimmed(options.cwd) || trimmed(parentSession && parentSession.header && parentSession.header.cwd);
+    const cwd = isAbs(rawCwd) ? rawCwd : "";
+    const childId = trimmed(options.childId) || randomUUID();
+
+    const meta = { origin: "subagent" };
+    const parentId = (parentSession && parentSession.id !== undefined && parentSession.id !== null)
+      ? parentSession.id
+      : (parentAgent && parentAgent.id !== undefined && parentAgent.id !== null ? parentAgent.id : undefined);
+    if (parentId !== undefined) meta.parentSession = parentId;
+    if (cwd !== "") meta.cwd = cwd;
+    const depth = parentSession && parentSession.header && typeof parentSession.header.delegationDepth === "number"
+      ? parentSession.header.delegationDepth + 1
+      : 1;
+    if (Number.isSafeInteger(depth) && depth >= 0) meta.delegationDepth = depth;
+
+    let session;
+    try {
+      session = sessions.create(childId, { meta });
+    } catch {
+      try { session = sessions.create(undefined, { meta }); } catch { return null; }
+    }
+    if (!session || session.id === undefined || session.id === null) return null;
+
+    const resolvedId = String(session.id);
+
+    // Official v3 one-shot descriptor on child + v1 one-shot catalog fact on parent.
+    appendSafe(session, "subagent/descriptor", {
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: "one-shot",
+      provider: "acp",
+      ...(label !== "" ? { label } : {})
+    });
+    if (parentSession) {
+      appendSafe(parentSession, "subagent/catalog", {
+        version: 1,
+        childId: resolvedId,
+        childCreatedAt: (session.header && typeof session.header.createdAt === "number")
+          ? session.header.createdAt
+          : Date.now(),
+        mode: "one-shot",
+        label
+      });
+    }
+
+    const persistence = options.sessionPersistence;
+    let persistFile = null;
+    let persistedCount = 0;
+    let persistDirty = false;
+    let persistScheduled = false;
+    let persistClosed = false;
+    let persistChain = Promise.resolve();
+
+    async function acquireFile() {
+      if (persistFile && !persistClosed) return persistFile;
+      if (!persistence || typeof persistence.create !== "function") return null;
+      const header = persistenceHeaderOf(session);
+      if (!header) return null;
+      const opts = {};
+      if (typeof session.inheritedEventCount === "number") opts.inheritedEventCount = session.inheritedEventCount;
+      try {
+        persistFile = await persistence.create(header, opts);
+        persistedCount = 0;
+      } catch (err) {
+        if (!isAlreadyExists(err) || typeof persistence.open !== "function") throw err;
+        persistFile = await persistence.open(header.id, "write");
+        persistedCount = await readStoredCount(persistFile);
+      }
+      return persistFile;
+    }
+
+    async function flushOnce({ closeFile = false } = {}) {
+      let file = persistFile;
+      try {
+        if (persistClosed) return;
+        file = await acquireFile();
+        if (file) {
+          const events = eventLogOf(session);
+          const batch = events.slice(persistedCount);
+          if (batch.length > 0 && typeof file.append === "function") {
+            await file.append(batch);
+            persistedCount += batch.length;
+          }
+          if (typeof file.flush === "function") await file.flush();
+        }
+      } catch {
+        // Best-effort persistence: never stall parent turn.
+      } finally {
+        if (closeFile && !persistClosed) {
+          persistClosed = true;
+          const target = file || persistFile;
+          if (target && typeof target.close === "function") {
+            try { await target.close(); } catch {}
+          }
+        }
+      }
+    }
+
+    function kickPersist() {
+      if (!persistence || persistClosed) return;
+      persistDirty = true;
+      if (persistScheduled) return;
+      persistScheduled = true;
+      persistChain = persistChain.then(async () => {
+        while (persistDirty && !persistClosed) {
+          persistDirty = false;
+          await flushOnce({ closeFile: false });
+        }
+        persistScheduled = false;
+      }).catch(() => {
+        persistScheduled = false;
+      });
+    }
+
+    let turn = 0;
+    let step = 1;
+    let turnOpen = false;
+    let closed = false;
+    let closePromise = null;
+    let pendingThought = "";
+    let pendingText = "";
+    let emittedAssistantTextInTurn = "";
+    let streamFlushTimer = null;
+    const streamFlushIntervalMs = Number.isFinite(options.streamFlushIntervalMs)
+      ? Math.max(0, Number(options.streamFlushIntervalMs))
+      : DEFAULT_STREAM_FLUSH_INTERVAL_MS;
+    const toolCalls = new Map();
+
+    function clearStreamFlushTimer() {
+      if (streamFlushTimer !== null) {
+        clearTimeout(streamFlushTimer);
+        streamFlushTimer = null;
+      }
+    }
+
+    function scheduleStreamFlush() {
+      if (closed || !turnOpen || streamFlushIntervalMs <= 0 || streamFlushTimer !== null) return;
+      const ready = pendingText.includes("\n")
+        || pendingText.length >= STREAM_FLUSH_TEXT_MIN_CHARS
+        || pendingThought.length >= STREAM_FLUSH_THOUGHT_MIN_CHARS;
+      if (!ready) return;
+      streamFlushTimer = setTimeout(() => {
+        streamFlushTimer = null;
+        flushAssistantBuffer();
+      }, streamFlushIntervalMs);
+      if (typeof streamFlushTimer.unref === "function") streamFlushTimer.unref();
+    }
+
+    function ensureTurnOpen(userPrompt = "") {
+      if (closed || turnOpen) return;
+      turn += 1;
+      step = 1;
+      pendingThought = "";
+      pendingText = "";
+      emittedAssistantTextInTurn = "";
+      clearStreamFlushTimer();
+      const accepted = appendSafe(session, "turn/start", { turn });
+      if (accepted === false) return;
+      turnOpen = true;
+      const promptBody = trimmed(userPrompt);
+      if (promptBody !== "") {
+        appendSafe(session, "user/message", buildUserMessage(promptBody), { surfaceOp: "append" });
+      }
+      appendSafe(session, "step/start", { turn, step });
+      kickPersist();
+    }
+
+    function flushAssistantBuffer() {
+      clearStreamFlushTimer();
+      if (!turnOpen) return;
+      const thought = pendingThought;
+      const text = pendingText;
+      pendingThought = "";
+      pendingText = "";
+      const msg = buildAssistantMessage(thought, text);
+      if (!msg) return;
+      if (text !== "") emittedAssistantTextInTurn += text;
+      appendSafe(session, "assistant/message", {
+        turn,
+        step,
+        message: msg,
+        stream: buildAssistantStream(text)
+      }, { surfaceOp: "append" });
+      kickPersist();
+    }
+
+    // Open initial turn immediately so clicking the catalog row mid-turn shows context.
+    ensureTurnOpen(initialPrompt);
+
+    const handle = {
+      childId: resolvedId,
+      name,
+      label,
+      acpSessionId: trimmed(options.acpSessionId),
+      session,
+
+      appendUserMessage(text, { append = false } = {}) {
+        if (closed) return;
+        const body = trimmed(text);
+        if (body === "") return;
+        if (!turnOpen) {
+          // Multi-turn reuse: parent sent a new message to an idle child session.
+          ensureTurnOpen(body);
+          return;
+        }
+        if (!append && turn === 1 && body === initialPrompt) return;
+        appendSafe(session, "user/message", buildUserMessage(body), { surfaceOp: "append" });
+        kickPersist();
+      },
+
+      appendThought(text) {
+        if (closed || typeof text !== "string" || text === "") return;
+        if (!turnOpen) ensureTurnOpen("");
+        pendingThought += text;
+        scheduleStreamFlush();
+      },
+
+      appendAssistantChunk(text) {
+        if (closed || typeof text !== "string" || text === "") return;
+        if (!turnOpen) ensureTurnOpen("");
+        pendingText += text;
+        scheduleStreamFlush();
+      },
+
+      flushPending() {
+        flushAssistantBuffer();
+      },
+
+      recordTool(mappedCall, outcome, terminal) {
+        if (closed || !mappedCall) return;
+        const callId = trimmed(mappedCall.id) || trimmed(mappedCall.callId);
+        if (callId === "") return;
+        if (!turnOpen) ensureTurnOpen("");
+        flushAssistantBuffer();
+
+        let rec = toolCalls.get(callId);
+        if (!rec) {
+          const ev = appendSafe(session, "tool/call", {
+            turn,
+            step,
+            callId,
+            name: trimmed(mappedCall.name) || "unknown",
+            arguments: typeof mappedCall.arguments === "string" ? mappedCall.arguments : "{}"
+          });
+          rec = { callId, callSeq: ev && ev.seq, resultWritten: false };
+          toolCalls.set(callId, rec);
+          kickPersist();
+        }
+        if (terminal && !rec.resultWritten) {
+          rec.resultWritten = true;
+          const content = outcome && Array.isArray(outcome.content) ? outcome.content : [textBlock("")];
+          const isError = Boolean(outcome && outcome.isError);
+          const data = {
+            turn,
+            step,
+            message: buildToolResultMessage(callId, content, isError)
+          };
+          if (isError && outcome && outcome.error && outcome.error.info) data.error = outcome.error.info;
+          if (outcome && outcome.meta !== undefined) data.meta = outcome.meta;
+          const opts = { surfaceOp: "append" };
+          if (rec.callSeq !== undefined) opts.sourceEventSeqs = [rec.callSeq];
+          appendSafe(session, "tool/result", data, opts);
+          kickPersist();
+        }
+      },
+
+      endTurn({ text = "", failed = false, cancelled = false } = {}) {
+        clearStreamFlushTimer();
+        if (closed || !turnOpen) return;
+        const finalBody = preferFinalText(text, pendingText);
+        // Avoid duplicating text already flushed earlier in the same turn.
+        const shouldEmitText = finalBody !== "" && (!emittedAssistantTextInTurn || !emittedAssistantTextInTurn.includes(finalBody));
+        if (shouldEmitText || trimmed(pendingThought) !== "") {
+          const thought = pendingThought;
+          pendingThought = "";
+          pendingText = "";
+          const msg = buildAssistantMessage(thought, shouldEmitText ? finalBody : "");
+          if (msg) {
+            appendSafe(session, "assistant/message", {
+              turn,
+              step,
+              message: msg,
+              stream: buildAssistantStream(shouldEmitText ? finalBody : "")
+            }, { surfaceOp: "append" });
+          }
+        } else {
+          pendingThought = "";
+          pendingText = "";
+        }
+
+        appendSafe(session, "step/end", { turn, step });
+        const reason = cancelled
+          ? { kind: "aborted", reason: { kind: "parent" } }
+          : failed
+            ? { kind: "error", error: { message: finalBody || "subagent failed", code: "UNKNOWN" } }
+            : { kind: "completed" };
+        appendSafe(session, "turn/end", { turn, reason });
+        turnOpen = false;
+        kickPersist();
+      },
+
+      flush() {
+        if (closed) return closePromise || Promise.resolve();
+        flushAssistantBuffer();
+        return withTimeout(
+          persistChain.then(() => flushOnce({ closeFile: false })),
+          PERSIST_WAIT_MS
+        );
+      },
+
+      close({ text = "", failed = false, cancelled = false } = {}) {
+        clearStreamFlushTimer();
+        if (closePromise) return closePromise;
+        if (turnOpen) handle.endTurn({ text, failed, cancelled });
+        closed = true;
+        closePromise = withTimeout(
+          persistChain.then(() => flushOnce({ closeFile: true })),
+          PERSIST_WAIT_MS
+        );
+        return closePromise;
+      }
+    };
+
+    return handle;
+  } catch {
+    return null;
+  }
+}

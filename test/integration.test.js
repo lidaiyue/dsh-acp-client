@@ -1,0 +1,544 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import vm from "node:vm";
+
+import { apply } from "../src/index.js";
+import { streamTurn } from "../src/dsh/adapter.js";
+import { AcpDirector } from "../src/dsh/director.js";
+import { TurnRegistry, executeAcpToolBatch } from "../src/dsh/tool-executor.js";
+import { loopbackRequest } from "../src/dsh/routes.js";
+
+function createFakeSessions() {
+  const created = [];
+  return {
+    created,
+    service: {
+      create(id, opts) {
+        const events = [];
+        const s = {
+          id: id || `child-${created.length + 1}`,
+          header: { version: 4, id: id || `child-${created.length + 1}`, createdAt: Date.now(), isSeeded: false, ...(opts && opts.meta ? opts.meta : {}) },
+          events,
+          snapshotEvents: () => events,
+          append(type, data) { const ev = { seq: events.length + 1, type, data }; events.push(ev); return ev; }
+        };
+        created.push(s);
+        return s;
+      }
+    }
+  };
+}
+
+test("End-to-end: concurrent ACP v2 subagents + interleaved parent tool isolate cleanly with zero duplicate text", async () => {
+  const { created, service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-parent",
+    header: { cwd: tmpdir(), agentPreset: "agy" },
+    append(type, data) { parentEvents.push({ type, data }); return { seq: parentEvents.length }; }
+  };
+  const agent = { id: "dsh-parent", session: parentSession };
+
+  const host = {
+    sessionId: "acp-root",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_input, _cwd, hooks) {
+      // 1. Parent spawns two Agent tools with explicit v2 SessionReference links
+      hooks.onEvent({
+        type: "tool", sessionId: "acp-root", toolCallId: "sub-a", name: "Agent", title: "Audit A",
+        status: "in_progress", rawInput: { description: "Audit A", prompt: "do A" },
+        content: [{ type: "session", sessionId: "acp-child-a" }], linkedSessionIds: ["acp-child-a"]
+      });
+      hooks.onEvent({
+        type: "tool", sessionId: "acp-root", toolCallId: "sub-b", name: "Agent", title: "Audit B",
+        status: "in_progress", rawInput: { description: "Audit B", prompt: "do B" },
+        content: [{ type: "session", sessionId: "acp-child-b" }], linkedSessionIds: ["acp-child-b"]
+      });
+
+      // 2. Interleaved child events + unattributed parent tool
+      hooks.onEvent({ type: "thought", sessionId: "acp-child-a", text: "A thinking" });
+      hooks.onEvent({ type: "tool", sessionId: "acp-child-a", toolCallId: "shared-id", name: "read", status: "completed", rawInput: { file_path: "/tmp/a.txt" }, rawOutput: "A content" });
+      hooks.onEvent({ type: "tool", sessionId: "acp-child-b", toolCallId: "shared-id", name: "read", status: "completed", rawInput: { file_path: "/tmp/b.txt" }, rawOutput: "B content" });
+      hooks.onEvent({ type: "tool", sessionId: "acp-root", toolCallId: "parent-grep", name: "grep", status: "completed", rawInput: { pattern: "TODO" }, rawOutput: "found" });
+
+      // 3. Both subagents finish, then parent produces final answer
+      hooks.onEvent({ type: "tool", sessionId: "acp-root", toolCallId: "sub-a", status: "completed", rawOutput: "A report" });
+      hooks.onEvent({ type: "tool", sessionId: "acp-root", toolCallId: "sub-b", status: "completed", rawOutput: "B report" });
+      hooks.onEvent({ type: "text", sessionId: "acp-root", text: "Final combined summary" });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  // Step 1: emits parent tool calls (sub-a, sub-b, parent-grep)
+  const step1 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "dsh-parent", messages: [{ role: "user", content: "audit" }] }, deps)) {
+    step1.push(c);
+  }
+  assert.equal(step1.at(-1).reason.kind, "tool-calls");
+  const emittedCalls = step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  const callIds = emittedCalls.map((b) => b.id);
+  assert.ok(callIds.includes("sub-a"));
+  assert.ok(callIds.includes("sub-b"));
+  assert.ok(callIds.includes("parent-grep"), "unattributed parent tool must stay on root timeline");
+  assert.ok(!callIds.includes("shared-id"), "child tools must NOT leak to root timeline");
+
+  // Tool executor settles all 3 calls with subagentId metadata
+  const batch = await executeAcpToolBatch({
+    calls: emittedCalls,
+    agent,
+    log: { turn: 1, step: 1 }
+  }, registry);
+  assert.equal(batch.concluded, false);
+  const resA = batch.results.find((r) => r.callId === "sub-a").result;
+  const resB = batch.results.find((r) => r.callId === "sub-b").result;
+  assert.equal(resA.content[0].text, "A report");
+  assert.ok(resA.meta && resA.meta.subagentId);
+  assert.equal(resB.content[0].text, "B report");
+  assert.ok(resB.meta && resB.meta.subagentId);
+  assert.notEqual(resA.meta.subagentId, resB.meta.subagentId);
+
+  // Step 2: emits ONLY parent's final answer (NO fake "子智能体 xxx 已完成" duplicate text!)
+  const step2 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "dsh-parent", messages: [{ role: "user", content: "audit" }] }, deps)) {
+    step2.push(c);
+  }
+  const finalText = step2.filter((c) => c.type === "text-delta").map((c) => c.text).join("");
+  assert.equal(finalText, "Final combined summary");
+  assert.equal(step2.at(-1).reason.kind, "stop");
+
+  // Verify the two mirrored child sessions got their exact own tool calls (even with identical toolCallId "shared-id"!)
+  assert.equal(created.length, 2);
+  const sessA = created.find((s) => s.id === resA.meta.subagentId);
+  const sessB = created.find((s) => s.id === resB.meta.subagentId);
+  assert.ok(sessA.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/a.txt")));
+  assert.ok(!sessA.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/b.txt")));
+  assert.ok(sessB.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/b.txt")));
+  assert.ok(!sessB.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/a.txt")));
+});
+
+test("End-to-end: upstream notice retries once before tools, never after tools", async () => {
+  let calls = 0;
+  const retryHost = {
+    sessionId: "s1",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_i, _c, hooks) {
+      calls += 1;
+      if (calls === 1) {
+        hooks.onEvent({ type: "text", sessionId: "s1", text: "Agent execution terminated due to error.\n" });
+        hooks.onEvent({ type: "text", sessionId: "s1", text: "⚠ NOT_FOUND (code 404): missing" });
+        return { stopReason: "end_turn" };
+      }
+      hooks.onEvent({ type: "text", sessionId: "s1", text: "Recovered" });
+      return { stopReason: "end_turn" };
+    }
+  };
+  const agent = { id: "s-retry", session: { id: "s-retry", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const chunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-retry", messages: [{ role: "user", content: "hi" }] },
+    { director: { hostFor: () => retryHost }, ctx: { agents: { get: () => agent } }, turnRegistry: new TurnRegistry() }
+  )) {
+    chunks.push(c);
+  }
+  assert.equal(calls, 2);
+  assert.equal(chunks.filter((c) => c.type === "text-delta").map((c) => c.text).join(""), "Recovered");
+  assert.equal(chunks.at(-1).reason.kind, "stop");
+});
+
+test("HTTP loopback guard & web client directoryFor proxy memoization", () => {
+  const sock = { remoteAddress: "127.0.0.1" };
+  assert.equal(loopbackRequest({ method: "GET", headers: { host: "127.0.0.1:3080", "sec-fetch-site": "same-origin" }, socket: sock }), true);
+  assert.equal(loopbackRequest({ method: "GET", headers: { host: "127.0.0.1:3080", "sec-fetch-site": "cross-site" }, socket: sock }), false);
+  assert.equal(loopbackRequest({ method: "POST", headers: { host: "127.0.0.1:3080", "sec-fetch-site": "same-origin" }, socket: sock }), false);
+
+  let loaded;
+  const sandbox = {
+    window: { __ModuleLoader__: { load(spec) { loaded = spec.factory(); } } },
+    console, URL, Proxy, Reflect, Set, WeakMap, Object, Array, Number, String, decodeURIComponent, encodeURIComponent
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/client.js", import.meta.url), "utf8"), sandbox);
+  const rawDir = {
+    store: { getSnapshot: () => ({ status: "ready", groups: [], failures: [], current: null }), subscribe: () => () => {} },
+    load: async () => ({ status: "ready", groups: [], failures: [], current: null }),
+    select: async () => ({ ok: true })
+  };
+  const models = { directoryFor: () => rawDir };
+  loaded.bindScopedModelDirectories({ modelDirectories: models, sessions: {} });
+  const w1 = models.directoryFor("s1");
+  const w2 = models.directoryFor("s1");
+  assert.equal(w1, w2);
+  assert.equal(w1.store, w2.store);
+});
+
+test("End-to-end: ACP v1 _meta.parentToolCallId (CodeBuddy/Claude) routes concurrent subagents + child permissions cleanly", async () => {
+  const { created, service } = createFakeSessions();
+  const parentSession = { id: "dsh-v1", header: { cwd: tmpdir(), agentPreset: "codebuddy" }, append() { return { seq: 1 }; } };
+  const agent = { id: "dsh-v1", session: parentSession };
+  const approvalReasons = [];
+  const resolvedPerms = [];
+
+  const host = {
+    sessionId: "v1-root",
+    command: "codebuddy",
+    loginName: "CodeBuddy",
+    async resolvePermission(payload) { resolvedPerms.push(payload); },
+    async prompt(_input, _cwd, hooks) {
+      hooks.onEvent({ type: "tool", sessionId: "v1-root", toolCallId: "agent-1", name: "Agent", title: "Explore Auth", status: "in_progress", rawInput: { description: "Explore Auth" } });
+      hooks.onEvent({ type: "tool", sessionId: "v1-root", toolCallId: "agent-2", name: "Agent", title: "Explore DB", status: "in_progress", rawInput: { description: "Explore DB" } });
+      hooks.onEvent({ type: "tool", sessionId: "v1-root", parentToolCallId: "agent-1", toolCallId: "c1", name: "read", status: "completed", rawInput: { file_path: "/tmp/auth.ts" }, rawOutput: "auth" });
+      hooks.onEvent({ type: "tool", sessionId: "v1-root", parentToolCallId: "agent-2", toolCallId: "c2", name: "read", status: "completed", rawInput: { file_path: "/tmp/db.ts" }, rawOutput: "db" });
+      hooks.onEvent({
+        type: "permission",
+        id: "p1",
+        sessionId: "v1-root",
+        parentToolCallId: "agent-1",
+        toolCallId: "c1",
+        title: "Run bash",
+        options: [{ optionId: "ok", name: "Allow", kind: "allow_once" }]
+      });
+      hooks.onEvent({ type: "tool", sessionId: "v1-root", toolCallId: "agent-1", status: "completed", rawOutput: "Auth OK" });
+      hooks.onEvent({ type: "tool", sessionId: "v1-root", toolCallId: "agent-2", status: "completed", rawOutput: "DB OK" });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const ctx = {
+    agents: { get: () => agent },
+    sessions: service,
+    approval: {
+      async request(req) {
+        approvalReasons.push(req.reason);
+        return "allowed-once";
+      }
+    }
+  };
+  const step1 = [];
+  for await (const c of streamTurn(
+    { provider: "codebuddy", sessionId: "dsh-v1", messages: [{ role: "user", content: "check" }] },
+    { director: { hostFor: () => host }, ctx, turnRegistry: registry }
+  )) {
+    step1.push(c);
+  }
+  const calls = step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  assert.deepEqual(calls.map((c) => c.id).sort(), ["agent-1", "agent-2"]);
+
+  const batch = await executeAcpToolBatch({ calls, agent, log: { turn: 1, step: 1 } }, registry);
+  assert.equal(batch.concluded, true);
+  assert.equal(created.length, 2);
+  assert.ok(approvalReasons[0].includes("[Subagent: Explore Auth]"));
+  assert.equal(resolvedPerms.length, 1);
+  assert.equal(resolvedPerms[0].decision, "allow-once");
+});
+
+test("Cordis plugin apply() mounts llm, webServer, and agents cleanly without touching ctx.subagents", () => {
+  const injected = [];
+  const effects = [];
+  const provided = {};
+  const ctx = {
+    reflect: { provide: (k, v) => { provided[k] = v; } },
+    effect: (fn) => { const d = fn(); if (typeof d === "function") effects.push(d); },
+    inject: (deps) => { injected.push(...deps); },
+    emit: () => {}
+  };
+  apply(ctx, { reloadGraceMs: 0 });
+  assert.ok(provided.acpModelScope);
+  assert.deepEqual(injected.sort(), ["agents", "llm", "webServer"]);
+  assert.ok(!injected.includes("subagents"), "must not register fake startActivation provider");
+  for (const dispose of effects) dispose();
+});
+
+test("End-to-end: agy invoke_subagent (PascalCase Role/Prompt/TypeName) & update_steps map to official DSH subagent + todo_write", async () => {
+  const { created, service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-agy",
+    header: { cwd: tmpdir(), agentPreset: "agy" },
+    append(type, data) { parentEvents.push({ type, data }); return { seq: parentEvents.length }; }
+  };
+  const agent = { id: "dsh-agy", session: parentSession };
+
+  const host = {
+    sessionId: "agy-root",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_input, _cwd, hooks) {
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "agy-root",
+        toolCallId: "steps-1",
+        name: "update_steps",
+        title: "Run update_steps",
+        status: "completed",
+        rawInput: {
+          steps: [
+            { status: "in_progress", title: "Review code quality" },
+            { status: "pending", title: "Summarize findings" }
+          ]
+        }
+      });
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "agy-root",
+        toolCallId: "inv-1",
+        name: "invoke_subagent",
+        title: "Run invoke_subagent",
+        status: "in_progress",
+        rawInput: {
+          Prompt: "Review dsh-ai-news architecture and bugs",
+          Role: "Code Quality Reviewer",
+          TypeName: "research"
+        }
+      });
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "agy-root",
+        toolCallId: "inv-2",
+        name: "invoke_subagent",
+        title: "Run invoke_subagent",
+        status: "in_progress",
+        rawInput: {
+          Prompt: "Review security and performance",
+          Role: "Security & Performance Reviewer",
+          TypeName: "research"
+        }
+      });
+      hooks.onEvent({ type: "tool", sessionId: "agy-root", toolCallId: "inv-1", status: "completed", rawOutput: "Quality OK" });
+      hooks.onEvent({ type: "tool", sessionId: "agy-root", toolCallId: "inv-2", status: "completed", rawOutput: "Security OK" });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  const step1 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "dsh-agy", messages: [{ role: "user", content: "review" }] }, deps)) {
+    step1.push(c);
+  }
+  const calls = step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  const todoCall = calls.find((c) => c.id === "steps-1");
+  const sub1 = calls.find((c) => c.id === "inv-1");
+  const sub2 = calls.find((c) => c.id === "inv-2");
+
+  assert.equal(todoCall.name, "todo_write");
+  assert.equal(JSON.parse(todoCall.arguments).todos.length, 2);
+
+  assert.equal(sub1.name, "subagent");
+  assert.equal(JSON.parse(sub1.arguments).description, "Code Quality Reviewer");
+  assert.equal(JSON.parse(sub1.arguments).prompt, "Review dsh-ai-news architecture and bugs");
+
+  assert.equal(sub2.name, "subagent");
+  assert.equal(JSON.parse(sub2.arguments).description, "Security & Performance Reviewer");
+
+  const batch = await executeAcpToolBatch({ calls, agent, log: { turn: 1, step: 1 } }, registry);
+  const r1 = batch.results.find((r) => r.callId === "inv-1").result;
+  const r2 = batch.results.find((r) => r.callId === "inv-2").result;
+  assert.ok(r1.meta && r1.meta.subagentId);
+  assert.ok(r2.meta && r2.meta.subagentId);
+  assert.notEqual(r1.meta.subagentId, r2.meta.subagentId);
+  assert.equal(created.length, 2);
+  assert.equal(parentEvents.filter((e) => e.type === "subagent/catalog").length, 2);
+});
+
+test("End-to-end: session-scoped SubagentRouter carryover reuses child mirror across turns", async () => {
+  const { created, service } = createFakeSessions();
+  const parentSession = { id: "dsh-carry", header: { cwd: tmpdir(), agentPreset: "agy" }, append() { return { seq: 1 }; } };
+  const agent = { id: "dsh-carry", session: parentSession };
+  const director = new AcpDirector({ idleTtlMs: 0 });
+  const sharedRouter = director.routerFor("dsh-carry", "agy");
+
+  let turnNum = 0;
+  const host = {
+    sessionId: "acp-root-carry",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_input, _cwd, hooks) {
+      turnNum += 1;
+      if (turnNum === 1) {
+        hooks.onEvent({ type: "subagent", sessionId: "acp-root-carry", childSessionId: "child-reuse", hasTitle: true, title: "Persistent Worker", hasState: true, status: "running" });
+        hooks.onEvent({ type: "text", sessionId: "child-reuse", text: "Turn 1 work" });
+        hooks.onEvent({ type: "subagent_state", sessionId: "child-reuse", status: "done" });
+      } else {
+        hooks.onEvent({ type: "session_message", senderSessionId: "acp-root-carry", recipientSessionId: "child-reuse", text: "Follow-up task" });
+        hooks.onEvent({ type: "text", sessionId: "child-reuse", text: "Turn 2 work" });
+        hooks.onEvent({ type: "subagent_state", sessionId: "child-reuse", status: "done" });
+      }
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host, routerFor: () => sharedRouter },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  // Turn 1
+  const t1Step1 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "dsh-carry", messages: [{ role: "user", content: "first" }] }, deps)) t1Step1.push(c);
+  const t1Calls = t1Step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  await executeAcpToolBatch({ calls: t1Calls, agent, log: { turn: 1, step: 1 } }, registry);
+
+  // Turn 2 reuses the SAME child session (still only 1 mirrored child session, now with 2 turns!)
+  for await (const _ of streamTurn({ provider: "agy", sessionId: "dsh-carry", messages: [{ role: "user", content: "second" }] }, deps)) {}
+
+  assert.equal(created.length, 1, "carryover must reuse existing child session instead of duplicating");
+  const childTurnStarts = created[0].events.filter((e) => e.type === "turn/start");
+  assert.equal(childTurnStarts.length, 2);
+  director.dispose();
+});
+
+test("End-to-end: weak-title guard holds split-frame subagent briefly until rich label arrives", async () => {
+  const { service } = createFakeSessions();
+  const parentSession = { id: "dsh-weak", header: { cwd: tmpdir(), agentPreset: "agy" }, append() { return { seq: 1 }; } };
+  const agent = { id: "dsh-weak", session: parentSession };
+
+  const host = {
+    sessionId: "root-weak",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_input, _cwd, hooks) {
+      // Frame 1: weak title, no rawInput yet
+      hooks.onEvent({ type: "tool", sessionId: "root-weak", toolCallId: "split-1", name: "invoke_subagent", title: "Run invoke_subagent", status: "in_progress" });
+      // Frame 2 arrives 20ms later with rich Role
+      await new Promise((r) => setTimeout(r, 20));
+      hooks.onEvent({ type: "tool", sessionId: "root-weak", toolCallId: "split-1", rawInput: { Role: "Split Reviewer", Prompt: "Check" }, status: "completed", rawOutput: "Done" });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+  const step1 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "dsh-weak", messages: [{ role: "user", content: "split" }] }, deps)) step1.push(c);
+  const call = step1.find((c) => c.type === "block-end" && c.block.type === "tool-call").block;
+  assert.equal(call.name, "subagent");
+  assert.equal(JSON.parse(call.arguments).description, "Split Reviewer");
+  await executeAcpToolBatch({ calls: [call], agent, log: { turn: 1, step: 1 } }, registry);
+});
+
+test("End-to-end: CodeBuddy streaming partial rawInput waits for status:pending before emitting card, catalog label, and child Read path", async () => {
+  const { created, service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-cb-stream",
+    header: { cwd: tmpdir(), agentPreset: "codebuddy" },
+    append(type, data) { parentEvents.push({ type, data }); return { seq: parentEvents.length }; }
+  };
+  const agent = { id: "dsh-cb-stream", session: parentSession };
+
+  const host = {
+    sessionId: "cb-root",
+    command: "codebuddy",
+    loginName: "CodeBuddy",
+    async prompt(_input, _cwd, hooks) {
+      // Exact CodeBuddy incremental JSON streaming sequence
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", toolCallId: "ag-1", name: "Agent", title: "Agent", status: "in_progress", rawInput: {} });
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", toolCallId: "ag-1", name: "Agent", rawInput: { description: "读取 package" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", toolCallId: "ag-1", name: "Agent", rawInput: { description: "读取 package.json 信息", prompt: "读取当前目录 package.json" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", toolCallId: "ag-1", name: "Agent", title: "Explore", status: "pending", rawInput: { description: "读取 package.json 信息", prompt: "读取当前目录 package.json", subagent_type: "Explore" } });
+
+      // Child Read also streams partial file_path before status:pending
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", parentToolCallId: "ag-1", toolCallId: "rd-1", name: "Read", title: "Read", status: "in_progress", rawInput: {} });
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", parentToolCallId: "ag-1", toolCallId: "rd-1", name: "Read", rawInput: { file_path: "/Users" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", parentToolCallId: "ag-1", toolCallId: "rd-1", name: "Read", title: "Read /Users/demo/package.json", status: "pending", rawInput: { file_path: "/Users/demo/package.json" } });
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", parentToolCallId: "ag-1", toolCallId: "rd-1", name: "Read", status: "completed", rawOutput: '{"name":"dsh-acp"}' });
+
+      hooks.onEvent({ type: "tool", sessionId: "cb-root", toolCallId: "ag-1", name: "Agent", status: "completed", rawOutput: "name: dsh-acp" });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  const step1 = [];
+  for await (const c of streamTurn({ provider: "codebuddy", sessionId: "dsh-cb-stream", messages: [{ role: "user", content: "read" }] }, deps)) step1.push(c);
+  const call = step1.find((c) => c.type === "block-end" && c.block.type === "tool-call").block;
+  assert.equal(call.name, "subagent");
+  assert.equal(JSON.parse(call.arguments).description, "读取 package.json 信息");
+  assert.equal(JSON.parse(call.arguments).prompt, "读取当前目录 package.json");
+
+  await executeAcpToolBatch({ calls: [call], agent, log: { turn: 1, step: 1 } }, registry);
+
+  const cat = parentEvents.find((e) => e.type === "subagent/catalog");
+  assert.equal(cat.data.label, "读取 package.json 信息");
+  assert.equal(created.length, 1);
+  const childRead = created[0].events.find((e) => e.type === "tool/call");
+  assert.equal(JSON.parse(childRead.data.arguments).file_path, "/Users/demo/package.json");
+});
+
+test("End-to-end: Grok spawn_subagent links child sessionId via exact child user_message prompt (no duplicate catalogs)", async () => {
+  const { created, service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-grok",
+    header: { cwd: tmpdir(), agentPreset: "grok" },
+    append(type, data) { parentEvents.push({ type, data }); return { seq: parentEvents.length }; }
+  };
+  const agent = { id: "dsh-grok", session: parentSession };
+
+  const host = {
+    sessionId: "grok-root",
+    command: "grok",
+    loginName: "Grok",
+    async prompt(_input, _cwd, hooks) {
+      hooks.onEvent({ type: "tool", sessionId: "grok-root", toolCallId: "g-0", name: "spawn_subagent", title: "Read package", status: "in_progress", rawInput: { description: "Read package", prompt: "Prompt A" } });
+      hooks.onEvent({ type: "tool", sessionId: "grok-root", toolCallId: "g-1", name: "spawn_subagent", title: "Read readme", status: "in_progress", rawInput: { description: "Read readme", prompt: "Prompt B" } });
+
+      // Grok child sessions announce their prompt via user_message_chunk BEFORE running tools
+      hooks.onEvent({ type: "user", sessionId: "grok-child-b", text: "Prompt B" });
+      hooks.onEvent({ type: "user", sessionId: "grok-child-a", text: "Prompt A" });
+
+      hooks.onEvent({ type: "tool", sessionId: "grok-child-a", toolCallId: "rf-a", name: "read_file", status: "completed", rawInput: { target_file: "/tmp/package.json" }, rawOutput: "{}" });
+      hooks.onEvent({ type: "tool", sessionId: "grok-child-b", toolCallId: "rf-b", name: "read_file", status: "completed", rawInput: { target_file: "/tmp/README.md" }, rawOutput: "# hi" });
+
+      hooks.onEvent({ type: "tool", sessionId: "grok-root", toolCallId: "g-0", status: "completed", rawOutput: "A done\n<subagent_meta>id=grok-child-a</subagent_meta>" });
+      hooks.onEvent({ type: "tool", sessionId: "grok-root", toolCallId: "g-1", status: "completed", rawOutput: "B done\n<subagent_meta>id=grok-child-b</subagent_meta>" });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  const step1 = [];
+  for await (const c of streamTurn({ provider: "grok", sessionId: "dsh-grok", messages: [{ role: "user", content: "go" }] }, deps)) step1.push(c);
+  const calls = step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  const batch = await executeAcpToolBatch({ calls, agent, log: { turn: 1, step: 1 } }, registry);
+
+  assert.equal(parentEvents.filter((e) => e.type === "subagent/catalog").length, 2, "must not duplicate catalogs");
+  assert.equal(created.length, 2, "must not create orphan child mirrors");
+  const resA = batch.results.find((r) => r.callId === "g-0").result;
+  const sessA = created.find((s) => s.id === resA.meta.subagentId);
+  assert.ok(sessA.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/package.json")));
+});

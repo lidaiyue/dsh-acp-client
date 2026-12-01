@@ -56,6 +56,8 @@ dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 | `command` / `args` / `env` | CodeBuddy | 仅覆盖 CodeBuddy |
 | `agents.<id>` | 内置规则 | 覆盖 `codebuddy`、`claude`、`codex`、`grok` 或 `agy` 之一 |
 | `idleTtlMs` | `900000`（15 分钟） | 空闲 ACP 子进程自动回收时间（毫秒，`0` 关闭） |
+| `mcpServers` | `[]` | 透传给 `session/new` 的 MCP 服务列表（支持全局或按智能体配置） |
+| `debugTrace` | `false` | 开启后将原始 JSON-RPC 协议帧写入 `~/.dsh/dsh-acp-client/trace-*.jsonl` |
 
 `env` 的值不会写进日志。
 

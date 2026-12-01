@@ -56,6 +56,8 @@ Optional fields on the `acp-client` bundle entry in `cordis.patch.yml`:
 | `command` / `args` / `env` | CodeBuddy | Overlay for CodeBuddy only |
 | `agents.<id>` | built-in | Overlay for `codebuddy`, `claude`, `codex`, `grok`, or `agy` |
 | `idleTtlMs` | `900000` (15 min) | Idle ACP child process eviction timeout in ms (`0` disables) |
+| `mcpServers` | `[]` | Optional MCP server list passed to `session/new` (global or per-agent) |
+| `debugTrace` | `false` | Write raw JSON-RPC wire traces to `~/.dsh/dsh-acp-client/trace-*.jsonl` |
 
 `env` values are never logged.
 

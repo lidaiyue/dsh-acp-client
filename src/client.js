@@ -6,7 +6,6 @@ window.__ModuleLoader__.load({
 
     const AGENTS_PATH = "/plugins/dsh-acp-client/agents";
 
-    /* acp-agents:begin */
     const DEFAULT_ACP_PROVIDERS = {
       codebuddy: "codebuddy",
       claude: "claude",
@@ -14,7 +13,6 @@ window.__ModuleLoader__.load({
       grok: "grok",
       agy: "agy"
     };
-    /* acp-agents:end */
 
     let acpProviders = Object.assign({}, DEFAULT_ACP_PROVIDERS);
     const agentListListeners = new Set();
@@ -102,27 +100,33 @@ window.__ModuleLoader__.load({
       const sessions = ctx && (ctx.sessions || (typeof ctx.get === "function" ? ctx.get("sessions") : undefined));
       if (!models || typeof models.directoryFor !== "function") return undefined;
       if (models.__dshAcpCatalogScoped) return undefined;
+
       const scopeOf = (preset) => isAcpProviderId(preset) ? { type: "acp", provider: acpProviders[preset] } : { type: "standard" };
       const filterState = (state, sessionId) => {
         const scope = scopeOf(presetOfSession(sessions, sessionId));
         const groups = state && Array.isArray(state.groups) ? state.groups : [];
         const failures = state && Array.isArray(state.failures) ? state.failures : [];
         const nextGroups = scope.type === "acp"
-          ? groups.filter((group) => group && group.id === scope.provider)
-          : groups.filter((group) => group && !isAcpProviderId(group.id));
+          ? groups.filter((g) => g && g.id === scope.provider)
+          : groups.filter((g) => g && !isAcpProviderId(g.id));
         const nextFailures = scope.type === "acp"
-          ? failures.filter((failure) => failure && failure.id === scope.provider)
-          : failures.filter((failure) => failure && !isAcpProviderId(failure.id));
+          ? failures.filter((f) => f && f.id === scope.provider)
+          : failures.filter((f) => f && !isAcpProviderId(f.id));
         const current = state && state.current !== undefined ? state.current : null;
         const routable = !state || state.status !== "ready"
           ? (state && state.routable !== undefined ? state.routable : null)
-          : !!(current && nextGroups.some((group) => group.id === current.provider && Array.isArray(group.models) && group.models.some((model) => model && model.id === current.model)));
+          : Boolean(current && nextGroups.some((g) => g.id === current.provider && Array.isArray(g.models) && g.models.some((m) => m && m.id === current.model)));
         return Object.assign({}, state, { groups: nextGroups, failures: nextFailures, routable });
       };
+
       const original = models.directoryFor.bind(models);
+      const wrappedByDirectory = new WeakMap();
       models.directoryFor = (sessionId) => {
         const directory = original(sessionId);
         if (!directory || directory.__dshAcpCatalogScoped) return directory;
+        const existing = wrappedByDirectory.get(directory);
+        if (existing) return existing;
+
         const store = directory.store;
         let cachedSource;
         let cachedPreset;
@@ -140,6 +144,7 @@ window.__ModuleLoader__.load({
           cachedState = filterState(source, sessionId);
           return cachedState;
         };
+
         const filteredStore = forwardingProxy(store, {
           getSnapshot,
           subscribe(listener) {
@@ -159,7 +164,8 @@ window.__ModuleLoader__.load({
             };
           }
         });
-        return forwardingProxy(directory, {
+
+        const wrapped = forwardingProxy(directory, {
           __dshAcpCatalogScoped: true,
           get store() { return filteredStore; },
           load: async () => filterState(await directory.load(), sessionId),
@@ -173,6 +179,8 @@ window.__ModuleLoader__.load({
             return directory.select(selection);
           }
         });
+        wrappedByDirectory.set(directory, wrapped);
+        return wrapped;
       };
       models.__dshAcpCatalogScoped = true;
       return () => {
@@ -184,248 +192,140 @@ window.__ModuleLoader__.load({
     function serviceOf(ctx, key) {
       if (!ctx || typeof ctx !== "object") return undefined;
       if (typeof ctx.get === "function") {
-        try {
-          const got = ctx.get(key);
-          if (got !== undefined) return got;
-        } catch {}
+        try { const got = ctx.get(key); if (got !== undefined) return got; } catch {}
       }
       try { return ctx[key]; } catch { return undefined; }
     }
 
     function parseFileUri(href) {
-      if (typeof href !== "string") return undefined;
-      const trimmed = href.trim();
-      if (!/^file:\/\//i.test(trimmed)) return undefined;
+      if (typeof href !== "string" || !/^file:\/\//i.test(href.trim())) return undefined;
       let url;
-      try {
-        url = new URL(trimmed);
-      } catch {
-        return undefined;
-      }
+      try { url = new URL(href.trim()); } catch { return undefined; }
       if (url.protocol !== "file:") return undefined;
       let pathname;
-      try {
-        pathname = decodeURIComponent(url.pathname);
-      } catch {
-        return undefined;
-      }
+      try { pathname = decodeURIComponent(url.pathname); } catch { return undefined; }
       if (pathname === "" || /[\u0000-\u001f\u007f]/.test(pathname)) return undefined;
 
       let filePath;
       const host = url.hostname;
-      if (host !== "" && host.toLowerCase() !== "localhost") {
-        filePath = "//" + host + pathname;
-      } else if (/^\/[A-Za-z]:(?:\/|$)/.test(pathname)) {
-        filePath = pathname.slice(1);
-      } else {
-        filePath = pathname;
-      }
+      if (host !== "" && host.toLowerCase() !== "localhost") filePath = "//" + host + pathname;
+      else if (/^\/[A-Za-z]:(?:\/|$)/.test(pathname)) filePath = pathname.slice(1);
+      else filePath = pathname;
 
       let line;
       const hash = url.hash.startsWith("#") ? url.hash.slice(1) : "";
       if (hash === "") {
-        const colonMatch = /:(\d+)(?::\d+|-(\d+))?$/.exec(filePath);
-        if (colonMatch !== null) {
-          const stripped = filePath.slice(0, -colonMatch[0].length);
+        const m = /:(\d+)(?::\d+|-(\d+))?$/.exec(filePath);
+        if (m) {
+          const stripped = filePath.slice(0, -m[0].length);
           if (stripped !== "") {
             filePath = stripped;
-            const start = Number(colonMatch[1]);
-            const end = colonMatch[2] === undefined ? start : Number(colonMatch[2]);
-            if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 1 && end >= start) {
-              line = start;
-            }
+            const start = Number(m[1]);
+            if (Number.isSafeInteger(start) && start >= 1) line = start;
           }
         }
       } else {
-        const hashMatch = /^L?(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(hash);
-        if (hashMatch !== null) {
-          const start = Number(hashMatch[1]);
-          const end = hashMatch[2] === undefined ? start : Number(hashMatch[2]);
-          if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 1 && end >= start) {
-            line = start;
-          }
+        const m = /^L?(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(hash);
+        if (m) {
+          const start = Number(m[1]);
+          if (Number.isSafeInteger(start) && start >= 1) line = start;
         }
       }
-
       return line === undefined ? { path: filePath } : { path: filePath, line };
     }
 
-    function encodeSegment(segment) {
-      return encodeURIComponent(segment).replace(/%3A/gi, ":");
-    }
-
     function encodePath(path) {
-      return path.split("/").map(encodeSegment).join("/");
-    }
-
-    function isAbsolutePath(value) {
-      return value.startsWith("/") || /^[A-Za-z]:[/\\]/.test(value) || value.startsWith("\\\\");
-    }
-
-    function sessionFileAddress(sessionId, filePath) {
-      const normalized = filePath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-      return "dsh-resource://file/session/" + encodeSegment(sessionId) + "/" + encodePath(normalized);
-    }
-
-    function absoluteFileAddress(filePath) {
-      const normalized = filePath.replace(/\\/g, "/");
-      const unc = normalized.startsWith("//");
-      const absolute = normalized.replace(/^\/+/, "");
-      return "dsh-resource://file/absolute/" + (unc ? "/" : "") + encodePath(absolute);
+      return path.split("/").map((seg) => encodeURIComponent(seg).replace(/%3A/gi, ":")).join("/");
     }
 
     function fileAddressFor(sessionId, cwd, filePath) {
-      if (typeof sessionId !== "string" || sessionId === "") {
-        return absoluteFileAddress(filePath);
-      }
       const normalized = filePath.replace(/\\/g, "/");
-      if (!isAbsolutePath(normalized)) return sessionFileAddress(sessionId, normalized);
-      const root = typeof cwd === "string" ? cwd.replace(/\\/g, "/").replace(/\/+$/, "") : "";
-      if (root !== "" && normalized === root) return sessionFileAddress(sessionId, "");
-      if (root !== "" && normalized.startsWith(root + "/")) {
-        return sessionFileAddress(sessionId, normalized.slice(root.length + 1));
+      if (typeof sessionId !== "string" || sessionId === "") {
+        const unc = normalized.startsWith("//");
+        return "dsh-resource://file/absolute/" + (unc ? "/" : "") + encodePath(normalized.replace(/^\/+/, ""));
       }
-      return sessionFileAddress(sessionId, normalized);
+      const isAbs = normalized.startsWith("/") || /^[A-Za-z]:[/\\]/.test(normalized) || normalized.startsWith("\\\\");
+      const encSid = encodeURIComponent(sessionId).replace(/%3A/gi, ":");
+      if (!isAbs) return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized.replace(/^(?:\.\/)+/, ""));
+      const root = typeof cwd === "string" ? cwd.replace(/\\/g, "/").replace(/\/+$/, "") : "";
+      if (root !== "" && normalized === root) return "dsh-resource://file/session/" + encSid + "/";
+      if (root !== "" && normalized.startsWith(root + "/")) {
+        return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized.slice(root.length + 1));
+      }
+      return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized);
     }
 
     function activeSessionOf(ctx, sidebarRight) {
       let sessionId;
       try {
-        const mounted = sidebarRight && sidebarRight.mounted;
-        if (mounted && typeof mounted.getSnapshot === "function") {
-          const val = mounted.getSnapshot();
-          if (typeof val === "string" && val !== "") sessionId = val;
-        }
+        const val = sidebarRight && sidebarRight.mounted && typeof sidebarRight.mounted.getSnapshot === "function"
+          ? sidebarRight.mounted.getSnapshot() : undefined;
+        if (typeof val === "string" && val !== "") sessionId = val;
       } catch {}
-
       if (sessionId === undefined) {
         try {
-          const uiSession = serviceOf(ctx, "uiSession");
-          const current = uiSession && uiSession.adapter && uiSession.adapter.current;
-          const key = current && typeof current.getSnapshot === "function" ? current.getSnapshot()?.key : undefined;
+          const ui = serviceOf(ctx, "uiSession");
+          const key = ui && ui.adapter && ui.adapter.current && typeof ui.adapter.current.getSnapshot === "function"
+            ? ui.adapter.current.getSnapshot()?.key : undefined;
           if (typeof key === "string" && key !== "") sessionId = key;
         } catch {}
       }
-
       const sessions = serviceOf(ctx, "sessions");
       let snap;
-      try {
-        snap = sessions && sessions.list && typeof sessions.list.getSnapshot === "function"
-          ? sessions.list.getSnapshot()
-          : undefined;
-      } catch {}
-
-      if (sessionId === undefined && snap && snap.byId) {
-        const rows = Object.values(snap.byId);
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          if (row && row.retainedBy && row.retainedBy.mainView > 0 && typeof row.id === "string" && row.id !== "") {
-            sessionId = row.id;
-            break;
-          }
-        }
-      }
-
+      try { snap = sessions && sessions.list && typeof sessions.list.getSnapshot === "function" ? sessions.list.getSnapshot() : undefined; } catch {}
       const entry = sessionId !== undefined && snap && snap.byId ? snap.byId[sessionId] : undefined;
-      const cwd = entry && typeof entry.cwd === "string" ? entry.cwd : undefined;
-      return { id: sessionId, cwd };
-    }
-
-    function openLocalFileLink(ctx, href) {
-      const parsed = parseFileUri(href);
-      if (parsed === undefined) return false;
-      const sidebarRight = serviceOf(ctx, "sidebarRight");
-      if (!sidebarRight || typeof sidebarRight.openResource !== "function") return false;
-      const session = activeSessionOf(ctx, sidebarRight);
-      const address = fileAddressFor(session.id, session.cwd, parsed.path);
-      try {
-        if (parsed.line === undefined) {
-          sidebarRight.openResource(address);
-        } else {
-          sidebarRight.openResource(address, { params: { line: parsed.line } });
-        }
-        return true;
-      } catch (err) {
-        console.error("dsh-acp-client: failed to open local file link", err);
-        return false;
-      }
-    }
-
-    function findAnchor(target) {
-      let node = target;
-      while (node && typeof node === "object") {
-        if (typeof node.closest === "function") {
-          try {
-            return node.closest("a[href]") || undefined;
-          } catch {}
-        }
-        const tag = typeof node.tagName === "string" ? node.tagName.toLowerCase() : "";
-        if (tag === "a") {
-          const href = typeof node.getAttribute === "function" ? node.getAttribute("href") : node.href;
-          if (typeof href === "string" && href !== "") return node;
-        }
-        node = node.parentElement || node.parentNode;
-      }
-      return undefined;
+      return { id: sessionId, cwd: entry && typeof entry.cwd === "string" ? entry.cwd : undefined };
     }
 
     function bindFileLinkClicks(ctx, doc) {
       const targetDoc = doc !== undefined ? doc : (typeof document !== "undefined" ? document : undefined);
       if (!targetDoc || typeof targetDoc.addEventListener !== "function") return undefined;
       const onClick = (event) => {
-        if (!event || event.defaultPrevented) return;
-        if (event.button !== 0 || event.altKey || event.shiftKey) return;
-        const anchor = findAnchor(event.target);
+        if (!event || event.defaultPrevented || event.button !== 0 || event.altKey || event.shiftKey) return;
+        const target = event.target;
+        const anchor = target && typeof target.closest === "function" ? target.closest("a[href]") : undefined;
         if (!anchor) return;
         const href = typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : anchor.href;
-        if (typeof href !== "string" || !/^file:\/\//i.test(href.trim())) return;
-        if (openLocalFileLink(ctx, href)) {
+        const parsed = parseFileUri(href);
+        if (!parsed) return;
+        const sidebarRight = serviceOf(ctx, "sidebarRight");
+        if (!sidebarRight || typeof sidebarRight.openResource !== "function") return;
+        const session = activeSessionOf(ctx, sidebarRight);
+        const address = fileAddressFor(session.id, session.cwd, parsed.path);
+        try {
+          if (parsed.line === undefined) sidebarRight.openResource(address);
+          else sidebarRight.openResource(address, { params: { line: parsed.line } });
           if (typeof event.preventDefault === "function") event.preventDefault();
+        } catch (err) {
+          console.error("dsh-acp-client: failed to open local file link", err);
         }
       };
       targetDoc.addEventListener("click", onClick, false);
-      return () => {
-        try {
-          if (typeof targetDoc.removeEventListener === "function") {
-            targetDoc.removeEventListener("click", onClick, false);
-          }
-        } catch {}
-      };
+      return () => { try { targetDoc.removeEventListener("click", onClick, false); } catch {} };
     }
 
     function apply(ctx) {
       refreshAgentListFromServer();
-
       try {
         if (ctx && typeof ctx.inject === "function") {
           ctx.inject(["modelDirectories", "sessions"], (child) => {
-            if (child && typeof child.effect === "function") {
-              child.effect(() => bindScopedModelDirectories(child), "dsh-acp-client: model catalog scope");
-            } else {
-              bindScopedModelDirectories(child);
-            }
+            if (child && typeof child.effect === "function") child.effect(() => bindScopedModelDirectories(child), "dsh-acp-client: model scope");
+            else bindScopedModelDirectories(child);
           });
         } else {
           bindScopedModelDirectories(ctx);
         }
       } catch (err) {
-        console.error("dsh-acp-client: model catalog scope", err);
+        console.error("dsh-acp-client: model scope", err);
       }
-
       try {
-        if (ctx && typeof ctx.effect === "function") {
-          ctx.effect(() => bindFileLinkClicks(ctx), "dsh-acp-client: file link clicks");
-        } else {
-          bindFileLinkClicks(ctx);
-        }
+        if (ctx && typeof ctx.effect === "function") ctx.effect(() => bindFileLinkClicks(ctx), "dsh-acp-client: file links");
+        else bindFileLinkClicks(ctx);
       } catch (err) {
-        console.error("dsh-acp-client: file link clicks", err);
+        console.error("dsh-acp-client: file links", err);
       }
-
       if (ctx && typeof ctx.effect === "function") {
-        ctx.effect(() => () => {
-          agentListListeners.clear();
-        });
+        ctx.effect(() => () => { agentListListeners.clear(); });
       }
     }
 
@@ -434,11 +334,7 @@ window.__ModuleLoader__.load({
     exports.DEFAULT_ACP_PROVIDERS = DEFAULT_ACP_PROVIDERS;
     exports.AGENTS_PATH = AGENTS_PATH;
     exports.bindScopedModelDirectories = bindScopedModelDirectories;
-    exports.bindFileLinkClicks = bindFileLinkClicks;
     exports.parseFileUri = parseFileUri;
-    exports.fileAddressFor = fileAddressFor;
-    exports.openLocalFileLink = openLocalFileLink;
-    exports.forwardingProxy = forwardingProxy;
     return module.exports;
   }
 });

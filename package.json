@@ -1,16 +1,19 @@
 {
   "name": "dsh-acp-client",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Use official ACP agents (CodeBuddy, Claude, Codex, Grok, and Antigravity) from the DSH Agent preset picker and main conversation.",
   "type": "module",
-  "main": "lib/index.js",
+  "main": "src/index.js",
   "exports": {
-    ".": "./lib/index.js",
-    "./client": "./lib/client.js",
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
     "./package.json": "./package.json"
   },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "files": [
-    "lib",
+    "src",
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",

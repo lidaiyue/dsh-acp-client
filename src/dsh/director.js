@@ -1,0 +1,184 @@
+/**
+ * Per-(dshSessionId, agentId) pool of AcpSessionRuntime instances with idle TTL eviction.
+ */
+
+import { AcpSessionRuntime } from "../protocol/runtime.js";
+import { SubagentRouter } from "../state/subagent-router.js";
+import { CODEBUDDY_ID, processKey, resolveLaunch, sessionPrefix } from "./agents.js";
+import { refreshCwd } from "./models.js";
+import { isObject, trimmed } from "../util.js";
+
+export const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000;
+const IDLE_SWEEP_INTERVAL_MS = 60 * 1000;
+
+export class AcpDirector {
+  constructor(config = {}, hooks = {}) {
+    this.config = isObject(config) ? config : {};
+    this.launchHooks = isObject(hooks) ? hooks : {};
+    this.hosts = new Map();
+    this.routers = new Map();
+    this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
+    this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
+    this.reportedContextWindow = undefined;
+    this.contextWindows = new Map();
+
+    const rawTtl = hooks.idleTtlMs !== undefined ? hooks.idleTtlMs : this.config.idleTtlMs;
+    this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
+    this._sweepTimer = null;
+    if (this.idleTtlMs > 0) {
+      const interval = Math.max(50, Math.min(IDLE_SWEEP_INTERVAL_MS, Math.floor(this.idleTtlMs / 2) || 50));
+      this._sweepTimer = setInterval(() => this.evictIdle(), interval);
+      if (typeof this._sweepTimer.unref === "function") this._sweepTimer.unref();
+    }
+  }
+
+  updateConfig(config = {}, hooks) {
+    this.config = isObject(config) ? config : {};
+    if (isObject(hooks)) {
+      this.launchHooks = hooks;
+      if (typeof hooks.onCatalog === "function") this.onCatalog = hooks.onCatalog;
+    }
+    const rawTtl = this.launchHooks.idleTtlMs !== undefined ? this.launchHooks.idleTtlMs : this.config.idleTtlMs;
+    this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
+  }
+
+  launchOf(agentId) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const base = resolveLaunch(id, this.config, this.launchHooks);
+    const agentCfg = isObject(this.config.agents) && isObject(this.config.agents[id]) ? this.config.agents[id] : {};
+    const mcpServers = Array.isArray(agentCfg.mcpServers)
+      ? agentCfg.mcpServers
+      : (Array.isArray(this.config.mcpServers) ? this.config.mcpServers : undefined);
+    const debugTrace = agentCfg.debugTrace === true || this.config.debugTrace === true;
+    return {
+      ...base,
+      ...(mcpServers ? { mcpServers } : {}),
+      ...(debugTrace ? { debugTrace: true } : {})
+    };
+  }
+
+  noteContextWindow(size, agentId) {
+    if (typeof size === "number" && Number.isFinite(size) && size > 0) {
+      const v = Math.round(size);
+      this.reportedContextWindow = v;
+      if (trimmed(agentId) !== "") this.contextWindows.set(trimmed(agentId), v);
+    }
+  }
+
+  contextWindowOf(agentId) {
+    if (trimmed(agentId) !== "") {
+      const v = this.contextWindows.get(trimmed(agentId));
+      return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+    }
+    const v = this.reportedContextWindow;
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+  }
+
+  routerFor(sessionId, agentId) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const key = processKey(sessionId, id);
+    let router = this.routers.get(key);
+    if (!router) {
+      router = new SubagentRouter();
+      this.routers.set(key, router);
+    }
+    return router;
+  }
+
+  hostFor(sessionId, agentId) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const key = processKey(sessionId, id);
+    let host = this.hosts.get(key);
+    if (!host) {
+      host = new AcpSessionRuntime(this.launchOf(id), {
+        onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
+        onContextWindow: (size) => this.noteContextWindow(size, id),
+        onTermination: (err) => {
+          const router = this.routers.get(key);
+          if (router) {
+            router.terminalizeRunning({
+              failed: true,
+              error: err && err.message ? String(err.message) : "ACP process exited"
+            });
+          }
+        },
+        sessionStore: this.sessionStore,
+        dshSessionId: sessionId === undefined || sessionId === null ? "" : String(sessionId),
+        agentId: id
+      });
+      this.hosts.set(key, host);
+    }
+    return host;
+  }
+
+  liveSessionResult(agentId) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    for (const host of this.hosts.values()) {
+      if (host && host.agentId === id && host.child !== null && !host.exited && host.sessionResult !== null) {
+        return host.sessionResult;
+      }
+    }
+    return null;
+  }
+
+  async fetchCatalog(cwd, agentId) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const existing = this.liveSessionResult(id);
+    if (existing !== null) return existing;
+    const host = new AcpSessionRuntime(this.launchOf(id), {
+      onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
+      onContextWindow: (size) => this.noteContextWindow(size, id)
+    });
+    try {
+      return await host.openSession(refreshCwd(cwd));
+    } finally {
+      try { host.dispose(); } catch {}
+    }
+  }
+
+  evictIdle(now = Date.now()) {
+    if (this.idleTtlMs <= 0) return 0;
+    let evicted = 0;
+    for (const [key, host] of [...this.hosts.entries()]) {
+      if (!host) { this.hosts.delete(key); continue; }
+      if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0) continue;
+      const last = Number.isFinite(host.lastActivityAt) ? host.lastActivityAt : 0;
+      if (now - last < this.idleTtlMs) continue;
+      this.hosts.delete(key);
+      const router = this.routers.get(key);
+      if (router) {
+        this.routers.delete(key);
+        router.closeAll({ cancelled: false }).catch(() => {});
+      }
+      try { host.dispose(); } catch {}
+      evicted += 1;
+    }
+    return evicted;
+  }
+
+  release(sessionId) {
+    const prefix = sessionPrefix(sessionId);
+    for (const key of [...this.hosts.keys()]) {
+      if (!String(key).startsWith(prefix)) continue;
+      const host = this.hosts.get(key);
+      this.hosts.delete(key);
+      try { if (host) host.dispose(); } catch {}
+    }
+    for (const key of [...this.routers.keys()]) {
+      if (!String(key).startsWith(prefix)) continue;
+      const router = this.routers.get(key);
+      this.routers.delete(key);
+      if (router) router.closeAll({ cancelled: false }).catch(() => {});
+    }
+  }
+
+  dispose() {
+    if (this._sweepTimer !== null) { clearInterval(this._sweepTimer); this._sweepTimer = null; }
+    for (const host of this.hosts.values()) { try { host.dispose(); } catch {} }
+    this.hosts.clear();
+    for (const router of this.routers.values()) { router.closeAll({ cancelled: false }).catch(() => {}); }
+    this.routers.clear();
+  }
+}
+
+export { processKey };

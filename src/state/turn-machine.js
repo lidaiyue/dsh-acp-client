@@ -1,0 +1,1091 @@
+/**
+ * Pure event-driven TurnMachine (T3 Runtime -> Zed Upsert -> DSH StreamChunk).
+ *
+ * Design highlights:
+ * - ZERO magic subagent timers (`SUBAGENT_LABEL_WAIT_MS`, `MIRROR_SETTLE_QUIET_MS` removed).
+ * - ZERO fake `background` receipts or duplicate `"子智能体 xxx 已完成"` text injections.
+ * - Strict owner routing via SubagentRouter: root events drive DSH's main timeline;
+ *   child events stream directly into the child's mirrored DSH Session in real time.
+ * - Multi-turn child session reuse: child `state_update` idle closes the child's current
+ *   turn cleanly without permanently locking it; a subsequent `session_message` or tool
+ *   call re-opens the next turn seamlessly.
+ */
+
+import { serviceOf, trimmed } from "../util.js";
+import { isCancelledError, kindOfOptionId, pickAllowOptionId, pickRejectOptionId, decisionNameForKind, answerFromQuestions, questionKey } from "../protocol/permission.js";
+import { WorkspaceError, explainAgentError } from "../protocol/runtime.js";
+import { SessionLoadError } from "../protocol/session-store.js";
+import { ToolCallStore, isToolReady } from "./tool-store.js";
+import { SubagentRouter } from "./subagent-router.js";
+import {
+  extractOutputText,
+  isOfficialSubagentTool,
+  isTerminalStatus,
+  isWeakSubagentEntry,
+  mapToolCall,
+  mapToolResult,
+  normalizeTodos,
+  subagentActivationName,
+  subagentDescription,
+  subagentPrompt
+} from "../dsh/tool-mapper.js";
+import { startMirroredSubagent } from "../dsh/subagent-mirror.js";
+import { createFileLinkNormalizer } from "../dsh/file-links.js";
+import { combineUsage, usageWithOccupancy } from "../dsh/usage.js";
+import {
+  MAX_NOTICE_CHARS,
+  startsWithNoticeHeader,
+  startsWithNoticeMarker,
+  upstreamFailureMessage,
+  upstreamFailureNotice
+} from "../dsh/prompt.js";
+import { NO_WORKSPACE_MESSAGE } from "../dsh/prompt.js";
+import { redact } from "../util.js";
+
+const TAIL_TEXT_CAP = MAX_NOTICE_CHARS * 2;
+const MAX_PROMPT_ATTEMPTS = 2;
+/** Tiny micro-batching window only for concurrent sibling root tool calls. */
+const SIBLING_TOOL_COALESCE_MS = 30;
+/** Conditional guard ONLY for split-frame weak-titled subagent tool calls (0ms when title/input is rich). */
+const WEAK_SUBAGENT_GUARD_MS = 150;
+export const FULL_ACCESS_PRESET = "danger-full-access";
+
+export function failureOf(message, code = "PROVIDER") {
+  return { message: String(message), code: String(code) };
+}
+export function finishStop() {
+  return { type: "finish", reason: { kind: "stop" } };
+}
+export function finishToolCalls() {
+  return { type: "finish", reason: { kind: "tool-calls" } };
+}
+export function finishError(message, code = "PROVIDER") {
+  return { type: "finish", reason: { kind: "error", failure: failureOf(message, code) } };
+}
+export function finishAborted(message = "cancelled", code = "ABORTED") {
+  return { type: "finish", reason: { kind: "aborted", failure: failureOf(message, code) } };
+}
+
+function isFullAccessSession(ctx, agent) {
+  const session = agent && typeof agent === "object" ? agent.session : undefined;
+  if (!session) return false;
+  const presets = serviceOf(ctx, "permissionPresets");
+  if (presets && typeof presets.current === "function") {
+    try { return presets.current(session) === FULL_ACCESS_PRESET; } catch { return false; }
+  }
+  return false;
+}
+
+function allowDecision(options, fallback = "allow-once") {
+  const id = pickAllowOptionId(options);
+  return id === undefined ? fallback : (decisionNameForKind(kindOfOptionId(options, id)) || fallback);
+}
+
+function rejectDecision(options, fallback = "reject") {
+  const id = pickRejectOptionId(options);
+  return id === undefined ? fallback : (decisionNameForKind(kindOfOptionId(options, id)) || fallback);
+}
+
+function toUserQuestionItems(questions) {
+  return questions.map((q, index) => {
+    const item = { id: questionKey(q, index), question: q.question };
+    if (trimmed(q.header) !== "") item.header = trimmed(q.header);
+    if (q.multiSelect === true) item.multiSelect = true;
+    if (Array.isArray(q.options) && q.options.length > 0) {
+      item.options = q.options.map((opt) => ({
+        label: opt.label,
+        ...(trimmed(opt.description) !== "" ? { description: trimmed(opt.description) } : {})
+      }));
+    }
+    return item;
+  });
+}
+
+function answersMapFromUserQuestions(result) {
+  const map = {};
+  const list = result && Array.isArray(result.answers) ? result.answers : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+    const vals = Array.isArray(item.selected)
+      ? item.selected.map((v) => String(v).trim()).filter(Boolean)
+      : [];
+    if (trimmed(item.custom) !== "") vals.push(trimmed(item.custom));
+    if (vals.length > 0) map[item.id] = vals;
+  }
+  return map;
+}
+
+export async function decisionFromApproval(ctx, agent, event, signal, toolName, subagentLabel = "") {
+  const options = event && Array.isArray(event.options) ? event.options : [];
+  if (signal && signal.aborted) return "cancelled";
+  if (!agent) return rejectDecision(options);
+
+  if (event && Array.isArray(event.questions) && event.questions.length > 0) {
+    const userQuestions = serviceOf(ctx, "userQuestions");
+    if (!userQuestions || typeof userQuestions.ask !== "function") return "cancelled";
+    try {
+      const answer = await userQuestions.ask({
+        agent,
+        questions: toUserQuestionItems(event.questions),
+        signal
+      });
+      return answerFromQuestions(event, answersMapFromUserQuestions(answer));
+    } catch {
+      return "cancelled";
+    }
+  }
+
+  if (isFullAccessSession(ctx, agent)) return allowDecision(options);
+
+  const approval = serviceOf(ctx, "approval");
+  if (!approval || typeof approval.request !== "function") return rejectDecision(options);
+
+  const reasonParts = [];
+  if (trimmed(subagentLabel) !== "") reasonParts.push(`[Subagent: ${trimmed(subagentLabel)}]`);
+  if (trimmed(event && event.title) !== "") reasonParts.push(trimmed(event.title));
+  if (trimmed(event && event.description) !== "") reasonParts.push(trimmed(event.description));
+
+  const req = {
+    agent,
+    toolName: trimmed(toolName) || trimmed(event && event.title) || "tool",
+    ...(event && event.toolCallId ? { callId: String(event.toolCallId) } : {}),
+    ...(reasonParts.length > 0 ? { reason: reasonParts.join(" — ") } : {}),
+    ...(signal !== undefined ? { signal } : {})
+  };
+  try {
+    const outcome = await approval.request(req);
+    if (outcome === "allowed-once") return allowDecision(options, "allow-once");
+    if (outcome === "cancelled") return "cancelled";
+    return rejectDecision(options, "reject");
+  } catch (err) {
+    if (isCancelledError(err, signal)) return "cancelled";
+    return rejectDecision(options, "reject");
+  }
+}
+
+async function resolveElicitationViaUserQuestions(ctx, agent, event, signal) {
+  if (signal && signal.aborted) return { decision: "cancelled" };
+  const userQuestions = serviceOf(ctx, "userQuestions");
+  const fields = event && event.form && Array.isArray(event.form.fields) ? event.form.fields : [];
+  if (!agent || !userQuestions || typeof userQuestions.ask !== "function" || fields.length === 0) {
+    return { decision: "cancelled" };
+  }
+  const questions = fields.map((field) => {
+    const item = { id: field.name, question: field.title || field.name };
+    if (field.description) item.detail = field.description;
+    if (field.kind === "choices") item.multiSelect = true;
+    if (field.kind === "boolean") {
+      item.options = [{ label: "true" }, { label: "false" }];
+    } else if (Array.isArray(field.options) && field.options.length > 0) {
+      item.options = field.options.map((opt) => ({
+        label: opt.label || opt.value,
+        ...(opt.description ? { description: opt.description } : {})
+      }));
+    }
+    return item;
+  });
+  try {
+    const answer = await userQuestions.ask({ agent, questions, signal });
+    const rawMap = answersMapFromUserQuestions(answer);
+    const values = {};
+    for (const field of fields) {
+      const picked = rawMap[field.name];
+      if (!picked || picked.length === 0) continue;
+      const toVal = (label) => {
+        const match = (field.options || []).find((opt) => opt.label === label || opt.value === label);
+        return match ? match.value : label;
+      };
+      values[field.name] = field.kind === "choices" ? picked.map(toVal) : toVal(picked[0]);
+    }
+    return { reply: JSON.stringify(values) };
+  } catch {
+    return { decision: "cancelled" };
+  }
+}
+
+export function errorMessageOf(err, command, loginName) {
+  if (err instanceof WorkspaceError) {
+    if (err.code === "cwd-required" || err.code === "cwd-missing" || err.code === "cwd-not-absolute" || err.code === "cwd-not-directory") {
+      return NO_WORKSPACE_MESSAGE;
+    }
+    return redact(err.message);
+  }
+  return explainAgentError(err, command, loginName);
+}
+
+export function errorCodeOf(err) {
+  if (err instanceof WorkspaceError) return "INVALID_ARGS";
+  const text = err && err.message ? String(err.message) : String(err ?? "");
+  if (/auth|login|unauthoriz|未登录/i.test(text)) return "AUTH";
+  if (err && err.code === "ENOENT") return "AUTH";
+  return "PROVIDER";
+}
+
+export class TurnMachine {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, prompt, cwd, model, reasoningEffort }) {
+    this.host = host;
+    this.sessionId = sessionId;
+    this.agent = agent;
+    this.ctx = ctx;
+    this.label = label;
+    this.signal = signal;
+    this.registry = registry;
+    this.rootAcpSessionId = host && host.sessionId ? String(host.sessionId) : "";
+
+    this.streamQueue = [];
+    this.rootTools = new ToolCallStore();
+    this.planSeq = 0;
+    this.permissionTasks = [];
+    this.weakSubagentTimers = new Map();
+    this.weakSubagentGuardMs = Number.isFinite(weakSubagentGuardMs)
+      ? Math.max(0, Number(weakSubagentGuardMs))
+      : WEAK_SUBAGENT_GUARD_MS;
+    this.terminalOutputs = new Map();
+
+    const mirrorFactory = (info) => this.#createChildMirror(info);
+    if (subagentRouter) {
+      this.subagentRouter = subagentRouter;
+      this.ownsSubagentRouter = false;
+      this.subagentRouter.setMirrorFactory(mirrorFactory);
+      if (this.rootAcpSessionId) this.subagentRouter.setRootSessionId(this.rootAcpSessionId);
+    } else {
+      this.subagentRouter = new SubagentRouter({
+        createMirror: mirrorFactory,
+        rootSessionId: this.rootAcpSessionId
+      });
+      this.ownsSubagentRouter = true;
+    }
+
+    this.tailText = "";
+    this.heldText = "";
+    this.attempts = 0;
+    this.upstreamNotice = undefined;
+
+    this.settled = false;
+    this.endError = undefined;
+    this.usage = undefined;
+    this.context = undefined;
+    this.stepUsages = [];
+    this.stepUsagesEmitted = 0;
+    this.seedAttempted = false;
+    this.usageEmitted = false;
+    this.wake = undefined;
+
+    this.promptInput = prompt;
+    this.promptCwd = cwd;
+    this.promptHooks = {
+      onEvent: (event) => this.onEvent(event),
+      signal,
+      model,
+      reasoningEffort
+    };
+
+    this._onAbort = () => this.abort("cancelled");
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        this._onAbort();
+        return;
+      }
+      signal.addEventListener("abort", this._onAbort, { once: true });
+    }
+    this.#startPrompt();
+  }
+
+  #createChildMirror({ name, label, prompt, cwd, acpSessionId }) {
+    const agent = this.agent;
+    const agentCtx = agent && agent.ctx;
+    const sessions = serviceOf(this.ctx, "sessions") || serviceOf(agentCtx, "sessions");
+    const sessionPersistence = serviceOf(this.ctx, "sessionPersistence") || serviceOf(agentCtx, "sessionPersistence");
+    const parentSession = agent && agent.session;
+    const resolvedCwd = trimmed(cwd) || (parentSession && parentSession.header && parentSession.header.cwd) || this.promptCwd || "";
+    return startMirroredSubagent({
+      sessions,
+      sessionPersistence,
+      parentSession,
+      parentAgent: agent,
+      cwd: resolvedCwd,
+      name,
+      label,
+      prompt,
+      acpSessionId
+    });
+  }
+
+  #startPrompt() {
+    this.attempts += 1;
+    this.promptPromise = this.host.prompt(this.promptInput, this.promptCwd, this.promptHooks).then(
+      () => this.#finish(undefined),
+      (err) => this.#finish(err)
+    );
+  }
+
+  #bump() {
+    if (this.wake !== undefined) {
+      const fn = this.wake;
+      this.wake = undefined;
+      fn();
+    }
+  }
+
+  #enqueueItem(item) {
+    this.streamQueue.push(item);
+    this.#bump();
+  }
+
+  #noteTailText(text) {
+    this.tailText += text;
+    if (this.tailText.length > TAIL_TEXT_CAP) {
+      this.tailText = this.tailText.slice(-TAIL_TEXT_CAP);
+    }
+  }
+
+  #holdMaybeNotice(text) {
+    if (this.heldText !== "") {
+      if (this.heldText.length + text.length > MAX_NOTICE_CHARS) {
+        this.#releaseHeldText();
+        return false;
+      }
+      this.heldText += text;
+      return true;
+    }
+    if (!startsWithNoticeMarker(text) && !startsWithNoticeHeader(text)) return false;
+    this.heldText = text;
+    return true;
+  }
+
+  #releaseHeldText() {
+    if (this.heldText === "") return;
+    const text = this.heldText;
+    this.heldText = "";
+    this.#enqueueItem({ type: "text", text });
+  }
+
+  #retryOrReleaseHeldText() {
+    if (this.heldText === "") return false;
+    const notice = upstreamFailureNotice(this.heldText);
+    if (notice === undefined) {
+      this.#releaseHeldText();
+      return false;
+    }
+    this.heldText = "";
+    if (this.rootTools.size > 0 || this.attempts >= MAX_PROMPT_ATTEMPTS || (this.signal && this.signal.aborted)) {
+      this.upstreamNotice = notice;
+      return false;
+    }
+    this.tailText = "";
+    const detail = [notice.status, notice.reason].filter(Boolean).join(" ");
+    this.#enqueueItem({ type: "thought", text: `上游请求失败（${detail}），正在自动重试…\n` });
+    this.#startPrompt();
+    return true;
+  }
+
+  #clearWeakSubagentTimer(callId) {
+    const timer = this.weakSubagentTimers.get(callId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.weakSubagentTimers.delete(callId);
+    }
+  }
+
+  #clearAllWeakSubagentTimers() {
+    for (const timer of this.weakSubagentTimers.values()) clearTimeout(timer);
+    this.weakSubagentTimers.clear();
+  }
+
+  #scheduleWeakSubagentEnqueue(track, { reset = false } = {}) {
+    if (!track || track.enqueued) return;
+    if (this.weakSubagentGuardMs <= 0) {
+      track.streamingArgs = false;
+      this.#enqueueRootTool(track);
+      return;
+    }
+    if (reset) this.#clearWeakSubagentTimer(track.callId);
+    if (this.weakSubagentTimers.has(track.callId)) return;
+    const timer = setTimeout(() => {
+      this.weakSubagentTimers.delete(track.callId);
+      if (!track.enqueued && !this.settled) {
+        track.streamingArgs = false;
+        const node = this.subagentRouter.getByToolCallId(track.callId);
+        if (node) {
+          this.subagentRouter.ensureMirror(node);
+          this.#attachNodeToTrack(track, node);
+        }
+        this.#enqueueRootTool(track);
+      }
+    }, this.weakSubagentGuardMs);
+    if (typeof timer.unref === "function") timer.unref();
+    this.weakSubagentTimers.set(track.callId, timer);
+  }
+
+  #enqueueRootTool(track) {
+    if (!track || track.enqueued) return;
+    this.#clearWeakSubagentTimer(track.callId);
+    const node = this.subagentRouter.getByToolCallId(track.callId);
+    if (node) {
+      this.subagentRouter.ensureMirror(node);
+      this.#attachNodeToTrack(track, node);
+    }
+    track.enqueued = true;
+    this.#releaseHeldText();
+    this.tailText = "";
+    this.#enqueueItem({ type: "tool", callId: track.callId });
+  }
+
+  #applyTerminalToStore(store, terminalId, output) {
+    if (!store || !terminalId || !output) return;
+    for (const track of store.values()) {
+      const items = track && track.entry && Array.isArray(track.entry.content) ? track.entry.content : null;
+      if (!items) continue;
+      for (const item of items) {
+        if (item && typeof item === "object" && item.type === "terminal" && trimmed(item.terminalId) === terminalId) {
+          item.output = output;
+        }
+      }
+    }
+  }
+
+  #enrichTerminalContent(entry, sessionId) {
+    if (!entry || !Array.isArray(entry.content)) return;
+    const sid = trimmed(sessionId) || this.rootAcpSessionId;
+    for (const item of entry.content) {
+      if (!item || typeof item !== "object" || item.type !== "terminal") continue;
+      const tid = trimmed(item.terminalId);
+      if (tid === "") continue;
+      const cached = this.terminalOutputs.get(`${sid}::${tid}`)
+        || this.terminalOutputs.get(`${this.rootAcpSessionId}::${tid}`)
+        || (this.host && typeof this.host.terminalOutputOf === "function" ? this.host.terminalOutputOf(sid, tid) : "");
+      if (cached !== "") item.output = cached;
+    }
+  }
+
+  #resolvePermission(event) {
+    const owner = this.subagentRouter.resolveOwner(event, this.rootAcpSessionId);
+    const toolStore = owner.kind === "child" ? owner.node.tools : this.rootTools;
+    const track = event && event.toolCallId ? toolStore.get(String(event.toolCallId)) : undefined;
+    const mappedName = track && track.entry ? mapToolCall(track.entry).name : undefined;
+    const subLabel = owner.kind === "child"
+      ? (owner.node.label || owner.node.name)
+      : this.subagentRouter.labelForSession(event && event.sessionId, this.rootAcpSessionId);
+
+    const task = (async () => {
+      let result = this.signal && this.signal.aborted
+        ? "cancelled"
+        : await decisionFromApproval(this.ctx, this.agent, event, this.signal, mappedName, subLabel);
+      if (result && typeof result === "object" && result.answers && typeof result.answers === "object") {
+        const built = answerFromQuestions(event, result.answers);
+        if (built && built.optionId) result = { ...built, answers: built.answers || result.answers };
+      }
+      const payload = result && typeof result === "object"
+        ? {
+            id: event.id,
+            ...(trimmed(result.optionId) !== "" ? { optionId: trimmed(result.optionId) } : {}),
+            ...(trimmed(result.decision) !== "" ? { decision: trimmed(result.decision) } : {}),
+            ...(result.answers && typeof result.answers === "object" ? { answers: result.answers } : {}),
+            ...(typeof result.reply === "string" ? { reply: result.reply } : {})
+          }
+        : { id: event.id, decision: result };
+      try {
+        await this.host.resolvePermission(payload);
+      } catch {
+        try { await this.host.resolvePermission({ id: event.id, decision: "cancelled" }); } catch {}
+      }
+    })();
+    this.permissionTasks.push(task);
+  }
+
+  #resolveElicitation(event) {
+    const task = (async () => {
+      const result = await resolveElicitationViaUserQuestions(this.ctx, this.agent, event, this.signal);
+      try {
+        await this.host.resolveElicitation({
+          id: event.id,
+          reply: result.reply,
+          decision: result.decision
+        });
+      } catch {
+        try { await this.host.resolveElicitation({ id: event.id, decision: "cancelled" }); } catch {}
+      }
+    })();
+    this.permissionTasks.push(task);
+  }
+
+  onEvent(event) {
+    if (!event || typeof event !== "object") return;
+    if (!this.rootAcpSessionId && this.host && this.host.sessionId) {
+      this.rootAcpSessionId = String(this.host.sessionId);
+      this.subagentRouter.setRootSessionId(this.rootAcpSessionId);
+    }
+
+    if (event.type === "permission") { this.#resolvePermission(event); return; }
+    if (event.type === "elicitation") { this.#resolveElicitation(event); return; }
+    if (event.type === "terminal") {
+      const sid = trimmed(event.sessionId) || this.rootAcpSessionId;
+      const tid = trimmed(event.terminalId);
+      const output = typeof event.output === "string" ? event.output : "";
+      if (tid !== "" && output !== "") {
+        this.terminalOutputs.set(`${sid}::${tid}`, output);
+        const owner = this.subagentRouter.resolveOwner(event, this.rootAcpSessionId);
+        this.#applyTerminalToStore(owner.kind === "child" ? owner.node.tools : this.rootTools, tid, output);
+      }
+      return;
+    }
+    if (event.type === "usage") { if (event.usage) this.usage = event.usage; return; }
+    if (event.type === "step_usage") { if (event.usage) this.stepUsages.push(event.usage); return; }
+    if (event.type === "context") {
+      const used = typeof event.used === "number" && Number.isFinite(event.used) && event.used >= 0 ? Math.round(event.used) : undefined;
+      const size = typeof event.size === "number" && Number.isFinite(event.size) && event.size > 0 ? Math.round(event.size) : undefined;
+      if (used !== undefined || size !== undefined) {
+        this.context = {
+          used: used !== undefined ? used : (this.context && this.context.used),
+          size: size !== undefined ? size : (this.context && this.context.size)
+        };
+      }
+      return;
+    }
+    if (event.type === "user") {
+      const sid = trimmed(event.sessionId);
+      if (sid !== "" && this.rootAcpSessionId && sid !== this.rootAcpSessionId && typeof event.text === "string" && event.text !== "") {
+        const linked = this.subagentRouter.linkSessionByExactPrompt(sid, event.text, this.rootAcpSessionId);
+        if (!linked) {
+          const existing = this.subagentRouter.getBySessionId(sid);
+          if (existing && existing.mirror) existing.mirror.appendUserMessage(event.text);
+        }
+      }
+      return;
+    }
+    if (event.type === "done" || event.type === "error" || event.type === "replay_complete") {
+      return;
+    }
+
+    if (event.type === "subagent") {
+      this.#onSubagentUpdate(event);
+      return;
+    }
+    if (event.type === "subagent_state") {
+      this.#onSubagentState(event);
+      return;
+    }
+    if (event.type === "session_message") {
+      this.#onSessionMessage(event);
+      return;
+    }
+
+    // Strict owner resolution for thought / text / plan / tool / notice / compaction.
+    const owner = this.subagentRouter.resolveOwner(event, this.rootAcpSessionId);
+
+    if (event.type === "thought" || event.type === "text") {
+      const text = typeof event.text === "string" ? event.text : "";
+      if (text === "") return;
+      if (owner.kind === "child") {
+        const mirror = this.subagentRouter.ensureMirror(owner.node);
+        if (mirror) {
+          if (event.type === "thought") mirror.appendThought(text);
+          else mirror.appendAssistantChunk(text);
+        }
+        return;
+      }
+      if (event.type === "text") {
+        this.#noteTailText(text);
+        if (this.#holdMaybeNotice(text)) return;
+      }
+      this.#releaseHeldText();
+      this.#enqueueItem({ type: event.type, text });
+      return;
+    }
+
+    if (event.type === "notice" || event.type === "compaction") {
+      const text = trimmed(event.text);
+      if (text === "") return;
+      if (owner.kind === "child") {
+        const mirror = this.subagentRouter.ensureMirror(owner.node);
+        if (mirror) mirror.appendThought(`${text}\n`);
+        return;
+      }
+      this.#releaseHeldText();
+      this.#enqueueItem({ type: "thought", text: `${text}\n` });
+      return;
+    }
+
+    if (event.type === "plan") {
+      if (event.action === "remove") return;
+      const todos = normalizeTodos(event.plan && event.plan.entries);
+      if (todos.length === 0) return;
+      this.planSeq += 1;
+      const callId = `plan:${event.planId || "default"}:${this.planSeq}`;
+      const mapped = mapToolCall({ toolCallId: callId, name: "todo_write", rawInput: { todos }, status: "completed" });
+      if (owner.kind === "child") {
+        const mirror = this.subagentRouter.ensureMirror(owner.node);
+        if (mirror) mirror.recordTool(mapped, mapToolResult({ status: "completed" }, mapped), true);
+        return;
+      }
+      const track = this.rootTools.recordSynthetic(callId, {
+        name: "todo_write",
+        status: "completed",
+        rawInput: { todos },
+        plan: event.plan
+      });
+      this.#enqueueRootTool(track);
+      return;
+    }
+
+    if (event.type === "tool") {
+      if (owner.kind === "child") {
+        this.#onChildToolEvent(owner.node, event);
+      } else {
+        this.#onRootToolEvent(event);
+      }
+    }
+  }
+
+  #onRootToolEvent(event) {
+    const { track, inputChanged, newlyLinkedSessionIds } = this.rootTools.upsert(event);
+    const entry = track.entry;
+    this.#enrichTerminalContent(entry, event.sessionId);
+
+    // Explicit ACP v2 `{ type: "session", sessionId }` (or Grok `<subagent_meta>id=...`) links 1:1 to a child session!
+    let explicitChildSid = newlyLinkedSessionIds.length > 0 ? newlyLinkedSessionIds[0] : "";
+    if (explicitChildSid === "" && isOfficialSubagentTool(entry)) {
+      const out = extractOutputText(entry);
+      const m = out.match(/<subagent_meta>\s*id=([A-Za-z0-9_.:-]+)/) || out.match(/(?:^|\n)subagent_id:\s*([A-Za-z0-9_.:-]+)/);
+      if (m && m[1]) explicitChildSid = m[1];
+    }
+    if (explicitChildSid !== "") {
+      const node = this.subagentRouter.linkToolToSession(track.callId, explicitChildSid, {
+        name: subagentActivationName(entry, ""),
+        label: subagentDescription(entry),
+        prompt: subagentPrompt(entry)
+      });
+      if (node) {
+        this.#attachNodeToTrack(track, node);
+      }
+    } else if (isOfficialSubagentTool(entry)) {
+      const deferMirror = track.streamingArgs || isWeakSubagentEntry(entry);
+      const node = this.subagentRouter.ensureForToolCall(track.callId, {
+        name: subagentActivationName(entry, ""),
+        label: subagentDescription(entry),
+        prompt: subagentPrompt(entry)
+      }, { deferMirror });
+      if (node) {
+        this.#attachNodeToTrack(track, node);
+      }
+    }
+
+    if (isToolReady(entry) && !track.enqueued) {
+      if (track.streamingArgs || isWeakSubagentEntry(entry)) {
+        this.#scheduleWeakSubagentEnqueue(track, { reset: Boolean(track.streamingArgs && inputChanged) });
+      } else {
+        this.#enqueueRootTool(track);
+      }
+    }
+
+    // If this root tool IS a subagent card and just reached terminal status, close its current mirror turn.
+    if (isTerminalStatus(entry.status)) {
+      const node = this.subagentRouter.getByToolCallId(track.callId);
+      if (node) {
+        const outText = extractOutputText(entry) || node.summary;
+        const failed = entry.status === "failed" || entry.status === "rejected";
+        const cancelled = entry.status === "cancelled";
+        node.status = cancelled ? "cancelled" : (failed ? "failed" : "done");
+        if (outText) node.summary = outText;
+        if (node.mirror) {
+          node.mirror.endTurn({ text: outText, failed, cancelled });
+        }
+      }
+    }
+  }
+
+  #onChildToolEvent(node, event) {
+    const { track } = node.tools.upsert(event);
+    this.#enrichTerminalContent(track.entry, event.sessionId);
+    const mirror = this.subagentRouter.ensureMirror(node);
+    if (!mirror) return;
+    const terminal = isTerminalStatus(track.entry.status);
+    // Hold streaming-args child tool frames (e.g. CodeBuddy partial file_path) until complete or terminal.
+    if (terminal || (!track.streamingArgs && isToolReady(track.entry))) {
+      const mapped = mapToolCall(track.entry);
+      const outcome = terminal ? mapToolResult(track.entry, mapped) : undefined;
+      mirror.recordTool(mapped, outcome, terminal);
+    }
+  }
+
+  #onSubagentUpdate(event) {
+    const childSid = trimmed(event.childSessionId);
+    if (childSid === "") return;
+
+    const node = this.subagentRouter.patchAssociation(childSid, {
+      ...event,
+      parentSessionId: trimmed(event.sessionId),
+      rootSessionId: this.rootAcpSessionId
+    });
+    if (!node) return;
+
+    // If this subagent was NOT already represented by an explicit parent tool_call (e.g. pure
+    // `subagent_update`-only agent), synthesize one standard `subagent` tool track on root.
+    let track = node.parentToolCallId ? this.rootTools.get(node.parentToolCallId) : undefined;
+    const hasStateUpdate = event.hasState === true || (typeof event.status === "string" && event.status !== "");
+    if (!track) {
+      const syntheticId = `subagent:${childSid}`;
+      const status = node.status === "done"
+        ? "completed"
+        : (node.status === "failed" ? "failed" : (node.status === "cancelled" ? "cancelled" : "in_progress"));
+      const up = this.rootTools.upsert({
+        toolCallId: syntheticId,
+        name: "subagent",
+        title: node.title || node.label,
+        status,
+        rawInput: {
+          description: node.title || node.description || node.label,
+          ...(node.description ? { prompt: node.description } : {})
+        },
+        ...(node.error ? { error: node.error } : {})
+      });
+      track = up.track;
+      this.subagentRouter.linkToolToSession(syntheticId, childSid);
+      this.#attachNodeToTrack(track, node);
+      if (!track.enqueued) this.#enqueueRootTool(track);
+    } else {
+      // If a real parent subagent tool card was waiting on weak-title guard and just received a rich label, release immediately.
+      if (!track.enqueued && node.label && node.label !== node.name && isWeakSubagentEntry(track.entry)) {
+        track.entry.description = node.label;
+        this.#enqueueRootTool(track);
+      }
+      if (hasStateUpdate && (node.status === "done" || node.status === "failed" || node.status === "cancelled")) {
+        // Only update synthetic `subagent:` tracks from subagent_update; real Agent tool_calls settle via their own tool_call_update.
+        if (track.callId === `subagent:${childSid}`) {
+          const status = node.status === "done" ? "completed" : node.status;
+          this.rootTools.upsert({
+            toolCallId: track.callId,
+            status,
+            ...(node.summary ? { rawOutput: node.summary } : {}),
+            ...(node.error ? { error: node.error } : {})
+          });
+        }
+      }
+    }
+
+    if (hasStateUpdate && (node.status === "done" || node.status === "failed" || node.status === "cancelled")) {
+      if (node.mirror) {
+        node.mirror.endTurn({
+          text: node.summary,
+          failed: node.status === "failed",
+          cancelled: node.status === "cancelled"
+        });
+      }
+    }
+  }
+
+  #onSubagentState(event) {
+    const childSid = trimmed(event.sessionId);
+    if (childSid === "") return;
+    const node = this.subagentRouter.getBySessionId(childSid);
+    if (!node) return;
+
+    node.status = event.status || node.status;
+    if (event.error) node.error = event.error;
+
+    if (event.status === "done" || event.status === "failed" || event.status === "cancelled") {
+      if (node.mirror) {
+        node.mirror.endTurn({
+          text: node.summary,
+          failed: event.status === "failed",
+          cancelled: event.status === "cancelled"
+        });
+      }
+      if (node.parentToolCallId === `subagent:${childSid}`) {
+        this.rootTools.upsert({
+          toolCallId: node.parentToolCallId,
+          status: event.status === "done" ? "completed" : event.status,
+          ...(node.summary ? { rawOutput: node.summary } : {}),
+          ...(event.error ? { error: event.error } : {})
+        });
+      }
+    }
+  }
+
+  #onSessionMessage(event) {
+    const sender = trimmed(event.senderSessionId);
+    const recipient = trimmed(event.recipientSessionId);
+    const text = typeof event.text === "string" ? event.text : "";
+    if (text === "") return;
+
+    // Determine which side is the child session.
+    const incomingToChild = recipient !== "" && recipient !== this.rootAcpSessionId;
+    const childSid = incomingToChild ? recipient : (sender !== "" && sender !== this.rootAcpSessionId ? sender : "");
+    if (childSid === "") return;
+
+    const node = this.subagentRouter.ensureForSession(childSid);
+    if (!node) return;
+    const mirror = this.subagentRouter.ensureMirror(node);
+
+    if (incomingToChild) {
+      if (event.append && node.prompt) node.prompt += text;
+      else node.prompt = text;
+      if (mirror) mirror.appendUserMessage(text, { append: event.append === true });
+    } else {
+      if (event.append && node.summary) node.summary += text;
+      else node.summary = text;
+      if (mirror) mirror.appendAssistantChunk(text);
+    }
+  }
+
+  #attachNodeToTrack(track, node) {
+    track.entry.activationName = node.name;
+    if (node.mirror && node.mirror.childId) {
+      track.entry.subagentId = node.mirror.childId;
+    }
+  }
+
+  #finish(err) {
+    if (err !== undefined && this.endError === undefined) this.endError = err;
+    if (this.endError === undefined && this.#retryOrReleaseHeldText()) return;
+    this.#clearAllWeakSubagentTimers();
+    const cancelled = isCancelledError(this.endError, this.signal);
+    const failed = Boolean(this.endError && !cancelled);
+
+    this.rootTools.finalizeAll({ cancelled, failed });
+    for (const track of this.rootTools.values()) {
+      if (!cancelled && !track.enqueued) this.#enqueueRootTool(track);
+    }
+    this.settled = true;
+    this.#bump();
+  }
+
+  abort(reason = "cancelled") {
+    if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
+    if (this.endError === undefined) {
+      this.endError = Object.assign(new Error(reason), { code: "cancelled" });
+    }
+    this.#finish(this.endError);
+  }
+
+  async awaitTool(callId, signal) {
+    return this.rootTools.awaitSettlement(callId, signal);
+  }
+
+  hasPendingOutput() {
+    if (this.streamQueue.length > 0) return true;
+    if (this.upstreamNotice !== undefined || upstreamFailureNotice(this.tailText) !== undefined) return true;
+    if (!this.usageEmitted) {
+      if (this.stepUsages.length > 0) return true;
+      if (this.stepUsagesEmitted === 0 && usageWithOccupancy(this.usage, this.context) !== null) return true;
+    }
+    return false;
+  }
+
+  async waitForQueue(timeoutMs) {
+    if (this.streamQueue.length > 0 || this.settled) return;
+    await new Promise((resolve) => {
+      let timer;
+      const done = () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        if (this.wake === done) this.wake = undefined;
+        resolve();
+      };
+      this.wake = done;
+      if (typeof timeoutMs === "number" && timeoutMs >= 0) {
+        timer = setTimeout(done, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }
+    });
+  }
+
+  async cleanup() {
+    this.#clearAllWeakSubagentTimers();
+    if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
+    if (this.permissionTasks.length > 0) await Promise.allSettled(this.permissionTasks);
+    try { await this.promptPromise; } catch {}
+
+    const cancelled = isCancelledError(this.endError, this.signal);
+    const failed = Boolean(this.endError && !cancelled);
+    if (this.ownsSubagentRouter) {
+      await this.subagentRouter.closeAll({ failed, cancelled });
+    } else {
+      if (cancelled || failed) {
+        this.subagentRouter.terminalizeRunning({ failed, cancelled });
+      }
+      await this.subagentRouter.flushAll();
+    }
+    if (this.registry) this.registry.delete(this.sessionId, this);
+  }
+}
+
+// ── StreamChunk generator driving DSH's multi-step loop ──────────────────
+
+function* emitStepUsage(turn) {
+  if (!turn.stepUsages || turn.stepUsages.length === 0) return false;
+  const usage = turn.stepUsages.length === 1
+    ? turn.stepUsages.shift()
+    : combineUsage(turn.stepUsages.splice(0, turn.stepUsages.length));
+  if (!usage) return false;
+  turn.stepUsagesEmitted += 1;
+  yield { type: "usage", usage };
+  return true;
+}
+
+function* emitStaleContextSeed(turn) {
+  if (turn.seedAttempted) return false;
+  turn.seedAttempted = true;
+  let surface = 0;
+  try {
+    const meter = serviceOf(turn.ctx, "tokenMeter");
+    const session = turn.agent && turn.agent.session;
+    if (!meter || !session) return false;
+    const current = typeof meter.contextPressure === "function" ? meter.contextPressure(session) : undefined;
+    if (current && typeof current.pressureTokens === "number" && current.pressureTokens > 0) return false;
+    const measured = typeof meter.measure === "function" ? meter.measure(session) : undefined;
+    surface = measured && Number.isFinite(measured.surfaceTokens) ? Math.round(measured.surfaceTokens) : 0;
+  } catch {
+    return false;
+  }
+  if (surface < 1024) return false;
+  yield { type: "usage", usage: { inputTokens: surface, outputTokens: 0, totalTokens: surface } };
+  return true;
+}
+
+function* emitHandoffUsage(turn) {
+  if (turn.usageEmitted) return;
+  if (yield* emitStepUsage(turn)) return;
+  if (turn.stepUsagesEmitted === 0 && turn.usage && turn.settled && turn.streamQueue.length === 0) {
+    const u = usageWithOccupancy(turn.usage, turn.context);
+    if (u) {
+      turn.usageEmitted = true;
+      yield { type: "usage", usage: u };
+      return;
+    }
+  }
+  if (turn.stepUsagesEmitted === 0) yield* emitStaleContextSeed(turn);
+}
+
+function* closeBlock(state, which) {
+  if ((which === "thought" || which === "all") && state.thought !== undefined) {
+    yield { type: "block-end", index: state.thought.index, block: { type: "reasoning", text: state.thought.text } };
+    state.thought = undefined;
+  }
+  if ((which === "text" || which === "all") && state.text !== undefined) {
+    const tail = state.text.normalizer ? state.text.normalizer.flush() : "";
+    if (tail !== "") {
+      state.text.text += tail;
+      yield { type: "text-delta", index: state.text.index, text: tail };
+    }
+    yield { type: "block-end", index: state.text.index, block: { type: "text", text: state.text.text } };
+    state.text = undefined;
+  }
+}
+
+function* emitPlainText(state, text) {
+  if (typeof text !== "string" || text === "") return;
+  yield* closeBlock(state, "thought");
+  if (state.text === undefined) {
+    state.text = { index: state.nextIndex++, text: "", normalizer: createFileLinkNormalizer() };
+    yield { type: "block-start", index: state.text.index, blockType: "text" };
+  }
+  const normalized = state.text.normalizer.push(text);
+  if (normalized !== "") {
+    state.text.text += normalized;
+    yield { type: "text-delta", index: state.text.index, text: normalized };
+  }
+}
+
+export async function* drainTurnStep(turn, signal, label) {
+  const state = { nextIndex: 0, text: undefined, thought: undefined };
+  let emittedTools = 0;
+
+  while (true) {
+    if ((signal && signal.aborted) || (turn.settled && isCancelledError(turn.endError, signal))) break;
+
+    if (turn.streamQueue.length === 0) {
+      if (emittedTools > 0) {
+        if (!turn.settled) await turn.waitForQueue(SIBLING_TOOL_COALESCE_MS);
+        if (turn.streamQueue.length > 0) continue;
+        yield* closeBlock(state, "all");
+        if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
+        if (turn.streamQueue.length > 0) continue;
+        yield* emitHandoffUsage(turn);
+        yield finishToolCalls();
+        return;
+      }
+      if (turn.settled) break;
+      await turn.waitForQueue();
+      continue;
+    }
+
+    const next = turn.streamQueue[0];
+    if (emittedTools > 0 && next.type !== "tool") {
+      yield* closeBlock(state, "all");
+      yield* emitHandoffUsage(turn);
+      yield finishToolCalls();
+      return;
+    }
+
+    turn.streamQueue.shift();
+
+    if (next.type === "thought") {
+      yield* closeBlock(state, "text");
+      if (state.thought === undefined) {
+        state.thought = { index: state.nextIndex++, text: "" };
+        yield { type: "block-start", index: state.thought.index, blockType: "reasoning" };
+      }
+      state.thought.text += next.text;
+      yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
+      continue;
+    }
+
+    if (next.type === "text") {
+      yield* emitPlainText(state, next.text);
+      continue;
+    }
+
+    if (next.type === "tool") {
+      const track = turn.rootTools.get(next.callId);
+      if (!track || track.emitted) continue;
+      yield* closeBlock(state, "all");
+      const mapped = mapToolCall(track.entry);
+      const index = state.nextIndex++;
+      track.emitted = true;
+      emittedTools += 1;
+      yield { type: "block-start", index, blockType: "tool-call" };
+      yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
+      yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+    }
+  }
+
+  await turn.cleanup();
+
+  if (turn.endError instanceof SessionLoadError) {
+    yield* emitPlainText(state, turn.endError.userMessage("zh"));
+  }
+  yield* closeBlock(state, "all");
+
+  if (!turn.usageEmitted) {
+    const stepEmitted = yield* emitStepUsage(turn);
+    if (!stepEmitted && turn.stepUsagesEmitted === 0) {
+      const u = usageWithOccupancy(turn.usage, turn.context);
+      if (u) {
+        turn.usageEmitted = true;
+        yield { type: "usage", usage: u };
+      } else {
+        yield* emitStaleContextSeed(turn);
+      }
+    }
+  }
+
+  if (isCancelledError(turn.endError, signal)) {
+    const rawReason = turn.endError && turn.endError.message ? String(turn.endError.message) : "cancelled";
+    yield finishAborted(rawReason === "disposed" ? "ACP 会话已释放，请重试" : redact(rawReason));
+    return;
+  }
+  if (turn.endError instanceof SessionLoadError) {
+    yield finishError(turn.endError.userMessage("zh"), "PROVIDER");
+    return;
+  }
+  if (turn.endError) {
+    yield finishError(errorMessageOf(turn.endError, turn.host.command, turn.host.loginName || label), errorCodeOf(turn.endError));
+    return;
+  }
+  const upstream = turn.upstreamNotice || upstreamFailureNotice(turn.tailText);
+  if (upstream) {
+    yield finishError(upstreamFailureMessage(label, upstream, turn.attempts), "PROVIDER");
+    return;
+  }
+  yield finishStop();
+}
