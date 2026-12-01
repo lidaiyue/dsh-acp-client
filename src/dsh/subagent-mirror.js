@@ -195,6 +195,7 @@ export function startMirroredSubagent(options = {}) {
     const parentSession = (parentAgent && parentAgent.session) || options.parentSession || undefined;
     const name = trimmed(options.name) || "agent";
     const label = trimmed(options.label) || name;
+    const agentLabel = trimmed(options.agentLabel);
     const initialPrompt = trimmed(options.prompt) || label;
 
     const rawCwd = trimmed(options.cwd) || trimmed(parentSession && parentSession.header && parentSession.header.cwd);
@@ -318,6 +319,7 @@ export function startMirroredSubagent(options = {}) {
     let pendingThought = "";
     let pendingText = "";
     let emittedAssistantTextInTurn = "";
+    let turnHasActivity = false;
     let streamFlushTimer = null;
     const streamFlushIntervalMs = Number.isFinite(options.streamFlushIntervalMs)
       ? Math.max(0, Number(options.streamFlushIntervalMs))
@@ -351,6 +353,7 @@ export function startMirroredSubagent(options = {}) {
       pendingThought = "";
       pendingText = "";
       emittedAssistantTextInTurn = "";
+      turnHasActivity = false;
       clearStreamFlushTimer();
       const accepted = appendSafe(session, "turn/start", { turn });
       if (accepted === false) return;
@@ -372,6 +375,7 @@ export function startMirroredSubagent(options = {}) {
       pendingText = "";
       const msg = buildAssistantMessage(thought, text);
       if (!msg) return;
+      turnHasActivity = true;
       if (text !== "") emittedAssistantTextInTurn += text;
       appendSafe(session, "assistant/message", {
         turn,
@@ -433,6 +437,7 @@ export function startMirroredSubagent(options = {}) {
 
         let rec = toolCalls.get(callId);
         if (!rec) {
+          turnHasActivity = true;
           const ev = appendSafe(session, "tool/call", {
             turn,
             step,
@@ -480,6 +485,7 @@ export function startMirroredSubagent(options = {}) {
           pendingText = "";
           const msg = buildAssistantMessage(thought, shouldEmitText ? finalBody : "");
           if (msg) {
+            turnHasActivity = true;
             appendSafe(session, "assistant/message", {
               turn,
               step,
@@ -490,6 +496,19 @@ export function startMirroredSubagent(options = {}) {
         } else {
           pendingThought = "";
           pendingText = "";
+          if (!turnHasActivity && !failed && !cancelled) {
+            const providerNote = agentLabel !== "" ? `（${agentLabel}）` : "";
+            const note = `上游 ACP 服务端${providerNote}未推送该子智能体的执行过程与输出，结果已直接汇总至主对话。`;
+            const msg = buildAssistantMessage("", note);
+            if (msg) {
+              appendSafe(session, "assistant/message", {
+                turn,
+                step,
+                message: msg,
+                stream: buildAssistantStream(note)
+              }, { surfaceOp: "append" });
+            }
+          }
         }
 
         appendSafe(session, "step/end", { turn, step });

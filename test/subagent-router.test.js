@@ -241,3 +241,20 @@ test("SubagentMirror flush() persists without closing file and flushPending() av
   await handle.close();
   assert.equal(closed, true);
 });
+
+test("SubagentMirror writes explanatory fallback note when upstream emits zero child activity or output", async () => {
+  const { created, service } = createFakeSessions();
+  const handle = startMirroredSubagent({
+    sessions: service,
+    name: "agent-1",
+    label: "Package Reviewer",
+    agentLabel: "Antigravity",
+    prompt: "Review package.json"
+  });
+  handle.endTurn({ text: "" });
+  const assistantMsgs = created[0].events.filter((e) => e.type === "assistant/message");
+  assert.equal(assistantMsgs.length, 1);
+  assert.match(assistantMsgs[0].data.message.content[0].text, /Antigravity/);
+  assert.match(assistantMsgs[0].data.message.content[0].text, /主对话/);
+  await handle.close();
+});

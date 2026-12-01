@@ -322,6 +322,7 @@ export class TurnMachine {
       cwd: resolvedCwd,
       name,
       label,
+      agentLabel: this.label,
       prompt,
       acpSessionId
     });
