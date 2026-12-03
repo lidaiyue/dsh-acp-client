@@ -80,14 +80,25 @@ function metaOfPermission(params) {
 export function askedQuestions(params) {
   const meta = metaOfPermission(params);
   const qwen = questionsFrom(meta.qwenQuestions);
-  if (qwen.length > 0) return { questions: qwen, byIndex: true };
+  if (qwen.length > 0) return { questions: qwen, byIndex: true, protocol: "qwen" };
   const claude = questionsFrom(meta.questions);
-  if (claude.length > 0) return { questions: claude, byIndex: false };
+  if (claude.length > 0) return { questions: claude, byIndex: false, protocol: "claude" };
   if (Array.isArray(params && params.questions)) {
     const direct = questionsFrom(params.questions);
-    if (direct.length > 0) return { questions: direct, byIndex: false };
+    if (direct.length > 0) return { questions: direct, byIndex: false, protocol: "claude" };
   }
-  return { questions: [], byIndex: false };
+  const rawInput = isObject(params && params.toolCall && params.toolCall.rawInput)
+    ? params.toolCall.rawInput
+    : null;
+  if (rawInput && Array.isArray(rawInput.questions)) {
+    const cb = questionsFrom(rawInput.questions);
+    if (cb.length > 0) {
+      const isCodeBuddy = trimmed(meta["codebuddy.ai/toolName"]) === "AskUserQuestion"
+        || Object.keys(meta).some((k) => k.startsWith("codebuddy.ai"));
+      return { questions: cb, byIndex: false, protocol: isCodeBuddy ? "codebuddy" : "claude" };
+    }
+  }
+  return { questions: [], byIndex: false, protocol: "" };
 }
 
 export function questionKey(question, index) {
@@ -111,21 +122,24 @@ export function answerFromQuestions(view, answers) {
     }
   }
   if (Object.keys(record).length === 0) return { decision: "cancelled" };
-  if (view && view.byIndex) {
+  if (view && (view.byIndex || view.questionProtocol === "codebuddy" || view.questionProtocol === "codebuddy-ext")) {
     const options = Array.isArray(view.options) ? view.options : [];
     const submit = options.find((o) => o && o.kind === ALLOW_ONCE)
       || options.find((o) => o && o.kind === ALLOW_ALWAYS)
       || options.find((o) => o && o.kind !== REJECT_ONCE && o.kind !== REJECT_ALWAYS && o.kind !== "cancelled");
-    const optionId = submit && typeof submit.optionId === "string" ? submit.optionId : "";
+    const optionId = view.questionProtocol === "codebuddy-ext"
+      ? "submit"
+      : (submit && typeof submit.optionId === "string" ? submit.optionId : "");
     if (optionId === "") return { decision: "cancelled" };
-    const indexed = {};
+    const mapped = {};
     questions.forEach((q, idx) => {
       const k = questionKey(q, idx);
       const items = record[k];
       if (!items) return;
-      indexed[String(idx)] = Array.isArray(items) ? items.join(", ") : String(items);
+      const outKey = view.byIndex ? String(idx) : k;
+      mapped[outKey] = Array.isArray(items) ? items.join(", ") : String(items);
     });
-    return { optionId, answers: indexed };
+    return { optionId, answers: mapped };
   }
   return { optionId: JSON.stringify(record) };
 }
@@ -194,7 +208,8 @@ export function permissionView(params, fallbackToolCallId = "") {
     subject: subject || null,
     options,
     questions: asked.questions,
-    byIndex: asked.byIndex
+    byIndex: asked.byIndex,
+    questionProtocol: asked.protocol || ""
   };
 }
 
@@ -208,7 +223,8 @@ export function permissionEvent(id, view) {
     toolCallId: view.toolCallId,
     options: view.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
     questions: view.questions.map(normalizeQuestion).filter(Boolean),
-    byIndex: view.byIndex === true
+    byIndex: view.byIndex === true,
+    questionProtocol: trimmed(view.questionProtocol)
   };
 }
 
@@ -281,9 +297,16 @@ function numberOf(v) {
 }
 
 function choicesOf(prop) {
-  const raw = Array.isArray(prop.oneOf)
-    ? prop.oneOf
-    : (Array.isArray(prop.enum) ? prop.enum.map((value) => ({ const: value })) : null);
+  let raw = null;
+  if (Array.isArray(prop.oneOf)) raw = prop.oneOf;
+  else if (Array.isArray(prop.anyOf)) raw = prop.anyOf;
+  else if (Array.isArray(prop.enum)) {
+    const names = Array.isArray(prop.enumNames) ? prop.enumNames : null;
+    raw = prop.enum.map((value, idx) => ({
+      const: value,
+      ...(names && typeof names[idx] === "string" && names[idx].trim() !== "" ? { title: names[idx].trim() } : {})
+    }));
+  }
   if (!raw) return undefined;
   const options = [];
   for (const item of raw) {
@@ -348,6 +371,23 @@ function fieldOf(name, property, required) {
   return field;
 }
 
+const NUMBERED_FIELD_RE = /^([a-zA-Z_]+)(\d+)(_other)?$/;
+
+function orderedFieldNames(names) {
+  if (names.length < 2) return names;
+  let sharedPrefix = "";
+  const parsed = [];
+  for (const name of names) {
+    const m = NUMBERED_FIELD_RE.exec(name);
+    if (!m) return names;
+    if (sharedPrefix === "") sharedPrefix = m[1];
+    else if (sharedPrefix !== m[1]) return names;
+    parsed.push({ name, num: Number(m[2]), isOther: m[3] ? 1 : 0 });
+  }
+  parsed.sort((a, b) => (a.num - b.num) || (a.isOther - b.isOther));
+  return parsed.map((p) => p.name);
+}
+
 export function formOf(params) {
   if (!isObject(params)) throw new Error("elicitation params are missing");
   const mode = trimmed(params.mode);
@@ -359,8 +399,104 @@ export function formOf(params) {
   if (!props) throw new Error("requestedSchema has no properties");
   return {
     message: trimmed(params.message),
-    fields: Object.keys(props).map((name) => fieldOf(name, props[name], required.includes(name)))
+    fields: orderedFieldNames(Object.keys(props)).map((name) => fieldOf(name, props[name], required.includes(name)))
   };
+}
+
+/**
+ * Group form elicitation fields for DSH userQuestions UI.
+ *
+ * ACP agents (e.g. Antigravity `ask_question`) represent a choice question with
+ * optional free-text "Other" input as two sibling properties: `<base>` (enum /
+ * oneOf / anyOf) + `<base>_other` (optional string). Because DSH's userQuestions
+ * UI already renders an inline custom-text input on every choice question,
+ * pairing `<base>_other` onto `<base>` avoids showing a duplicate manual-input
+ * step and routes custom answers back into `<base>_other`.
+ */
+export function groupElicitationFields(form) {
+  const fields = Array.isArray(form && form.fields) ? form.fields : [];
+  const byName = new Map(fields.map((f) => [f.name, f]));
+  const pairedOtherByBase = new Map();
+  const consumed = new Set();
+  for (const field of fields) {
+    if (
+      (field.kind === "choice" || field.kind === "choices")
+      && Array.isArray(field.options) && field.options.length > 0
+    ) {
+      const candidate = byName.get(`${field.name}_other`);
+      if (candidate && candidate.kind === "text" && candidate.required !== true) {
+        pairedOtherByBase.set(field.name, candidate);
+        consumed.add(candidate.name);
+      }
+    }
+  }
+  const groups = [];
+  for (const field of fields) {
+    if (consumed.has(field.name)) continue;
+    groups.push({ field, otherField: pairedOtherByBase.get(field.name) });
+  }
+  return groups;
+}
+
+export function elicitationToUserQuestions(form) {
+  return groupElicitationFields(form).map(({ field }) => {
+    const item = { id: field.name, question: field.title || field.name };
+    if (field.description) item.detail = field.description;
+    if (field.kind === "choices") item.multiSelect = true;
+    if (field.kind === "boolean") {
+      item.options = [{ label: "true" }, { label: "false" }];
+    } else if (Array.isArray(field.options) && field.options.length > 0) {
+      item.options = field.options.map((opt) => ({
+        label: opt.label || opt.value,
+        ...(opt.description ? { description: opt.description } : {})
+      }));
+    }
+    return item;
+  });
+}
+
+export function elicitationValuesFromAnswers(form, answer) {
+  const byId = new Map();
+  const list = answer && Array.isArray(answer.answers) ? answer.answers : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+    const selected = Array.isArray(item.selected)
+      ? item.selected.map((v) => String(v).trim()).filter(Boolean)
+      : [];
+    const custom = trimmed(item.custom);
+    byId.set(item.id, { selected, custom });
+  }
+  const values = {};
+  for (const { field, otherField } of groupElicitationFields(form)) {
+    const entry = byId.get(field.name);
+    if (!entry) continue;
+    const toVal = (label) => {
+      const match = (field.options || []).find((opt) => opt.label === label || opt.value === label);
+      return match ? match.value : label;
+    };
+    if (otherField) {
+      if (entry.selected.length > 0) {
+        values[field.name] = field.kind === "choices"
+          ? entry.selected.map(toVal)
+          : toVal(entry.selected[0]);
+      }
+      if (entry.custom !== "") {
+        values[otherField.name] = entry.custom;
+      }
+      continue;
+    }
+    if (field.kind === "choices") {
+      const combined = entry.custom !== "" ? [...entry.selected, entry.custom] : entry.selected;
+      if (combined.length > 0) values[field.name] = combined.map(toVal);
+    } else if (field.kind === "choice" || field.kind === "boolean") {
+      const chosen = entry.selected.length > 0 ? entry.selected[0] : entry.custom;
+      if (chosen !== "") values[field.name] = toVal(chosen);
+    } else {
+      const chosen = entry.custom !== "" ? entry.custom : (entry.selected[0] || "");
+      if (chosen !== "") values[field.name] = chosen;
+    }
+  }
+  return values;
 }
 
 export function answerForm(form, reply) {

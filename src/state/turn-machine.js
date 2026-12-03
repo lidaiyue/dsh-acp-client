@@ -12,7 +12,17 @@
  */
 
 import { serviceOf, trimmed } from "../util.js";
-import { isCancelledError, kindOfOptionId, pickAllowOptionId, pickRejectOptionId, decisionNameForKind, answerFromQuestions, questionKey } from "../protocol/permission.js";
+import {
+  isCancelledError,
+  kindOfOptionId,
+  pickAllowOptionId,
+  pickRejectOptionId,
+  decisionNameForKind,
+  answerFromQuestions,
+  questionKey,
+  elicitationToUserQuestions,
+  elicitationValuesFromAnswers
+} from "../protocol/permission.js";
 import { WorkspaceError, explainAgentError } from "../protocol/runtime.js";
 import { SessionLoadError } from "../protocol/session-store.js";
 import { ToolCallStore, isToolReady } from "./tool-store.js";
@@ -173,40 +183,17 @@ export async function decisionFromApproval(ctx, agent, event, signal, toolName, 
   }
 }
 
-async function resolveElicitationViaUserQuestions(ctx, agent, event, signal) {
+export async function resolveElicitationViaUserQuestions(ctx, agent, event, signal) {
   if (signal && signal.aborted) return { decision: "cancelled" };
   const userQuestions = serviceOf(ctx, "userQuestions");
-  const fields = event && event.form && Array.isArray(event.form.fields) ? event.form.fields : [];
-  if (!agent || !userQuestions || typeof userQuestions.ask !== "function" || fields.length === 0) {
+  const form = event && event.form;
+  const questions = elicitationToUserQuestions(form);
+  if (!agent || !userQuestions || typeof userQuestions.ask !== "function" || questions.length === 0) {
     return { decision: "cancelled" };
   }
-  const questions = fields.map((field) => {
-    const item = { id: field.name, question: field.title || field.name };
-    if (field.description) item.detail = field.description;
-    if (field.kind === "choices") item.multiSelect = true;
-    if (field.kind === "boolean") {
-      item.options = [{ label: "true" }, { label: "false" }];
-    } else if (Array.isArray(field.options) && field.options.length > 0) {
-      item.options = field.options.map((opt) => ({
-        label: opt.label || opt.value,
-        ...(opt.description ? { description: opt.description } : {})
-      }));
-    }
-    return item;
-  });
   try {
     const answer = await userQuestions.ask({ agent, questions, signal });
-    const rawMap = answersMapFromUserQuestions(answer);
-    const values = {};
-    for (const field of fields) {
-      const picked = rawMap[field.name];
-      if (!picked || picked.length === 0) continue;
-      const toVal = (label) => {
-        const match = (field.options || []).find((opt) => opt.label === label || opt.value === label);
-        return match ? match.value : label;
-      };
-      values[field.name] = field.kind === "choices" ? picked.map(toVal) : toVal(picked[0]);
-    }
+    const values = elicitationValuesFromAnswers(form, answer);
     return { reply: JSON.stringify(values) };
   } catch {
     return { decision: "cancelled" };
@@ -247,6 +234,7 @@ export class TurnMachine {
     this.planSeq = 0;
     this.lastTodoSnapshot = "";
     this.permissionTasks = [];
+    this.pendingInteractions = new Map();
     this.weakSubagentTimers = new Map();
     this.weakSubagentGuardMs = Number.isFinite(weakSubagentGuardMs)
       ? Math.max(0, Number(weakSubagentGuardMs))
@@ -574,6 +562,42 @@ export class TurnMachine {
     }
   }
 
+  #createInteractionController(id) {
+    const key = String(id ?? "");
+    const controller = new AbortController();
+    const state = { controller, closedExternally: false };
+    const onTurnAbort = () => {
+      try { controller.abort(this.signal && this.signal.reason !== undefined ? this.signal.reason : "cancelled"); } catch {}
+    };
+    if (this.signal !== undefined) {
+      if (this.signal.aborted) onTurnAbort();
+      else this.signal.addEventListener("abort", onTurnAbort, { once: true });
+    }
+    if (key !== "") this.pendingInteractions.set(key, state);
+    const dispose = () => {
+      if (this.signal !== undefined) this.signal.removeEventListener("abort", onTurnAbort);
+      if (key !== "" && this.pendingInteractions.get(key) === state) this.pendingInteractions.delete(key);
+    };
+    return { state, signal: controller.signal, dispose };
+  }
+
+  #closeInteraction(id, reason = "cancelled") {
+    const key = String(id ?? "");
+    const state = this.pendingInteractions.get(key);
+    if (!state) return;
+    this.pendingInteractions.delete(key);
+    state.closedExternally = true;
+    try { state.controller.abort(reason); } catch {}
+  }
+
+  #closeAllInteractions(reason = "cancelled") {
+    for (const [key, state] of [...this.pendingInteractions.entries()]) {
+      this.pendingInteractions.delete(key);
+      state.closedExternally = true;
+      try { state.controller.abort(reason); } catch {}
+    }
+  }
+
   #resolvePermission(event) {
     const owner = this.subagentRouter.resolveOwner(event, this.rootAcpSessionId);
     const toolStore = owner.kind === "child" ? owner.node.tools : this.rootTools;
@@ -583,43 +607,55 @@ export class TurnMachine {
       ? (owner.node.label || owner.node.name)
       : this.subagentRouter.labelForSession(event && event.sessionId, this.rootAcpSessionId);
 
+    const { state, signal, dispose } = this.#createInteractionController(event && event.id);
     const task = (async () => {
-      let result = this.signal && this.signal.aborted
-        ? "cancelled"
-        : await decisionFromApproval(this.ctx, this.agent, event, this.signal, mappedName, subLabel);
-      if (result && typeof result === "object" && result.answers && typeof result.answers === "object") {
-        const built = answerFromQuestions(event, result.answers);
-        if (built && built.optionId) result = { ...built, answers: built.answers || result.answers };
-      }
-      const payload = result && typeof result === "object"
-        ? {
-            id: event.id,
-            ...(trimmed(result.optionId) !== "" ? { optionId: trimmed(result.optionId) } : {}),
-            ...(trimmed(result.decision) !== "" ? { decision: trimmed(result.decision) } : {}),
-            ...(result.answers && typeof result.answers === "object" ? { answers: result.answers } : {}),
-            ...(typeof result.reply === "string" ? { reply: result.reply } : {})
-          }
-        : { id: event.id, decision: result };
       try {
-        await this.host.resolvePermission(payload);
-      } catch {
-        try { await this.host.resolvePermission({ id: event.id, decision: "cancelled" }); } catch {}
+        let result = signal.aborted
+          ? "cancelled"
+          : await decisionFromApproval(this.ctx, this.agent, event, signal, mappedName, subLabel);
+        if (state.closedExternally) return;
+        if (result && typeof result === "object" && result.answers && typeof result.answers === "object") {
+          const built = answerFromQuestions(event, result.answers);
+          if (built && built.optionId) result = { ...built, answers: built.answers || result.answers };
+        }
+        const payload = result && typeof result === "object"
+          ? {
+              id: event.id,
+              ...(trimmed(result.optionId) !== "" ? { optionId: trimmed(result.optionId) } : {}),
+              ...(trimmed(result.decision) !== "" ? { decision: trimmed(result.decision) } : {}),
+              ...(result.answers && typeof result.answers === "object" ? { answers: result.answers } : {}),
+              ...(typeof result.reply === "string" ? { reply: result.reply } : {})
+            }
+          : { id: event.id, decision: result };
+        try {
+          await this.host.resolvePermission(payload);
+        } catch {
+          try { await this.host.resolvePermission({ id: event.id, decision: "cancelled" }); } catch {}
+        }
+      } finally {
+        dispose();
       }
     })();
     this.permissionTasks.push(task);
   }
 
   #resolveElicitation(event) {
+    const { state, signal, dispose } = this.#createInteractionController(event && event.id);
     const task = (async () => {
-      const result = await resolveElicitationViaUserQuestions(this.ctx, this.agent, event, this.signal);
       try {
-        await this.host.resolveElicitation({
-          id: event.id,
-          reply: result.reply,
-          decision: result.decision
-        });
-      } catch {
-        try { await this.host.resolveElicitation({ id: event.id, decision: "cancelled" }); } catch {}
+        const result = await resolveElicitationViaUserQuestions(this.ctx, this.agent, event, signal);
+        if (state.closedExternally) return;
+        try {
+          await this.host.resolveElicitation({
+            id: event.id,
+            reply: result.reply,
+            decision: result.decision
+          });
+        } catch {
+          try { await this.host.resolveElicitation({ id: event.id, decision: "cancelled" }); } catch {}
+        }
+      } finally {
+        dispose();
       }
     })();
     this.permissionTasks.push(task);
@@ -632,6 +668,7 @@ export class TurnMachine {
       this.subagentRouter.setRootSessionId(this.rootAcpSessionId);
     }
 
+    if (event.type === "interaction_closed") { this.#closeInteraction(event.id, event.reason); return; }
     if (event.type === "permission") { this.#resolvePermission(event); return; }
     if (event.type === "elicitation") { this.#resolveElicitation(event); return; }
     if (event.type === "terminal") {
@@ -1012,6 +1049,7 @@ export class TurnMachine {
     if (cancelled) this.heldText = "";
     else this.#releaseHeldText();
     const failed = Boolean(this.endError && !cancelled);
+    if (cancelled || failed) this.#closeAllInteractions(cancelled ? "cancelled" : "failed");
 
     this.rootTools.finalizeAll({ cancelled, failed });
     for (const track of this.rootTools.values()) {

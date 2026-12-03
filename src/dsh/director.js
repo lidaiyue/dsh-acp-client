@@ -50,10 +50,15 @@ export class AcpDirector {
       ? agentCfg.mcpServers
       : (Array.isArray(this.config.mcpServers) ? this.config.mcpServers : undefined);
     const debugTrace = agentCfg.debugTrace === true || this.config.debugTrace === true;
+    const rawTimeout = agentCfg.permissionTimeoutMs !== undefined
+      ? agentCfg.permissionTimeoutMs
+      : this.config.permissionTimeoutMs;
+    const permissionTimeoutMs = Number.isFinite(rawTimeout) ? Math.max(0, Number(rawTimeout)) : undefined;
     return {
       ...base,
       ...(mcpServers ? { mcpServers } : {}),
-      ...(debugTrace ? { debugTrace: true } : {})
+      ...(debugTrace ? { debugTrace: true } : {}),
+      ...(permissionTimeoutMs !== undefined ? { permissionTimeoutMs } : {})
     };
   }
 

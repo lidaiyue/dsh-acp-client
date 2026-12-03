@@ -264,7 +264,8 @@ test("CodeBuddy initialize advertises terminalOutput capabilities and terminal_u
   const cbInit = initializeParams("codebuddy");
   assert.deepEqual(cbInit.clientCapabilities._meta["codebuddy.ai"], {
     terminalOutput: true,
-    terminalOutputChunk: true
+    terminalOutputChunk: true,
+    question: true
   });
   assert.equal(initializeParams("grok").clientCapabilities._meta, undefined);
 

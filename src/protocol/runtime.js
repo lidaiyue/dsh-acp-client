@@ -36,9 +36,11 @@ import {
   cancelledOutcome,
   formOf,
   isCancelledError,
+  normalizeQuestion,
   optionForDecision,
   permissionEvent,
   permissionView,
+  pickAllowOptionId,
   selectedOutcome
 } from "./permission.js";
 import { REPLAY_GRACE_MS, SessionLoadError, isReplayConversationUpdate } from "./session-store.js";
@@ -55,7 +57,7 @@ import { acpPromptHasContent, asAcpPromptInput, promptPreview } from "../dsh/pro
 export const CLIENT_INFO = Object.freeze({ name: "dsh-acp-client", version: "0.4.0" });
 export const DEFAULT_COMMAND = "codebuddy";
 export const DEFAULT_ARGS = Object.freeze(["--acp"]);
-export const DEFAULT_PERMISSION_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_PERMISSION_TIMEOUT_MS = 0;
 
 const MAX_WRITE_BUFFER = 16 * 1024 * 1024;
 const INIT_TIMEOUT_MS = 20_000;
@@ -164,7 +166,8 @@ export function initializeParams(agentId = "") {
     clientCapabilities._meta = {
       "codebuddy.ai": {
         terminalOutput: true,
-        terminalOutputChunk: true
+        terminalOutputChunk: true,
+        question: true
       }
     };
   }
@@ -396,6 +399,47 @@ export class AcpSessionRuntime {
       const prev = this.permissionOutcomes.get(key);
       if (prev !== undefined) return { ...prev, late: true };
       throw new WorkspaceError("permission-missing", "no pending permission request");
+    }
+    if (entry.view && entry.view.questionProtocol === "codebuddy-ext") {
+      const isCancel = decision === "cancel" || decision === "cancelled" || !isObject(answers) || Object.keys(answers).length === 0;
+      if (isCancel) {
+        entry.settle({ outcome: "cancelled" });
+        return { outcome: "cancelled" };
+      }
+      entry.settle({ outcome: "submitted", answers });
+      return { outcome: "submitted", answers };
+    }
+    if (entry.view && entry.view.questionProtocol === "codebuddy") {
+      const cbSessionId = entry.view.sessionId || this.sessionId || "";
+      const cbToolCallId = entry.view.toolCallId || "";
+      const isCancel = decision === "cancel" || decision === "cancelled";
+      if (cbSessionId !== "" && cbToolCallId !== "") {
+        const params = isCancel
+          ? { sessionId: cbSessionId, toolCallId: cbToolCallId, decision: "deny" }
+          : {
+              sessionId: cbSessionId,
+              toolCallId: cbToolCallId,
+              decision: "allow",
+              ...(isObject(answers) ? { answers } : {})
+            };
+        try {
+          await this.#request("_codebuddy.ai/resolveInterruption", params, 5_000);
+        } catch {}
+      }
+      if (isCancel) {
+        entry.settle(cancelledOutcome());
+        return { outcome: "cancelled" };
+      }
+      const chosen = optionForDecision(entry.view.options, decision, optionId)
+        || pickAllowOptionId(entry.view.options);
+      if (chosen === undefined) {
+        entry.settle(cancelledOutcome());
+        return { outcome: "cancelled" };
+      }
+      const result = selectedOutcome(chosen);
+      if (isObject(answers)) result.answers = answers;
+      entry.settle(result);
+      return { outcome: "selected", optionId: chosen, answers: result.answers };
     }
     if (decision === "cancel" || decision === "cancelled") {
       entry.settle(cancelledOutcome());
@@ -1040,9 +1084,9 @@ export class AcpSessionRuntime {
       this._inflightPromptId = null;
       this._v2TurnActive = false;
       if (this._v2Idle === v2Idle) this._v2Idle = undefined;
+      this.#rejectPermissions();
       this._updateHandler = null;
       this._onPermission = undefined;
-      this.#rejectPermissions();
       if (signal !== undefined) signal.removeEventListener("abort", onAbort);
     }
   }
@@ -1192,6 +1236,10 @@ export class AcpSessionRuntime {
       this.#onPermissionRequest(message.id, message.params || {});
       return;
     }
+    if (method === "_codebuddy.ai/question" && Object.hasOwn(message, "id")) {
+      this.#onCodeBuddyQuestionRequest(message.id, message.params || {});
+      return;
+    }
     if (method === "elicitation/create" && Object.hasOwn(message, "id")) {
       this.#onElicitationRequest(message.id, message.params || {});
       return;
@@ -1212,7 +1260,7 @@ export class AcpSessionRuntime {
       view,
       rpcId,
       timer: undefined,
-      settle: (result) => {
+      settle: (result, reason = "resolved") => {
         if (!this.permissions.has(id)) return;
         this.permissions.delete(id);
         if (entry.timer !== undefined) clearTimeout(entry.timer);
@@ -1226,10 +1274,63 @@ export class AcpSessionRuntime {
           this.permissionOutcomes.delete(oldest);
         }
         try { this.#respond(rpcId, result); } catch {}
+        if (reason !== "resolved" && typeof this._onPermission === "function") {
+          try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
+        }
       }
     };
     if (this.permissionTimeoutMs > 0) {
-      entry.timer = setTimeout(() => { try { entry.settle(cancelledOutcome()); } catch {} }, this.permissionTimeoutMs);
+      entry.timer = setTimeout(() => { try { entry.settle(cancelledOutcome(), "timeout"); } catch {} }, this.permissionTimeoutMs);
+      if (typeof entry.timer.unref === "function") entry.timer.unref();
+    }
+    this.permissions.set(id, entry);
+    if (typeof this._onPermission === "function") {
+      this._onPermission(permissionEvent(id, view));
+    }
+  }
+
+  #onCodeBuddyQuestionRequest(rpcId, params) {
+    const raw = isObject(params) ? params : {};
+    const schema = isObject(raw.schema) ? raw.schema : {};
+    const list = Array.isArray(schema.questions) ? schema.questions : [];
+    const questions = list.map(normalizeQuestion).filter(Boolean);
+    if (questions.length === 0) {
+      try { this.#respond(rpcId, { outcome: "cancelled" }); } catch {}
+      return;
+    }
+    const view = {
+      sessionId: trimmed(raw.sessionId),
+      title: "AskUserQuestion",
+      description: "",
+      toolCallId: trimmed(raw.toolCallId) || String(rpcId),
+      toolCall: null,
+      subject: null,
+      options: [],
+      questions,
+      byIndex: false,
+      questionProtocol: "codebuddy-ext"
+    };
+    const id = `${this.connectionId}:perm:${String(rpcId)}`;
+    const entry = {
+      view,
+      rpcId,
+      timer: undefined,
+      settle: (result, reason = "resolved") => {
+        if (!this.permissions.has(id)) return;
+        this.permissions.delete(id);
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        const wire = result && typeof result === "object" && typeof result.outcome === "string"
+          ? result
+          : { outcome: "cancelled" };
+        this.permissionOutcomes.set(id, { outcome: wire.outcome });
+        try { this.#respond(rpcId, wire); } catch {}
+        if (reason !== "resolved" && typeof this._onPermission === "function") {
+          try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
+        }
+      }
+    };
+    if (this.permissionTimeoutMs > 0) {
+      entry.timer = setTimeout(() => { try { entry.settle({ outcome: "cancelled" }, "timeout"); } catch {} }, this.permissionTimeoutMs);
       if (typeof entry.timer.unref === "function") entry.timer.unref();
     }
     this.permissions.set(id, entry);
@@ -1255,15 +1356,18 @@ export class AcpSessionRuntime {
       form,
       rpcId,
       timer: undefined,
-      settle: (result) => {
+      settle: (result, reason = "resolved") => {
         if (!this.elicitations.has(id)) return;
         this.elicitations.delete(id);
         if (entry.timer !== undefined) clearTimeout(entry.timer);
         try { this.#respond(rpcId, result); } catch {}
+        if (reason !== "resolved" && typeof this._onPermission === "function") {
+          try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
+        }
       }
     };
     if (this.permissionTimeoutMs > 0) {
-      entry.timer = setTimeout(() => { try { entry.settle({ action: "cancel" }); } catch {} }, this.permissionTimeoutMs);
+      entry.timer = setTimeout(() => { try { entry.settle({ action: "cancel" }, "timeout"); } catch {} }, this.permissionTimeoutMs);
       if (typeof entry.timer.unref === "function") entry.timer.unref();
     }
     this.elicitations.set(id, entry);
@@ -1281,14 +1385,14 @@ export class AcpSessionRuntime {
   #onCancelRequest(params) {
     const reqId = params && Object.hasOwn(params, "requestId") ? params.requestId : undefined;
     if (reqId === undefined || reqId === null) return;
-    for (const entry of this.permissions.values()) {
+    for (const entry of [...this.permissions.values()]) {
       if (entry.rpcId === reqId || String(entry.rpcId) === String(reqId)) {
-        try { entry.settle(cancelledOutcome()); } catch {}
+        try { entry.settle(cancelledOutcome(), "cancelled"); } catch {}
       }
     }
-    for (const entry of this.elicitations.values()) {
+    for (const entry of [...this.elicitations.values()]) {
       if (entry.rpcId === reqId || String(entry.rpcId) === String(reqId)) {
-        try { entry.settle({ action: "cancel" }); } catch {}
+        try { entry.settle({ action: "cancel" }, "cancelled"); } catch {}
       }
     }
   }
@@ -1323,12 +1427,12 @@ export class AcpSessionRuntime {
   }
 
   #rejectPermissions() {
-    for (const entry of this.permissions.values()) {
-      try { entry.settle(cancelledOutcome()); } catch {}
+    for (const entry of [...this.permissions.values()]) {
+      try { entry.settle(cancelledOutcome(), "cancelled"); } catch {}
     }
     this.permissions.clear();
-    for (const entry of this.elicitations.values()) {
-      try { entry.settle({ action: "cancel" }); } catch {}
+    for (const entry of [...this.elicitations.values()]) {
+      try { entry.settle({ action: "cancel" }, "cancelled"); } catch {}
     }
     this.elicitations.clear();
   }
