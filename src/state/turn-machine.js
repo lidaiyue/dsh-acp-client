@@ -35,20 +35,25 @@ import {
   subagentPrompt
 } from "../dsh/tool-mapper.js";
 import { startMirroredSubagent } from "../dsh/subagent-mirror.js";
+import { attachBackgroundJobs, ensureAcpJobController } from "../dsh/background-jobs.js";
 import { createFileLinkNormalizer } from "../dsh/file-links.js";
 import { combineUsage, usageWithOccupancy } from "../dsh/usage.js";
 import {
+  CONTINUATION_RETRY_PROMPT,
   MAX_NOTICE_CHARS,
-  startsWithNoticeHeader,
-  startsWithNoticeMarker,
+  NO_WORKSPACE_MESSAGE,
+  isRetryableUpstreamNotice,
+  startsWithNoticeStart,
+  upstreamFailureFromError,
   upstreamFailureMessage,
   upstreamFailureNotice
 } from "../dsh/prompt.js";
-import { NO_WORKSPACE_MESSAGE } from "../dsh/prompt.js";
 import { redact } from "../util.js";
 
 const TAIL_TEXT_CAP = MAX_NOTICE_CHARS * 2;
-const MAX_PROMPT_ATTEMPTS = 2;
+const MAX_PROMPT_ATTEMPTS = 3;
+const DEFAULT_RETRY_BACKOFF_MS = 800;
+const MAX_LEADING_WHITESPACE_HOLD = 64;
 /** Tiny micro-batching window only for concurrent sibling root tool calls. */
 const SIBLING_TOOL_COALESCE_MS = 30;
 /** Conditional guard ONLY for split-frame weak-titled subagent tool calls (0ms when title/input is rich). */
@@ -227,7 +232,7 @@ export function errorCodeOf(err) {
 }
 
 export class TurnMachine {
-  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, prompt, cwd, model, reasoningEffort }) {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, retryBackoffMs, maxPromptAttempts, prompt, cwd, model, reasoningEffort }) {
     this.host = host;
     this.sessionId = sessionId;
     this.agent = agent;
@@ -274,15 +279,25 @@ export class TurnMachine {
 
     this.tailText = "";
     this.heldText = "";
+    this.hasEmittedText = false;
     this.attempts = 0;
+    this.maxPromptAttempts = Number.isFinite(maxPromptAttempts)
+      ? Math.max(1, Math.floor(Number(maxPromptAttempts)))
+      : MAX_PROMPT_ATTEMPTS;
+    this.retryBackoffMs = Number.isFinite(retryBackoffMs)
+      ? Math.max(0, Number(retryBackoffMs))
+      : DEFAULT_RETRY_BACKOFF_MS;
+    this._retryTimer = undefined;
     this.upstreamNotice = undefined;
 
     this.settled = false;
     this.endError = undefined;
     this.usage = undefined;
+    this.usageSingleRequest = false;
     this.context = undefined;
     this.stepUsages = [];
     this.stepUsagesEmitted = 0;
+    this.unbilledDecodeMs = 0;
     this.seedAttempted = false;
     this.usageEmitted = false;
     this.wake = undefined;
@@ -295,6 +310,16 @@ export class TurnMachine {
       model,
       reasoningEffort
     };
+
+    const ownerId = agent && agent.id !== undefined && agent.id !== null
+      ? String(agent.id)
+      : String(sessionId || "");
+    ensureAcpJobController(agent);
+    this.backgroundJobs = attachBackgroundJobs(host, {
+      jobs: serviceOf(agent && agent.ctx, "jobs") || serviceOf(ctx, "jobs"),
+      owner: ownerId,
+      logger: (ctx && ctx.logger) || (agent && agent.ctx && agent.ctx.logger)
+    });
 
     this._onAbort = () => this.abort("cancelled");
     if (signal !== undefined) {
@@ -328,12 +353,19 @@ export class TurnMachine {
     });
   }
 
-  #startPrompt() {
+  #startPrompt(input = this.promptInput) {
     this.attempts += 1;
-    this.promptPromise = this.host.prompt(this.promptInput, this.promptCwd, this.promptHooks).then(
+    this.promptPromise = this.host.prompt(input, this.promptCwd, this.promptHooks).then(
       () => this.#finish(undefined),
       (err) => this.#finish(err)
     );
+  }
+
+  #clearRetryTimer() {
+    if (this._retryTimer !== undefined) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = undefined;
+    }
   }
 
   #bump() {
@@ -358,6 +390,18 @@ export class TurnMachine {
 
   #holdMaybeNotice(text) {
     if (this.heldText !== "") {
+      if (/^\s+$/.test(this.heldText)) {
+        if (/^\s+$/.test(text) && this.heldText.length + text.length <= MAX_LEADING_WHITESPACE_HOLD) {
+          this.heldText += text;
+          return true;
+        }
+        if (startsWithNoticeStart(text) && this.heldText.length + text.length <= MAX_NOTICE_CHARS) {
+          this.heldText += text;
+          return true;
+        }
+        this.#releaseHeldText();
+        return false;
+      }
       if (this.heldText.length + text.length > MAX_NOTICE_CHARS) {
         this.#releaseHeldText();
         return false;
@@ -365,7 +409,11 @@ export class TurnMachine {
       this.heldText += text;
       return true;
     }
-    if (!startsWithNoticeMarker(text) && !startsWithNoticeHeader(text)) return false;
+    if (/^\s+$/.test(text) && this.tailText.trim() === "" && text.length <= MAX_LEADING_WHITESPACE_HOLD) {
+      this.heldText = text;
+      return true;
+    }
+    if (!startsWithNoticeStart(text)) return false;
     this.heldText = text;
     return true;
   }
@@ -374,25 +422,70 @@ export class TurnMachine {
     if (this.heldText === "") return;
     const text = this.heldText;
     this.heldText = "";
+    this.hasEmittedText = true;
     this.#enqueueItem({ type: "text", text });
   }
 
-  #retryOrReleaseHeldText() {
-    if (this.heldText === "") return false;
-    const notice = upstreamFailureNotice(this.heldText);
-    if (notice === undefined) {
+  #extractUpstreamNotice(err) {
+    if (this.heldText !== "") {
+      const heldNotice = upstreamFailureNotice(this.heldText);
+      if (heldNotice !== undefined) {
+        this.heldText = "";
+        return heldNotice;
+      }
       this.#releaseHeldText();
-      return false;
+    }
+    if (err === undefined && this.tailText !== "") {
+      const tailNotice = upstreamFailureNotice(this.tailText);
+      if (tailNotice !== undefined) return tailNotice;
+    }
+    if (
+      err !== undefined
+      && !(err instanceof WorkspaceError)
+      && !(err instanceof SessionLoadError)
+      && err.code !== "exited"
+      && !isCancelledError(err, this.signal)
+    ) {
+      return upstreamFailureFromError(err);
+    }
+    return undefined;
+  }
+
+  #scheduleUpstreamRetry(notice) {
+    if (!isRetryableUpstreamNotice(notice)) return false;
+    if (this.attempts >= this.maxPromptAttempts) return false;
+    if (this.signal && this.signal.aborted) return false;
+    if (this.host && this.host.exited === true) return false;
+
+    const shouldContinue = this.rootTools.size > 0 || this.hasEmittedText;
+    if (this.rootTools.size > 0) {
+      this.rootTools.finalizeAll({ cancelled: false, failed: true });
     }
     this.heldText = "";
-    if (this.rootTools.size > 0 || this.attempts >= MAX_PROMPT_ATTEMPTS || (this.signal && this.signal.aborted)) {
-      this.upstreamNotice = notice;
-      return false;
-    }
     this.tailText = "";
+
     const detail = [notice.status, notice.reason].filter(Boolean).join(" ");
-    this.#enqueueItem({ type: "thought", text: `上游请求失败（${detail}），正在自动重试…\n` });
-    this.#startPrompt();
+    const retryIndex = this.attempts;
+    const maxRetries = Math.max(1, this.maxPromptAttempts - 1);
+    const action = shouldContinue ? "正在自动续接重试" : "正在自动重试";
+    this.#enqueueItem({
+      type: "thought",
+      text: `上游请求失败（${detail}），${action}（${retryIndex}/${maxRetries}）…\n`
+    });
+
+    const nextPrompt = shouldContinue ? CONTINUATION_RETRY_PROMPT : this.promptInput;
+    const delayMs = this.retryBackoffMs > 0 ? this.retryBackoffMs * this.attempts : 0;
+    if (delayMs === 0) {
+      this.#startPrompt(nextPrompt);
+      return true;
+    }
+    this.#clearRetryTimer();
+    this._retryTimer = setTimeout(() => {
+      this._retryTimer = undefined;
+      if (this.settled || (this.signal && this.signal.aborted)) return;
+      this.#startPrompt(nextPrompt);
+    }, delayMs);
+    if (typeof this._retryTimer.unref === "function") this._retryTimer.unref();
     return true;
   }
 
@@ -552,7 +645,13 @@ export class TurnMachine {
       }
       return;
     }
-    if (event.type === "usage") { if (event.usage) this.usage = event.usage; return; }
+    if (event.type === "usage") {
+      if (event.usage) {
+        this.usage = event.usage;
+        this.usageSingleRequest = event.singleRequest === true;
+      }
+      return;
+    }
     if (event.type === "step_usage") { if (event.usage) this.stepUsages.push(event.usage); return; }
     if (event.type === "context") {
       const used = typeof event.used === "number" && Number.isFinite(event.used) && event.used >= 0 ? Math.round(event.used) : undefined;
@@ -610,9 +709,12 @@ export class TurnMachine {
       if (event.type === "text") {
         this.#noteTailText(text);
         if (this.#holdMaybeNotice(text)) return;
+        this.#releaseHeldText();
+        this.hasEmittedText = true;
+        this.#enqueueItem({ type: "text", text });
+        return;
       }
-      this.#releaseHeldText();
-      this.#enqueueItem({ type: event.type, text });
+      this.#enqueueItem({ type: "thought", text });
       return;
     }
 
@@ -893,10 +995,22 @@ export class TurnMachine {
   }
 
   #finish(err) {
+    if (this.settled) return;
+    const incomingCancelled = isCancelledError(err ?? this.endError, this.signal);
+    if (!incomingCancelled && this.endError === undefined) {
+      const notice = this.#extractUpstreamNotice(err);
+      if (notice !== undefined) {
+        if (this.#scheduleUpstreamRetry(notice)) return;
+        this.upstreamNotice = notice;
+        if (err !== undefined) err = undefined;
+      }
+    }
     if (err !== undefined && this.endError === undefined) this.endError = err;
-    if (this.endError === undefined && this.#retryOrReleaseHeldText()) return;
     this.#clearAllWeakSubagentTimers();
+    this.#clearRetryTimer();
     const cancelled = isCancelledError(this.endError, this.signal);
+    if (cancelled) this.heldText = "";
+    else this.#releaseHeldText();
     const failed = Boolean(this.endError && !cancelled);
 
     this.rootTools.finalizeAll({ cancelled, failed });
@@ -908,6 +1022,7 @@ export class TurnMachine {
   }
 
   abort(reason = "cancelled") {
+    this.#clearRetryTimer();
     if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
     if (this.endError === undefined) {
       this.endError = Object.assign(new Error(reason), { code: "cancelled" });
@@ -947,6 +1062,7 @@ export class TurnMachine {
   }
 
   async cleanup() {
+    this.#clearRetryTimer();
     this.#clearAllWeakSubagentTimers();
     if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
     if (this.permissionTasks.length > 0) await Promise.allSettled(this.permissionTasks);
@@ -999,18 +1115,48 @@ function* emitStaleContextSeed(turn) {
   return true;
 }
 
-function* emitHandoffUsage(turn) {
+function stepDecodeWindowMs(state) {
+  if (!state || state.firstTokenAt === undefined) return 0;
+  return Math.max(1, Date.now() - state.firstTokenAt);
+}
+
+function* emitTurnUsage(turn, stepDecodeMs = 0) {
+  if (turn.usageEmitted || turn.stepUsagesEmitted > 0) return false;
+  const decodeShare = !turn.usageSingleRequest && turn.unbilledDecodeMs > 0 && stepDecodeMs > 0
+    ? stepDecodeMs / (turn.unbilledDecodeMs + stepDecodeMs)
+    : undefined;
+  const u = usageWithOccupancy(turn.usage, turn.context, {
+    singleRequest: turn.usageSingleRequest,
+    decodeShare
+  });
+  if (!u) return false;
+  turn.usageEmitted = true;
+  yield { type: "usage", usage: u };
+  return true;
+}
+
+function* emitHandoffUsage(turn, state) {
   if (turn.usageEmitted) return;
   if (yield* emitStepUsage(turn)) return;
-  if (turn.stepUsagesEmitted === 0 && turn.usage && turn.settled && turn.streamQueue.length === 0) {
-    const u = usageWithOccupancy(turn.usage, turn.context);
-    if (u) {
-      turn.usageEmitted = true;
-      yield { type: "usage", usage: u };
-      return;
-    }
+  const stepDecodeMs = stepDecodeWindowMs(state);
+  const closing = turn.settled && turn.streamQueue.length === 0;
+  if (closing) {
+    if (yield* emitTurnUsage(turn, stepDecodeMs)) return;
+    if (turn.stepUsagesEmitted === 0 && (yield* emitStaleContextSeed(turn))) return;
+    return;
   }
-  if (turn.stepUsagesEmitted === 0) yield* emitStaleContextSeed(turn);
+  // Do not emit synthetic { inputTokens: 0, outputTokens: 0 } placeholders on
+  // intermediate steps: last-wins contextPressure would drop the context ring
+  // to 0% mid-turn, and aborted/failed turns would dilute session tok/s with
+  // zero-token decode windows. Instead, record this step's decode window so
+  // turn-rollup providers (Agy/Codex/Claude) scale final outputTokens accurately.
+  if (stepDecodeMs > 0) {
+    turn.unbilledDecodeMs += stepDecodeMs;
+  }
+}
+
+function noteFirstToken(state) {
+  if (state.firstTokenAt === undefined) state.firstTokenAt = Date.now();
 }
 
 function* closeBlock(state, which) {
@@ -1022,6 +1168,7 @@ function* closeBlock(state, which) {
     const tail = state.text.normalizer ? state.text.normalizer.flush() : "";
     if (tail !== "") {
       state.text.text += tail;
+      noteFirstToken(state);
       yield { type: "text-delta", index: state.text.index, text: tail };
     }
     yield { type: "block-end", index: state.text.index, block: { type: "text", text: state.text.text } };
@@ -1039,12 +1186,13 @@ function* emitPlainText(state, text) {
   const normalized = state.text.normalizer.push(text);
   if (normalized !== "") {
     state.text.text += normalized;
+    noteFirstToken(state);
     yield { type: "text-delta", index: state.text.index, text: normalized };
   }
 }
 
 export async function* drainTurnStep(turn, signal, label) {
-  const state = { nextIndex: 0, text: undefined, thought: undefined };
+  const state = { nextIndex: 0, text: undefined, thought: undefined, firstTokenAt: undefined };
   let emittedTools = 0;
   let emittedTodoWrite = false;
 
@@ -1058,7 +1206,7 @@ export async function* drainTurnStep(turn, signal, label) {
         yield* closeBlock(state, "all");
         if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
         if (turn.streamQueue.length > 0) continue;
-        yield* emitHandoffUsage(turn);
+        yield* emitHandoffUsage(turn, state);
         yield finishToolCalls();
         return;
       }
@@ -1070,7 +1218,7 @@ export async function* drainTurnStep(turn, signal, label) {
     const next = turn.streamQueue[0];
     if (emittedTools > 0 && next.type !== "tool") {
       yield* closeBlock(state, "all");
-      yield* emitHandoffUsage(turn);
+      yield* emitHandoffUsage(turn, state);
       yield finishToolCalls();
       return;
     }
@@ -1078,7 +1226,7 @@ export async function* drainTurnStep(turn, signal, label) {
       const peek = turn.rootTools.get(next.callId);
       if (peek && !peek.emitted && detectOfficialName(peek.entry) === "todo_write") {
         yield* closeBlock(state, "all");
-        yield* emitHandoffUsage(turn);
+        yield* emitHandoffUsage(turn, state);
         yield finishToolCalls();
         return;
       }
@@ -1093,6 +1241,7 @@ export async function* drainTurnStep(turn, signal, label) {
         yield { type: "block-start", index: state.thought.index, blockType: "reasoning" };
       }
       state.thought.text += next.text;
+      if (next.text !== "") noteFirstToken(state);
       yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
       continue;
     }
@@ -1112,6 +1261,7 @@ export async function* drainTurnStep(turn, signal, label) {
       emittedTools += 1;
       if (mapped.name === "todo_write") emittedTodoWrite = true;
       yield { type: "block-start", index, blockType: "tool-call" };
+      noteFirstToken(state);
       yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
       yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
     }
@@ -1126,14 +1276,8 @@ export async function* drainTurnStep(turn, signal, label) {
 
   if (!turn.usageEmitted) {
     const stepEmitted = yield* emitStepUsage(turn);
-    if (!stepEmitted && turn.stepUsagesEmitted === 0) {
-      const u = usageWithOccupancy(turn.usage, turn.context);
-      if (u) {
-        turn.usageEmitted = true;
-        yield { type: "usage", usage: u };
-      } else {
-        yield* emitStaleContextSeed(turn);
-      }
+    if (!stepEmitted && !(yield* emitTurnUsage(turn, stepDecodeWindowMs(state))) && turn.stepUsagesEmitted === 0) {
+      yield* emitStaleContextSeed(turn);
     }
   }
 

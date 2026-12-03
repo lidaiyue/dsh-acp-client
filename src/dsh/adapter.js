@@ -165,6 +165,8 @@ export async function* streamTurn(options, deps = {}) {
       signal,
       registry,
       subagentRouter,
+      ...(Number.isFinite(config.retryBackoffMs) ? { retryBackoffMs: config.retryBackoffMs } : {}),
+      ...(Number.isFinite(config.maxPromptAttempts) ? { maxPromptAttempts: config.maxPromptAttempts } : {}),
       prompt,
       cwd,
       model: selectedModelId(options),

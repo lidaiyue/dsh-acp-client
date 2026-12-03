@@ -7,7 +7,9 @@ import { DUMMY_MODEL } from "./models.js";
 import { isObject, serviceOf, trimmed } from "../util.js";
 
 export const OUT_OF_SCOPE_CODE = "session/model-unavailable";
+export const AGENT_PRESET_SETTINGS_NS = "agent-preset-registry";
 const GUARDED = Symbol.for("dsh-acp-client.model-select-guard");
+const PRESET_GUARDED = Symbol.for("dsh-acp-client.preset-default-guard");
 
 function providerMap(config = {}) {
   return Object.fromEntries(listAgents(config).map((a) => [a.id, a.provider]));
@@ -220,4 +222,150 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
 
   if (watches && id !== undefined) watches.set(id, stop);
   return stop;
+}
+
+function isHealthyPreset(row) {
+  return isObject(row) && trimmed(row.id) !== "" && row.broken === undefined;
+}
+
+function isRecoverablePresetError(err) {
+  const code = err && typeof err === "object" ? err.code : undefined;
+  return code === "agent-preset/not-found" || code === "agent-preset/invalid";
+}
+
+/**
+ * Pick the best healthy preset from the live roster when the current default is
+ * disabled, removed, or broken.
+ */
+export function pickFallbackPreset(roster, configuredDefault, config = {}) {
+  const list = Array.isArray(roster) ? roster.filter(isHealthyPreset) : [];
+  if (list.length === 0) return undefined;
+  const base = trimmed(configuredDefault);
+  if (base !== "" && list.some((r) => trimmed(r.id) === base)) return base;
+  const nonAcp = list.find((r) => !isAcpPreset(trimmed(r.id), config));
+  if (nonAcp) return trimmed(nonAcp.id);
+  return trimmed(list[0].id);
+}
+
+/**
+ * Reconcile a stale `agent-preset-registry.selectedDefault` (and ACP
+ * `agent-default-model`) after a preset or the ACP plugin is disabled so
+ * creating a new session never fails with `agent-preset/not-found`.
+ */
+export async function reconcileDefaultPreset(ctx, config = {}) {
+  const agentPresets = serviceOf(ctx, "agentPresets");
+  if (!agentPresets || typeof agentPresets.list !== "function") return { changed: false };
+  const loader = serviceOf(ctx, "loader");
+  if (loader && typeof loader.await === "function") {
+    try { await loader.await(); } catch { return { changed: false }; }
+  }
+  const currentDefault = trimmed(agentPresets.defaultId);
+  if (currentDefault === "") return { changed: false };
+
+  let roster;
+  try { roster = await agentPresets.list(); } catch { return { changed: false }; }
+  if (!Array.isArray(roster) || roster.length === 0) return { changed: false };
+  if (roster.some((r) => isHealthyPreset(r) && trimmed(r.id) === currentDefault)) {
+    return { changed: false };
+  }
+
+  const configuredDefault = trimmed(agentPresets.config && agentPresets.config.default);
+  const fallbackId = pickFallbackPreset(roster, configuredDefault, config);
+  if (!fallbackId) return { changed: false };
+
+  const settings = serviceOf(ctx, "settings");
+  let persisted = false;
+  if (settings) {
+    if (fallbackId === configuredDefault && typeof settings.mutate === "function") {
+      try {
+        await settings.mutate(AGENT_PRESET_SETTINGS_NS, [{ op: "unset", path: ["selectedDefault"] }]);
+        persisted = true;
+      } catch {}
+    }
+    if (!persisted && typeof settings.update === "function") {
+      try {
+        await settings.update(AGENT_PRESET_SETTINGS_NS, { selectedDefault: fallbackId });
+        persisted = true;
+      } catch {}
+    }
+  }
+
+  if (!isAcpPreset(fallbackId, config)) {
+    const defSvc = serviceOf(ctx, "agentDefaultModel");
+    if (defSvc && typeof defSvc.currentSelection === "function" && typeof defSvc.saveSelection === "function") {
+      try {
+        const cur = defSvc.currentSelection();
+        if (cur && isAcpProvider(cur.provider, config)) {
+          const ordinary = await pickOrdinaryFromCtx(ctx, config);
+          if (ordinary) await defSvc.saveSelection(ordinary);
+        }
+      } catch {}
+    }
+  }
+
+  return { changed: true, from: currentDefault, to: fallbackId, persisted };
+}
+
+/**
+ * Guard default preset resolution (`resolve(undefined)` / `mount(ctx, undefined)`)
+ * against a stale `selectedDefault` during the window before settings persist
+ * or when settings are read-only. Explicit preset ids are never intercepted.
+ */
+export function guardDefaultPresetResolution(agentPresets, { onFallback, config = {} } = {}) {
+  if (!agentPresets || typeof agentPresets !== "object") return () => {};
+  if (agentPresets[PRESET_GUARDED]) return () => {};
+  const origResolve = typeof agentPresets.resolve === "function" ? agentPresets.resolve.bind(agentPresets) : undefined;
+  const origMount = typeof agentPresets.mount === "function" ? agentPresets.mount.bind(agentPresets) : undefined;
+  if (!origResolve && !origMount) return () => {};
+
+  const fallbackIdOf = async () => {
+    if (typeof agentPresets.list !== "function") return undefined;
+    try {
+      const roster = await agentPresets.list();
+      return pickFallbackPreset(roster, agentPresets.config && agentPresets.config.default, config);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const notifyFallback = () => {
+    if (typeof onFallback === "function") {
+      try { onFallback(); } catch {}
+    }
+  };
+
+  if (origResolve) {
+    agentPresets.resolve = async (id) => {
+      try {
+        return await origResolve(id);
+      } catch (err) {
+        if (id !== undefined || !isRecoverablePresetError(err)) throw err;
+        const fallbackId = await fallbackIdOf();
+        if (!fallbackId) throw err;
+        notifyFallback();
+        return await origResolve(fallbackId);
+      }
+    };
+  }
+
+  if (origMount) {
+    agentPresets.mount = async (agentCtx, id) => {
+      try {
+        return await origMount(agentCtx, id);
+      } catch (err) {
+        if (id !== undefined || !isRecoverablePresetError(err)) throw err;
+        const fallbackId = await fallbackIdOf();
+        if (!fallbackId) throw err;
+        notifyFallback();
+        return await origMount(agentCtx, fallbackId);
+      }
+    };
+  }
+
+  agentPresets[PRESET_GUARDED] = true;
+  return () => {
+    try { if (origResolve) agentPresets.resolve = origResolve; } catch {}
+    try { if (origMount) agentPresets.mount = origMount; } catch {}
+    try { delete agentPresets[PRESET_GUARDED]; } catch {}
+  };
 }

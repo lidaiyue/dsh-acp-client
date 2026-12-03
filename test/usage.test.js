@@ -1,0 +1,397 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  combineUsage,
+  extractPromptUsage,
+  readAcpUsage,
+  readRequestUsage,
+  settleUsage,
+  usageWithOccupancy
+} from "../src/dsh/usage.js";
+import { AcpSessionRuntime } from "../src/protocol/runtime.js";
+import { TurnMachine, drainTurnStep } from "../src/state/turn-machine.js";
+
+// Grok turn_completed rollup: input includes cache, total = input + output.
+const GROK_TURNS = [
+  { inputTokens: 205523, outputTokens: 6113, totalTokens: 211636, cachedReadTokens: 147968, cacheCreationTokens: 0, reasoningTokens: 5091 },
+  { inputTokens: 7097966, outputTokens: 54037, totalTokens: 7152003, cachedReadTokens: 6960384, cacheCreationTokens: 0, reasoningTokens: 38029 },
+  { inputTokens: 6374246, outputTokens: 51482, totalTokens: 6425728, cachedReadTokens: 6211456, cacheCreationTokens: 0, reasoningTokens: 36950 },
+  { inputTokens: 5096937, outputTokens: 24061, totalTokens: 5120998, cachedReadTokens: 5038464, cacheCreationTokens: 0, reasoningTokens: 15441 }
+];
+
+// Real Grok session/prompt _meta: top-level is the final single request
+// (note totalTokens 16769 != 16712 + 49), while _meta.usage is the turn rollup.
+const GROK_PROMPT_RESULT = {
+  stopReason: "end_turn",
+  _meta: {
+    totalTokens: 16769,
+    inputTokens: 16712,
+    outputTokens: 49,
+    cachedReadTokens: 16512,
+    reasoningTokens: 37,
+    usage: {
+      inputTokens: 33303,
+      outputTokens: 111,
+      totalTokens: 33414,
+      cachedReadTokens: 18688,
+      cacheCreationTokens: 0,
+      reasoningTokens: 69,
+      modelCalls: 2,
+      numTurns: 2
+    }
+  }
+};
+
+function usagesOf(chunks) {
+  return chunks.filter((chunk) => chunk.type === "usage").map((chunk) => chunk.usage);
+}
+
+function hostWouldKeep(usage) {
+  const known = usage.inputTokens
+    + (usage.cacheReadTokens ?? 0)
+    + (usage.cacheWriteTokens ?? 0);
+  if (usage.reasoningTokens !== undefined && usage.reasoningTokens > usage.outputTokens) return false;
+  if (usage.totalTokens === undefined) return usage.cacheReadTokens !== undefined && usage.cacheWriteTokens !== undefined;
+  const exactPrompt = usage.totalTokens - usage.outputTokens;
+  if (exactPrompt < known) return false;
+  if (usage.cacheReadTokens !== undefined && usage.cacheWriteTokens !== undefined && exactPrompt !== known) return false;
+  return true;
+}
+
+async function collect(gen) {
+  const chunks = [];
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`drain timed out after ${chunks.length} chunks`)), 1500);
+  });
+  try {
+    while (true) {
+      const next = await Promise.race([gen.next(), timeout]);
+      if (next.done) return chunks;
+      chunks.push(next.value);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function openTurn() {
+  let resolvePrompt = () => {};
+  const host = {
+    sessionId: "acp-root",
+    replaying: false,
+    prompt() {
+      return new Promise((resolve) => { resolvePrompt = resolve; });
+    }
+  };
+  const turn = new TurnMachine({
+    host,
+    sessionId: "dsh-1",
+    agent: { id: "dsh-1", session: { id: "dsh-1", header: { cwd: "/tmp" } } },
+    ctx: {},
+    label: "ACP",
+    prompt: "go",
+    cwd: "/tmp"
+  });
+  return {
+    turn,
+    settle() { resolvePrompt(); return turn.promptPromise; },
+    async close() {
+      resolvePrompt();
+      try { await turn.promptPromise; } catch {}
+      turn.abort("cancelled");
+    }
+  };
+}
+
+function toolEvent(id) {
+  return {
+    type: "tool",
+    toolCallId: id,
+    name: "bash",
+    title: "List files",
+    status: "completed",
+    rawInput: { command: "ls" }
+  };
+}
+
+test("grok prompt _meta prefers top-level single request over turn/subagent rollup", () => {
+  const extracted = extractPromptUsage(GROK_PROMPT_RESULT, "grok");
+  assert.equal(extracted.perTurn, true);
+  assert.equal(extracted.singleRequest, true);
+  assert.equal(extracted.forceSubtractFoldedCache, true);
+  assert.equal(extracted.occupancy, 16712);
+
+  const settled = settleUsage(null, extracted.raw, {
+    perTurn: extracted.perTurn,
+    forceSubtractFoldedCache: extracted.forceSubtractFoldedCache
+  });
+  assert.deepEqual(settled.sample, {
+    inputTokens: 200,
+    outputTokens: 49,
+    totalTokens: 16761,
+    cacheReadTokens: 16512,
+    cacheWriteTokens: 0,
+    reasoningTokens: 37
+  });
+  assert.equal(hostWouldKeep(settled.sample), true);
+  // Single-request sample stays untouched even if decodeShare or occupancy is passed.
+  assert.equal(
+    usageWithOccupancy(settled.sample, { used: 16712 }, { singleRequest: true, decodeShare: 0.1 }),
+    settled.sample
+  );
+});
+
+test("grok rollup fallback scales prompt to occupancy while keeping cache ratio", () => {
+  const extracted = extractPromptUsage({ _meta: { usage: GROK_TURNS[2], inputTokens: 124769 } }, "grok");
+  assert.equal(extracted.perTurn, true);
+  assert.equal(extracted.singleRequest, false);
+  assert.equal(extracted.occupancy, 124769);
+
+  const settled = settleUsage(null, extracted.raw, { perTurn: true, subtractFoldedCache: true });
+  const fitted = usageWithOccupancy(settled.sample, { used: extracted.occupancy }, { singleRequest: false, decodeShare: 0.1 });
+  assert.equal(fitted.inputTokens + fitted.cacheReadTokens + fitted.cacheWriteTokens, 124769);
+  assert.ok(Math.abs(fitted.cacheReadTokens / 124769 - 6211456 / 6374246) < 0.001);
+  assert.equal(fitted.outputTokens, Math.round(51482 * 0.1));
+  assert.equal(fitted.reasoningTokens, Math.round(36950 * 0.1));
+  assert.equal(fitted.totalTokens, 124769 + fitted.outputTokens);
+  assert.equal(hostWouldKeep(fitted), true);
+});
+
+test("camel and snake cache aliases fold the same way", () => {
+  const expected = {
+    inputTokens: 60,
+    outputTokens: 10,
+    totalTokens: 110,
+    cacheReadTokens: 40,
+    cacheWriteTokens: 0
+  };
+  assert.deepEqual(readAcpUsage({
+    inputTokens: 100,
+    outputTokens: 10,
+    totalTokens: 110,
+    cacheReadInputTokens: 40,
+    cacheCreationInputTokens: 0
+  }), expected);
+  assert.deepEqual(readAcpUsage({
+    input_tokens: 100,
+    output_tokens: 10,
+    total_tokens: 110,
+    cached_prompt_tokens: 40,
+    cache_creation_tokens: 0
+  }), expected);
+});
+
+test("codebuddy and codex samples stay disjoint and combineUsage keeps latest request", () => {
+  const codebuddy = { inputTokens: 221, outputTokens: 380, totalTokens: 26073, cacheReadTokens: 25472 };
+  assert.deepEqual(readAcpUsage(codebuddy), codebuddy);
+  const codebuddyOpen = readRequestUsage({
+    prompt_tokens: 25693,
+    completion_tokens: 380,
+    total_tokens: 26073,
+    prompt_cache_hit_tokens: 25472
+  });
+  assert.equal(codebuddyOpen.inputTokens, 221);
+  assert.equal(codebuddyOpen.cacheReadTokens, 25472);
+  const alreadyUncached = readRequestUsage({
+    prompt_tokens: 1424,
+    completion_tokens: 819,
+    cached_tokens: 28160
+  });
+  assert.equal(alreadyUncached.inputTokens, 1424);
+  assert.equal(alreadyUncached.cacheReadTokens, 28160);
+
+  const codex = {
+    inputTokens: 3917,
+    outputTokens: 12,
+    totalTokens: 14681,
+    cacheReadTokens: 10752,
+    cacheWriteTokens: 0
+  };
+  assert.deepEqual(readAcpUsage(codex), codex);
+
+  const req1 = { inputTokens: 500, outputTokens: 140, totalTokens: 25640, cacheReadTokens: 25000 };
+  const req2 = { inputTokens: 311, outputTokens: 32, totalTokens: 26071, cacheReadTokens: 25728 };
+  assert.deepEqual(combineUsage([req1, req2]), req2);
+});
+
+test("antigravity single-step usage passes through, multi-step rollup fits context occupancy", () => {
+  const raw = { inputTokens: 14388, outputTokens: 2260, totalTokens: 16648, reasoningTokens: 1333 };
+  const extracted = extractPromptUsage({ usage: raw }, "agy");
+  assert.equal(extracted.perTurn, true);
+  assert.equal(extracted.singleRequest, false);
+  const settled = settleUsage(null, extracted.raw, { perTurn: extracted.perTurn });
+  assert.deepEqual(settled.sample, raw);
+  assert.equal(usageWithOccupancy(settled.sample, { used: 14388 }), settled.sample);
+
+  const agyRollup = {
+    inputTokens: 151642,
+    outputTokens: 35510,
+    totalTokens: 12420519,
+    cacheReadTokens: 12233367,
+    cacheWriteTokens: 0,
+    reasoningTokens: 11943
+  };
+  const fitted = usageWithOccupancy(agyRollup, { used: 280000 }, { decodeShare: 0.05 });
+  assert.equal(fitted.inputTokens + fitted.cacheReadTokens + fitted.cacheWriteTokens, 280000);
+  assert.ok(fitted.cacheReadTokens > 275000);
+  assert.equal(fitted.outputTokens, Math.round(35510 * 0.05));
+  assert.equal(fitted.totalTokens, 280000 + fitted.outputTokens);
+  assert.equal(hostWouldKeep(fitted), true);
+});
+
+test("occupancy is only a fallback when the provider sent no bill", () => {
+  assert.deepEqual(usageWithOccupancy(null, { used: 38180 }), {
+    inputTokens: 38180,
+    outputTokens: 0,
+    totalTokens: 38180
+  });
+  assert.equal(usageWithOccupancy(null, null), null);
+});
+
+test("intermediate tool steps omit placeholder usage so context ring never drops to 0%", async () => {
+  const opened = openTurn();
+  try {
+    const singleReq = readAcpUsage(GROK_PROMPT_RESULT._meta, { forceSubtractFoldedCache: true });
+    opened.turn.onEvent({ type: "thought", text: "look" });
+    opened.turn.onEvent(toolEvent("c1"));
+    const step1 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(step1), []);
+    assert.equal(step1.at(-1).reason.kind, "tool-calls");
+    assert.equal(opened.turn.usageEmitted, false);
+    assert.ok(opened.turn.unbilledDecodeMs > 0);
+
+    opened.turn.onEvent({ type: "thought", text: "look again" });
+    opened.turn.onEvent(toolEvent("c2"));
+    const step2 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(step2), []);
+
+    opened.turn.onEvent({ type: "text", text: "done" });
+    opened.turn.onEvent({ type: "usage", usage: singleReq, singleRequest: true });
+    opened.turn.onEvent({ type: "context", used: 16712, size: 256000 });
+    await opened.settle();
+    const step3 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(step3), [singleReq]);
+    assert.equal(step3.at(-1).reason.kind, "stop");
+    assert.equal(opened.turn.usageEmitted, true);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("multi-step turn rollup scales both prompt occupancy and output decode share", async () => {
+  const opened = openTurn();
+  try {
+    const rollup = readAcpUsage(GROK_TURNS[2]);
+    opened.turn.onEvent({ type: "thought", text: "step 1" });
+    opened.turn.onEvent(toolEvent("c1"));
+    const step1 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(step1), []);
+    assert.ok(opened.turn.unbilledDecodeMs > 0);
+
+    opened.turn.onEvent({ type: "text", text: "done" });
+    opened.turn.onEvent({ type: "usage", usage: rollup, singleRequest: false });
+    opened.turn.onEvent({ type: "context", used: 124769, size: 256000 });
+    await opened.settle();
+    const step2 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    const emitted = usagesOf(step2);
+    assert.equal(emitted.length, 1);
+    const u = emitted[0];
+    assert.equal(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens, 124769);
+    assert.ok(u.outputTokens > 0 && u.outputTokens < rollup.outputTokens);
+    assert.equal(hostWouldKeep(u), true);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("a settled tool step emits the final usage cleanly", async () => {
+  const opened = openTurn();
+  try {
+    const bill = readAcpUsage(GROK_PROMPT_RESULT._meta, { forceSubtractFoldedCache: true });
+    opened.turn.onEvent({ type: "thought", text: "look" });
+    opened.turn.onEvent(toolEvent("c1"));
+    opened.turn.onEvent({ type: "usage", usage: bill, singleRequest: true });
+    opened.turn.onEvent({ type: "context", used: 16712 });
+    await opened.settle();
+    const chunks = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(chunks), [bill]);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("per-step usage is not replaced by a turn rollup", async () => {
+  const opened = openTurn();
+  try {
+    const stepUsage = { inputTokens: 221, outputTokens: 380, totalTokens: 26073, cacheReadTokens: 25472 };
+    opened.turn.onEvent({ type: "step_usage", usage: stepUsage });
+    opened.turn.onEvent({ type: "thought", text: "look" });
+    opened.turn.onEvent(toolEvent("c1"));
+    const step1 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(step1), [stepUsage]);
+
+    opened.turn.onEvent({ type: "text", text: "done" });
+    opened.turn.onEvent({ type: "usage", usage: readAcpUsage(GROK_TURNS[0]), singleRequest: false });
+    await opened.settle();
+    const step2 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
+    assert.deepEqual(usagesOf(step2), []);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("runtime tracks Grok live _meta.totalTokens and emits single-request prompt usage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acp-usage-grok-"));
+  const script = join(dir, "fake-grok.mjs");
+  writeFileSync(script, `
+    import readline from "node:readline";
+    const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { agentInfo: { name: "grok" }, agentCapabilities: {} } });
+      } else if (msg.method === "session/new") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "g-1" } });
+      } else if (msg.method === "session/prompt") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "g-1",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+            _meta: { totalTokens: 124769 }
+          }
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: ${JSON.stringify(GROK_PROMPT_RESULT)} });
+      }
+    });
+  `, "utf8");
+
+  const host = new AcpSessionRuntime({ command: process.execPath, args: [script], agentId: "grok" });
+  const events = [];
+  try {
+    await host.prompt("go", dir, { onEvent: (e) => events.push(e) });
+    const contexts = events.filter((e) => e.type === "context").map((e) => e.used);
+    assert.deepEqual(contexts, [124769, 16712]);
+    const usages = events.filter((e) => e.type === "usage");
+    assert.equal(usages.length, 1);
+    assert.equal(usages[0].singleRequest, true);
+    assert.deepEqual(usages[0].usage, {
+      inputTokens: 200,
+      outputTokens: 49,
+      totalTokens: 16761,
+      cacheReadTokens: 16512,
+      cacheWriteTokens: 0,
+      reasoningTokens: 37
+    });
+  } finally {
+    host.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

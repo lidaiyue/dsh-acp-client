@@ -9,6 +9,8 @@
  * 2. Child-session `state_update` is emitted as `{ type: "subagent_state", sessionId, ... }`
  *    and NEVER settles the root turn prematurely.
  * 3. Every emitted event carries explicit `sessionId` and normalized `parentToolCallId` (if any).
+ * 4. `onSessionEvent` sees every dispatched `session/update`, including after the turn
+ *    goes idle, so background work can keep moving.
  */
 
 import { spawn } from "node:child_process";
@@ -149,19 +151,28 @@ export function resolveRuntimeConfig(config = {}) {
   return { command, args, env };
 }
 
-export function initializeParams() {
+export function initializeParams(agentId = "") {
   const elicitation = { form: {} };
+  const clientCapabilities = {
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+    session: { notices: {}, compaction: {} },
+    subagents: {},
+    elicitation
+  };
+  if (trimmed(agentId) === "codebuddy") {
+    clientCapabilities._meta = {
+      "codebuddy.ai": {
+        terminalOutput: true,
+        terminalOutputChunk: true
+      }
+    };
+  }
   return {
     protocolVersion: 2,
     info: CLIENT_INFO,
     capabilities: { elicitation },
-    clientCapabilities: {
-      fs: { readTextFile: false, writeTextFile: false },
-      terminal: false,
-      session: { notices: {}, compaction: {} },
-      subagents: {},
-      elicitation
-    },
+    clientCapabilities,
     clientInfo: CLIENT_INFO
   };
 }
@@ -273,6 +284,8 @@ export class AcpSessionRuntime {
     this._v2Idle = undefined;
     this._updateHandler = null;
     this._onPermission = undefined;
+    this.onSessionEvent = undefined;
+    this.backgroundJobs = null;
 
     this.idleToolGraceMs = Number.isFinite(config.idleToolGraceMs) ? Math.max(0, Number(config.idleToolGraceMs)) : 1_500;
     this.idleQuietMs = Number.isFinite(config.idleQuietMs) ? Math.max(0, Number(config.idleQuietMs)) : 200;
@@ -492,7 +505,61 @@ export class AcpSessionRuntime {
     return state && typeof state.output === "string" ? state.output : "";
   }
 
+  /**
+   * Stop one background item the agent listed. Sends the ACP cancel only when
+   * that item currently advertises it. The call returns once the request is
+   * written; the job settles when the agent reports the item finished.
+   */
+  cancelBackground(target) {
+    if (!isObject(target) || target.cancellable !== true || this.exited) return false;
+    const id = trimmed(target.id);
+    if (id === "") return false;
+    const proto = trimmed(target.cancelProtocol);
+    try {
+      if (proto === "codebuddy" || (target.type === "terminal" && this.agentId === "codebuddy")) {
+        const sessionId = trimmed(target.sessionId) || this.sessionId;
+        if (!sessionId) return false;
+        void this.#request("_codebuddy.ai/session/cancelBackgroundTask", { sessionId, terminalId: id }).catch(() => {});
+        return true;
+      }
+      if (proto === "grok" || target.type === "grok_task") {
+        const sessionId = trimmed(target.sessionId) || this.sessionId;
+        if (!sessionId) return false;
+        void this.#request("_x.ai/task/kill", { sessionId, taskId: id }).catch(() => {});
+        return true;
+      }
+      if (proto === "claude_async_task" || target.type === "async_task") {
+        const sessionId = trimmed(target.sessionId) || this.sessionId;
+        if (!sessionId) return false;
+        void this.#request("_session/async_task/stop", { sessionId, asyncTaskId: id }).catch(() => {});
+        return true;
+      }
+      if (target.type === "terminal") {
+        const sessionId = trimmed(target.sessionId) || this.sessionId;
+        if (!sessionId) return false;
+        void this.#request("terminal/cancel", { sessionId, terminalId: id }).catch(() => {});
+        return true;
+      }
+      if (target.type === "tool_call") {
+        const sessionId = trimmed(target.sessionId) || this.sessionId;
+        if (!sessionId) return false;
+        void this.#request("tool_call/cancel", { sessionId, toolCallId: id }).catch(() => {});
+        return true;
+      }
+      if (target.type === "subagent") {
+        this.#notify("session/cancel", { sessionId: id });
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
   dispose() {
+    try { if (this.backgroundJobs && typeof this.backgroundJobs.close === "function") this.backgroundJobs.close("session closed"); } catch {}
+    this.backgroundJobs = null;
+    this.onSessionEvent = undefined;
     this.#cancelWaiters("disposed", { notify: false });
     // Graceful ACP v2 session/close (best-effort, non-blocking) before SIGTERM.
     if (this.generation === 2 && this.sessionId && this.child && !this.exited) {
@@ -542,7 +609,7 @@ export class AcpSessionRuntime {
     if (this.child !== null) this.#killChild();
     await this.#spawn(workspace);
 
-    const init = await this.#request("initialize", initializeParams(), INIT_TIMEOUT_MS);
+    const init = await this.#request("initialize", initializeParams(this.agentId), INIT_TIMEOUT_MS);
     const negotiated = negotiateInitialize(init);
     this.generation = negotiated.generation;
     this.loadSessionSupported = negotiated.loadSession;
@@ -675,14 +742,20 @@ export class AcpSessionRuntime {
     if (!extracted) return;
     const settled = settleUsage(this.usageBaseline, extracted.raw, {
       perTurn: extracted.perTurn,
-      subtractFoldedCache: extracted.subtractFoldedCache
+      subtractFoldedCache: extracted.subtractFoldedCache,
+      forceSubtractFoldedCache: extracted.forceSubtractFoldedCache
     });
     this.usageBaseline = settled.baseline;
     if (extracted.occupancy !== undefined) {
       record({ type: "context", sessionId: this.sessionId, used: extracted.occupancy });
     }
     if (settled.sample !== null) {
-      record({ type: "usage", sessionId: this.sessionId, usage: settled.sample });
+      record({
+        type: "usage",
+        sessionId: this.sessionId,
+        usage: settled.sample,
+        singleRequest: extracted.singleRequest === true
+      });
     }
   }
 
@@ -690,7 +763,7 @@ export class AcpSessionRuntime {
     if (!isObject(usage)) return;
     const settled = settleUsage(this.usageBaseline, usage, { perTurn: true });
     if (settled.sample !== null) {
-      record({ type: "usage", sessionId: this.sessionId, usage: settled.sample });
+      record({ type: "usage", sessionId: this.sessionId, usage: settled.sample, singleRequest: false });
     }
   }
 
@@ -706,8 +779,9 @@ export class AcpSessionRuntime {
     let toolFallbackTimer;
     let turnStarted = false;
     let pendingIdleReason;
-    // Root-only open tools: child session tools MUST NOT block or resolve root idle.
+    // Root-only open tools: child session tools and backgrounded items MUST NOT block root idle.
     const rootOpenTools = new Set();
+    const rootBackgroundIds = new Set();
 
     const clearQuietTimer = () => {
       if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; }
@@ -808,6 +882,20 @@ export class AcpSessionRuntime {
           });
           return;
         }
+        if (Array.isArray(update && update.background)) {
+          rootBackgroundIds.clear();
+          for (const item of update.background) {
+            if (!isObject(item)) continue;
+            const bgId = trimmed(item.terminalId) || trimmed(item.toolCallId);
+            if (bgId !== "") {
+              rootBackgroundIds.add(bgId);
+              rootOpenTools.delete(bgId);
+            }
+          }
+          if (rootOpenTools.size === 0 && pendingIdleReason !== undefined) {
+            considerIdle(pendingIdleReason);
+          }
+        }
         const stateUsage = (isObject(parsed.usage) ? parsed.usage : null)
           || (isObject(update && update.usage) ? update.usage : null);
         if (state === "idle" && v2Idle !== undefined) {
@@ -827,6 +915,15 @@ export class AcpSessionRuntime {
       if (kind === "usage_update") {
         if (isRoot) this.#noteContext(update, record);
         return;
+      }
+
+      // Grok reports live single-request context occupancy on params._meta.totalTokens
+      // instead of emitting usage_update notifications.
+      if (isRoot && !isSessionReplaying && this.agentId === "grok") {
+        const metaTotal = params && isObject(params._meta) ? params._meta.totalTokens : undefined;
+        if (typeof metaTotal === "number" && Number.isFinite(metaTotal) && metaTotal > 0) {
+          record({ type: "context", sessionId: this.sessionId, used: Math.round(metaTotal) });
+        }
       }
 
       const event = eventFromParsed(viewed);
@@ -889,12 +986,12 @@ export class AcpSessionRuntime {
         event.content = enriched;
       }
 
-      // Only root-owned tools (neither child session nor v1 parentToolCallId) gate root idle.
+      // Only root-owned foreground tools gate root idle; backgrounded items must not block it.
       if (event.type === "tool" && isRoot && !event.parentToolCallId) {
         const callId = trimmed(event.toolCallId);
         if (callId !== "") {
           const before = rootOpenTools.size;
-          if (TERMINAL_TOOL_STATUS.has(event.status)) rootOpenTools.delete(callId);
+          if (TERMINAL_TOOL_STATUS.has(event.status) || rootBackgroundIds.has(callId)) rootOpenTools.delete(callId);
           else rootOpenTools.add(callId);
           if (rootOpenTools.size === 0 && pendingIdleReason !== undefined) {
             considerIdle(pendingIdleReason);
@@ -1044,7 +1141,13 @@ export class AcpSessionRuntime {
       this._awaitingCancelAck = null;
     }
     if (isRoot) this.#applyCatalogUpdate(update);
-    if (typeof this._updateHandler === "function") this._updateHandler(params);
+    try {
+      if (typeof this._updateHandler === "function") this._updateHandler(params);
+    } finally {
+      if (typeof this.onSessionEvent === "function") {
+        try { this.onSessionEvent(params); } catch {}
+      }
+    }
   }
 
   #onMessage(message) {
@@ -1072,6 +1175,16 @@ export class AcpSessionRuntime {
     const method = typeof message.method === "string" ? message.method : "";
     if (method === "session/update") {
       this.#dispatchSessionUpdate(message.params || {});
+      return;
+    }
+    if (
+      method === "_x.ai/task_backgrounded"
+      || method === "_x.ai/task_completed"
+      || method === "_x.ai/session_notification"
+    ) {
+      if (typeof this.onSessionEvent === "function") {
+        try { this.onSessionEvent(message.params || {}); } catch {}
+      }
       return;
     }
 

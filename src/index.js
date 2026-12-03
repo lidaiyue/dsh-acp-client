@@ -11,16 +11,20 @@ import { AcpLlmAdapter } from "./dsh/adapter.js";
 import { listAgents } from "./dsh/agents.js";
 import { ModelCatalog, createCatalogCacheStore, formatCatalogFailure, logCatalogFailure, refreshCwd } from "./dsh/models.js";
 import {
+  AGENT_PRESET_SETTINGS_NS,
   bindPresetModelWatch,
   filterSessionCatalog,
   guardAgentModelSelect,
+  guardDefaultPresetResolution,
   isAcpPreset,
   pickOrdinaryFromCtx,
   pickSelectionInScope,
   presetOf,
+  reconcileDefaultPreset,
   scopeForPreset
 } from "./dsh/preset.js";
 import { AGENTS_PATH, createAgentsRoute } from "./dsh/routes.js";
+import { ensureAcpJobController } from "./dsh/background-jobs.js";
 import { TurnRegistry, createAcpToolExecutor } from "./dsh/tool-executor.js";
 import { createSessionStore } from "./protocol/session-store.js";
 import { serviceOf, trimmed } from "./util.js";
@@ -99,6 +103,11 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
   }
 }
 
+function bindAcpJobController(agent, preset, { config }) {
+  if (!agent || !isAcpPreset(preset, config)) return;
+  ensureAcpJobController(agent);
+}
+
 function publishModelScope(ctx, catalogs, config) {
   if (!ctx || !ctx.reflect || typeof ctx.reflect.provide !== "function") return;
   ctx.reflect.provide("acpModelScope", {
@@ -173,6 +182,80 @@ export function apply(ctx, config = {}) {
     }, "dsh-acp-client: http routes");
   });
 
+  ctx.inject(["agentPresets"], (child) => {
+    child.effect(() => {
+      const agentPresets = child.agentPresets;
+      let active = true;
+      let running = false;
+      let rerun = false;
+      let timer;
+
+      const runReconcile = () => {
+        if (!active) return;
+        if (running) { rerun = true; return; }
+        running = true;
+        Promise.resolve(reconcileDefaultPreset(child, config))
+          .catch(() => {})
+          .finally(() => {
+            running = false;
+            if (active && rerun) {
+              rerun = false;
+              runReconcile();
+            }
+          });
+      };
+
+      const scheduleReconcile = () => {
+        if (!active || timer !== undefined) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          runReconcile();
+        }, 0);
+        if (typeof timer.unref === "function") timer.unref();
+      };
+
+      const stopGuard = guardDefaultPresetResolution(agentPresets, {
+        onFallback: scheduleReconcile,
+        config
+      });
+      const onPartialDispose = typeof child.on === "function"
+        ? child.on("loader/partial-dispose", () => scheduleReconcile())
+        : undefined;
+      const onPluginChanged = typeof child.on === "function"
+        ? child.on("plugin-manager/changed", () => scheduleReconcile())
+        : undefined;
+      const onSettingsUpdated = typeof child.on === "function"
+        ? child.on("settings/document-updated", (ns) => {
+            if (ns === AGENT_PRESET_SETTINGS_NS) scheduleReconcile();
+          })
+        : undefined;
+
+      scheduleReconcile();
+
+      return () => {
+        active = false;
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        stopGuard();
+        try { if (typeof onPartialDispose === "function") onPartialDispose(); } catch {}
+        try { if (typeof onPluginChanged === "function") onPluginChanged(); } catch {}
+        try { if (typeof onSettingsUpdated === "function") onSettingsUpdated(); } catch {}
+
+        // If the entire dsh-acp-client plugin is disabled while the host stays
+        // running, heal any ACP selectedDefault after sibling presets unregister.
+        const rootCtx = runtimeHost && typeof runtimeHost === "object" ? runtimeHost : child;
+        let curDefault = "";
+        try { curDefault = trimmed(agentPresets && agentPresets.defaultId); } catch {}
+        if (isAcpPreset(curDefault, config)) {
+          const cleanupTimer = setTimeout(() => {
+            if (runtime && runtime.owners > 0) return;
+            void reconcileDefaultPreset(rootCtx, config).catch(() => {});
+          }, 150);
+          if (typeof cleanupTimer.unref === "function") cleanupTimer.unref();
+        }
+      };
+    }, "dsh-acp-client: preset default guard");
+  });
+
   ctx.inject(["agents"], (child) => {
     child.effect(() => {
       const onCreated = child.on("agent/created", (payload) => {
@@ -180,6 +263,7 @@ export function apply(ctx, config = {}) {
         if (!agent) return;
         const preset = presetOf(agent, serviceOf(child, "agentPresets"));
         bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx: child, config });
+        bindAcpJobController(agent, preset, { config });
         guardAgentModelSelect(agent, () => presetOf(agent, serviceOf(child, "agentPresets")), config);
         bindPresetModelWatch(agent, preset, {
           catalogs,
@@ -194,6 +278,7 @@ export function apply(ctx, config = {}) {
         const presets = serviceOf(child, "agentPresets");
         const preset = trimmed(agentPreset) || presetOf(agent, presets);
         bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx: child, config });
+        bindAcpJobController(agent, preset, { config });
         bindPresetModelWatch(agent, preset, {
           catalogs,
           watches: selections,

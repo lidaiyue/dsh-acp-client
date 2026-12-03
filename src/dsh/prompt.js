@@ -186,9 +186,45 @@ export function promptPreview(prompt) {
 
 // ── Upstream failure notice detection ────────────────────────────────────
 
+export const CONTINUATION_RETRY_PROMPT = Object.freeze([
+  Object.freeze({
+    type: "text",
+    text: "The previous model request was interrupted by a transient upstream error. Continue from where you left off in the same language without repeating already completed tool calls or output."
+  })
+]);
+
 const HEADER_LINE = /^\(?\s*agent execution terminated due to error\s*\)?\.?$/i;
 const ERROR_ID_LINE = /^error\s*id\s*:\s*\S+$/i;
 const NOTICE_LINE = /^(?:(?:\u26A0\uFE0F?|\u25B3)\s*)?(?:([A-Z][A-Z0-9_]{2,})\s*\(\s*code\s+(\d{3})\s*\)|HTTP\s+(\d{3}))\s*:?[ \t]*(.+)$/;
+const INLINE_REASON_CODE = /\b([A-Z][A-Z0-9_]{2,})\s*\(\s*code\s+(\d{3})\s*\)\s*:?[ \t]*([^\r\n]+)/;
+const INLINE_HTTP_ERROR = /\btransport\s+error\s*\(([^,)]+),\s*HTTP\s+(\d{3})\)\s*:?[ \t]*([^\r\n]+)|\bHTTP\s+(\d{3})\b\s*:?[ \t]*([^\r\n]+)/i;
+
+const RETRYABLE_UPSTREAM_STATUS = new Set(["404", "408", "429", "500", "502", "503", "504", "529"]);
+const RETRYABLE_UPSTREAM_REASON = new Set([
+  "NOT_FOUND",
+  "DEADLINE_EXCEEDED",
+  "RESOURCE_EXHAUSTED",
+  "TOO_MANY_REQUESTS",
+  "INTERNAL",
+  "UNAVAILABLE",
+  "OVERLOADED",
+  "ABORTED",
+  "UNKNOWN"
+]);
+const NON_RETRYABLE_UPSTREAM_STATUS = new Set(["400", "401", "403", "422"]);
+const NON_RETRYABLE_UPSTREAM_REASON = new Set([
+  "INVALID_ARGUMENT",
+  "UNAUTHENTICATED",
+  "PERMISSION_DENIED",
+  "FAILED_PRECONDITION",
+  "UNIMPLEMENTED"
+]);
+
+function normalizeReasonToken(raw) {
+  const t = trimmed(raw);
+  if (t === "") return "";
+  return t.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[\s-]+/g, "_").toUpperCase();
+}
 
 export function upstreamFailureNotice(text) {
   const raw = trimmed(text);
@@ -209,6 +245,39 @@ export function upstreamFailureNotice(text) {
   return notice;
 }
 
+export function upstreamFailureFromError(err) {
+  if (!err || typeof err !== "object") return undefined;
+  const raw = trimmed(err.message);
+  if (raw === "") return undefined;
+  const direct = upstreamFailureNotice(raw);
+  if (direct) return direct;
+  const byCode = INLINE_REASON_CODE.exec(raw);
+  if (byCode) {
+    const message = trimmed(byCode[3]);
+    if (message !== "") {
+      return { status: String(byCode[2]), reason: normalizeReasonToken(byCode[1]), message };
+    }
+  }
+  const byHttp = INLINE_HTTP_ERROR.exec(raw);
+  if (byHttp) {
+    const status = String(byHttp[2] || byHttp[4] || "");
+    const reason = normalizeReasonToken(byHttp[1] || "");
+    const message = trimmed(byHttp[3] || byHttp[5] || "");
+    if (status !== "" && message !== "") {
+      return { status, reason, message };
+    }
+  }
+  return undefined;
+}
+
+export function isRetryableUpstreamNotice(notice) {
+  if (!notice || typeof notice !== "object") return false;
+  const status = trimmed(notice.status);
+  const reason = normalizeReasonToken(notice.reason);
+  if (NON_RETRYABLE_UPSTREAM_STATUS.has(status) || NON_RETRYABLE_UPSTREAM_REASON.has(reason)) return false;
+  return RETRYABLE_UPSTREAM_STATUS.has(status) || RETRYABLE_UPSTREAM_REASON.has(reason);
+}
+
 export function upstreamFailureMessage(label, notice, attempts = 1) {
   const who = trimmed(label) || "ACP";
   const detail = [notice && notice.status, notice && notice.reason].filter(Boolean).join(" ");
@@ -225,6 +294,13 @@ export function startsWithNoticeMarker(text) {
 
 export function startsWithNoticeHeader(text) {
   return typeof text === "string" && /^\s*\(?\s*agent execution terminated due to error/i.test(text);
+}
+
+export function startsWithNoticeStart(text) {
+  if (typeof text !== "string") return false;
+  return startsWithNoticeMarker(text)
+    || startsWithNoticeHeader(text)
+    || /^\s*(?:[A-Z][A-Z0-9_]{2,}\s*\(\s*code\s+\d{3}\s*\)|HTTP\s+\d{3})\b/.test(text);
 }
 
 // ── Session title generation ─────────────────────────────────────────────

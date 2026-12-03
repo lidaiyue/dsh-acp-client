@@ -141,7 +141,8 @@ export class AcpDirector {
     let evicted = 0;
     for (const [key, host] of [...this.hosts.entries()]) {
       if (!host) { this.hosts.delete(key); continue; }
-      if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0) continue;
+      const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
+      if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) continue;
       const last = Number.isFinite(host.lastActivityAt) ? host.lastActivityAt : 0;
       if (now - last < this.idleTtlMs) continue;
       this.hosts.delete(key);

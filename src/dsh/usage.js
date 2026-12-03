@@ -27,16 +27,35 @@ export function readAcpUsage(raw, opts = {}) {
   const usage = { inputTokens: toTokens(rawInput), outputTokens: toTokens(rawOutput) };
   const rawTotal = raw.totalTokens ?? raw.total_tokens;
   if (isFiniteNonNeg(rawTotal)) usage.totalTokens = toTokens(rawTotal);
-  const rawCacheRead = raw.cachedReadTokens ?? raw.cachedInputTokens ?? raw.cache_read_input_tokens;
+  const rawCacheRead = raw.cachedReadTokens ?? raw.cachedInputTokens ?? raw.cacheReadInputTokens
+    ?? raw.cacheReadTokens ?? raw.cache_read_input_tokens ?? raw.cache_read_tokens ?? raw.cached_prompt_tokens;
   if (isFiniteNonNeg(rawCacheRead)) usage.cacheReadTokens = toTokens(rawCacheRead);
-  const rawCacheWrite = raw.cachedWriteTokens ?? raw.cacheCreationTokens ?? raw.cacheWriteInputTokens ?? raw.cache_creation_input_tokens;
+  const rawCacheWrite = raw.cachedWriteTokens ?? raw.cacheCreationTokens ?? raw.cacheCreationInputTokens
+    ?? raw.cacheWriteInputTokens ?? raw.cacheWriteTokens
+    ?? raw.cache_creation_input_tokens ?? raw.cache_creation_tokens;
   if (isFiniteNonNeg(rawCacheWrite)) usage.cacheWriteTokens = toTokens(rawCacheWrite);
   const rawReasoning = raw.thoughtTokens ?? raw.reasoningTokens ?? raw.reasoningOutputTokens ?? raw.reasoning_tokens;
-  if (isFiniteNonNeg(rawReasoning)) usage.reasoningTokens = toTokens(rawReasoning);
-  if (opts && opts.subtractFoldedCache === true) {
+  if (isFiniteNonNeg(rawReasoning)) {
+    const reasoning = toTokens(rawReasoning);
+    if (reasoning <= usage.outputTokens) usage.reasoningTokens = reasoning;
+  }
+  if (opts && opts.forceSubtractFoldedCache === true) {
+    if (usage.cacheReadTokens !== undefined && usage.cacheWriteTokens === undefined) {
+      usage.cacheWriteTokens = 0;
+    }
+    const cached = (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    if (cached > 0 && usage.inputTokens >= cached) {
+      usage.inputTokens -= cached;
+    }
+    usage.totalTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + usage.outputTokens;
+  } else if (!opts || opts.subtractFoldedCache !== false) {
+    // Folded providers (Grok turn totals) put cache inside input and set total = input + output.
+    // Disjoint providers (CodeBuddy, Codex) fail that identity, so they are left alone.
+    // subtractFoldedCache: false opts out; the default follows the identity.
     const cached = (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
     if (cached > 0 && usage.inputTokens >= cached && usage.totalTokens !== undefined && usage.inputTokens + usage.outputTokens === usage.totalTokens) {
       usage.inputTokens -= cached;
+      usage.totalTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + usage.outputTokens;
     }
   }
   return usage;
@@ -45,16 +64,31 @@ export function readAcpUsage(raw, opts = {}) {
 export function extractPromptUsage(result, agentId = "") {
   if (!result || typeof result !== "object") return null;
   if (result.usage && typeof result.usage === "object") {
-    return { raw: result.usage, perTurn: agentId === "agy", subtractFoldedCache: false };
+    return { raw: result.usage, perTurn: agentId === "agy", singleRequest: false };
   }
   const meta = result._meta && typeof result._meta === "object" ? result._meta : null;
-  if (meta && meta.usage && typeof meta.usage === "object") {
-    const val = meta.inputTokens ?? meta.input_tokens;
-    const occupancy = isFiniteNonNeg(val) && toTokens(val) > 0 ? toTokens(val) : undefined;
+  if (!meta) return null;
+  const rawInput = meta.inputTokens ?? meta.input_tokens;
+  const rawOutput = meta.outputTokens ?? meta.output_tokens;
+  const occupancy = isFiniteNonNeg(rawInput) && toTokens(rawInput) > 0 ? toTokens(rawInput) : undefined;
+  // Grok's prompt response _meta carries the final single request at top level
+  // alongside the whole-turn (including subagent) rollup in _meta.usage.
+  // Prefer the single-request fields so context occupancy and decode tok/s stay exact.
+  if (isFiniteNonNeg(rawInput) && isFiniteNonNeg(rawOutput) && (toTokens(rawInput) > 0 || toTokens(rawOutput) > 0)) {
+    return {
+      raw: meta,
+      perTurn: true,
+      forceSubtractFoldedCache: true,
+      singleRequest: true,
+      ...(occupancy === undefined ? {} : { occupancy })
+    };
+  }
+  if (meta.usage && typeof meta.usage === "object") {
     return {
       raw: meta.usage,
       perTurn: true,
       subtractFoldedCache: true,
+      singleRequest: false,
       ...(occupancy === undefined ? {} : { occupancy })
     };
   }
@@ -71,7 +105,10 @@ export function readRequestUsage(raw) {
   if (isFiniteNonNeg(rawCached)) usage.cacheReadTokens = toTokens(rawCached);
   const compDetails = raw.completion_tokens_details && typeof raw.completion_tokens_details === "object" ? raw.completion_tokens_details : null;
   const rawReasoning = raw.reasoning_tokens ?? (compDetails ? compDetails.reasoning_tokens : undefined);
-  if (isFiniteNonNeg(rawReasoning)) usage.reasoningTokens = toTokens(rawReasoning);
+  if (isFiniteNonNeg(rawReasoning)) {
+    const reasoning = toTokens(rawReasoning);
+    if (reasoning <= usage.outputTokens) usage.reasoningTokens = reasoning;
+  }
   const cached = usage.cacheReadTokens ?? 0;
   if (cached > 0 && usage.inputTokens >= cached && (usage.totalTokens === undefined || usage.inputTokens + usage.outputTokens === usage.totalTokens)) {
     usage.inputTokens -= cached;
@@ -82,16 +119,11 @@ export function readRequestUsage(raw) {
 export function combineUsage(samples) {
   if (!Array.isArray(samples) || samples.length === 0) return null;
   const last = samples[samples.length - 1];
-  const merged = { inputTokens: last.inputTokens, outputTokens: 0 };
+  const merged = { inputTokens: last.inputTokens, outputTokens: last.outputTokens };
+  if (last.totalTokens !== undefined) merged.totalTokens = last.totalTokens;
   if (last.cacheReadTokens !== undefined) merged.cacheReadTokens = last.cacheReadTokens;
   if (last.cacheWriteTokens !== undefined) merged.cacheWriteTokens = last.cacheWriteTokens;
-  let reasoning = 0;
-  let hasReasoning = false;
-  for (const s of samples) {
-    merged.outputTokens += s.outputTokens;
-    if (s.reasoningTokens !== undefined) { reasoning += s.reasoningTokens; hasReasoning = true; }
-  }
-  if (hasReasoning) merged.reasoningTokens = reasoning;
+  if (last.reasoningTokens !== undefined) merged.reasoningTokens = last.reasoningTokens;
   return merged;
 }
 
@@ -134,12 +166,69 @@ export function readUsageUpdate(update) {
   return out;
 }
 
-export function usageWithOccupancy(billing, context) {
+export function usageWithOccupancy(billing, context, opts = {}) {
   const used = context && isFiniteNonNeg(context.used) ? toTokens(context.used) : undefined;
-  if (used === undefined) return billing ?? null;
-  const inputTokens = toTokens(used);
-  const outputTokens = billing && isFiniteNonNeg(billing.outputTokens) ? toTokens(billing.outputTokens) : 0;
-  const usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens };
-  if (billing && isFiniteNonNeg(billing.reasoningTokens)) usage.reasoningTokens = toTokens(billing.reasoningTokens);
-  return usage;
+  if (!billing || !isFiniteNonNeg(billing.inputTokens) || !isFiniteNonNeg(billing.outputTokens)) {
+    if (used === undefined) return billing ?? null;
+    const inputTokens = toTokens(used);
+    const outputTokens = billing && isFiniteNonNeg(billing.outputTokens) ? toTokens(billing.outputTokens) : 0;
+    const usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens };
+    if (billing && isFiniteNonNeg(billing.reasoningTokens) && toTokens(billing.reasoningTokens) <= outputTokens) {
+      usage.reasoningTokens = toTokens(billing.reasoningTokens);
+    }
+    return usage;
+  }
+  if (opts && opts.singleRequest === true) return billing;
+
+  const billingCacheRead = isFiniteNonNeg(billing.cacheReadTokens) ? toTokens(billing.cacheReadTokens) : undefined;
+  const billingCacheWrite = isFiniteNonNeg(billing.cacheWriteTokens) ? toTokens(billing.cacheWriteTokens) : undefined;
+  const billingPrompt = toTokens(billing.inputTokens) + (billingCacheRead ?? 0) + (billingCacheWrite ?? 0);
+
+  let inputTokens = toTokens(billing.inputTokens);
+  let cacheReadTokens = billingCacheRead;
+  let cacheWriteTokens = billingCacheWrite;
+  let scaled = false;
+
+  // DSH's context ring reads the last emitted usage's prompt buckets as current
+  // occupancy. When a turn-rollup bill exceeds the reported single-request
+  // occupancy, scale the prompt buckets down to occupancy while preserving
+  // the cache-hit ratio.
+  if (used !== undefined && used > 0 && billingPrompt > used) {
+    const ratio = used / billingPrompt;
+    if (cacheReadTokens !== undefined) {
+      cacheReadTokens = Math.min(used, Math.round(cacheReadTokens * ratio));
+    }
+    const remAfterRead = used - (cacheReadTokens ?? 0);
+    if (cacheWriteTokens !== undefined) {
+      cacheWriteTokens = Math.min(remAfterRead, Math.round(cacheWriteTokens * ratio));
+    }
+    inputTokens = Math.max(0, used - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0));
+    scaled = true;
+  }
+
+  let outputTokens = toTokens(billing.outputTokens);
+  let reasoningTokens = isFiniteNonNeg(billing.reasoningTokens) ? toTokens(billing.reasoningTokens) : undefined;
+  const decodeShare = opts && typeof opts.decodeShare === "number" && Number.isFinite(opts.decodeShare)
+    && opts.decodeShare > 0 && opts.decodeShare < 1
+    ? opts.decodeShare
+    : undefined;
+  if (decodeShare !== undefined) {
+    outputTokens = Math.max(0, Math.round(outputTokens * decodeShare));
+    if (reasoningTokens !== undefined) {
+      reasoningTokens = Math.min(outputTokens, Math.max(0, Math.round(reasoningTokens * decodeShare)));
+    }
+    scaled = true;
+  } else if (reasoningTokens !== undefined && reasoningTokens > outputTokens) {
+    reasoningTokens = undefined;
+    scaled = true;
+  }
+
+  if (!scaled) return billing;
+
+  const promptTotal = inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  const out = { inputTokens, outputTokens, totalTokens: promptTotal + outputTokens };
+  if (cacheReadTokens !== undefined) out.cacheReadTokens = cacheReadTokens;
+  if (cacheWriteTokens !== undefined) out.cacheWriteTokens = cacheWriteTokens;
+  if (reasoningTokens !== undefined) out.reasoningTokens = reasoningTokens;
+  return out;
 }

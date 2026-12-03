@@ -126,17 +126,19 @@ test("End-to-end: concurrent ACP v2 subagents + interleaved parent tool isolate 
   assert.ok(!sessB.events.some((e) => e.type === "tool/call" && e.data.arguments.includes("/tmp/a.txt")));
 });
 
-test("End-to-end: upstream notice retries once before tools, never after tools", async () => {
-  let calls = 0;
-  const retryHost = {
+test("End-to-end: upstream 404 retries before tools with original prompt, and mid-turn after tools with continuation prompt", async () => {
+  // 1. Pre-tool 404 retries with original prompt
+  const seenPre = [];
+  const preHost = {
     sessionId: "s1",
     command: "agy",
     loginName: "Antigravity",
-    async prompt(_i, _c, hooks) {
-      calls += 1;
-      if (calls === 1) {
+    async prompt(input, _c, hooks) {
+      seenPre.push(input);
+      if (seenPre.length === 1) {
+        hooks.onEvent({ type: "text", sessionId: "s1", text: "\n" });
         hooks.onEvent({ type: "text", sessionId: "s1", text: "Agent execution terminated due to error.\n" });
-        hooks.onEvent({ type: "text", sessionId: "s1", text: "⚠ NOT_FOUND (code 404): missing" });
+        hooks.onEvent({ type: "text", sessionId: "s1", text: "△ NOT_FOUND (code 404): Requested entity was not found.\nError ID: err-1" });
         return { stopReason: "end_turn" };
       }
       hooks.onEvent({ type: "text", sessionId: "s1", text: "Recovered" });
@@ -147,13 +149,165 @@ test("End-to-end: upstream notice retries once before tools, never after tools",
   const chunks = [];
   for await (const c of streamTurn(
     { provider: "agy", sessionId: "s-retry", messages: [{ role: "user", content: "hi" }] },
-    { director: { hostFor: () => retryHost }, ctx: { agents: { get: () => agent } }, turnRegistry: new TurnRegistry() }
+    { director: { hostFor: () => preHost }, ctx: { agents: { get: () => agent } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
   )) {
     chunks.push(c);
   }
-  assert.equal(calls, 2);
+  assert.equal(seenPre.length, 2);
+  assert.equal(seenPre[1][0].text, "hi");
   assert.equal(chunks.filter((c) => c.type === "text-delta").map((c) => c.text).join(""), "Recovered");
   assert.equal(chunks.at(-1).reason.kind, "stop");
+
+  // 2. Mid-turn 404 AFTER tools auto-retries with continuation prompt (never repeats original prompt)
+  const seenMid = [];
+  const midHost = {
+    sessionId: "s2",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(input, _c, hooks) {
+      seenMid.push(input);
+      if (seenMid.length === 1) {
+        hooks.onEvent({
+          type: "tool", sessionId: "s2", toolCallId: "rd-1", name: "read",
+          status: "completed", rawInput: { file_path: "/tmp/a.js" }, rawOutput: "ok"
+        });
+        hooks.onEvent({ type: "text", sessionId: "s2", text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n" });
+        return { stopReason: "end_turn" };
+      }
+      hooks.onEvent({ type: "text", sessionId: "s2", text: "Continued seamlessly" });
+      return { stopReason: "end_turn" };
+    }
+  };
+  const midAgent = { id: "s-mid", session: { id: "s-mid", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const midRegistry = new TurnRegistry();
+  const midDeps = {
+    director: { hostFor: () => midHost },
+    ctx: { agents: { get: () => midAgent } },
+    turnRegistry: midRegistry,
+    config: { retryBackoffMs: 0 }
+  };
+  const step1 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "s-mid", messages: [{ role: "user", content: "inspect files" }] }, midDeps)) {
+    step1.push(c);
+  }
+  assert.equal(step1.at(-1).reason.kind, "tool-calls");
+  const calls1 = step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  const batch1 = await executeAcpToolBatch({ calls: calls1, agent: midAgent, log: { turn: 1, step: 1 } }, midRegistry);
+  assert.equal(batch1.concluded, false);
+
+  const step2 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: "s-mid", messages: [{ role: "user", content: "inspect files" }, { role: "tool", content: "ok" }] }, midDeps)) {
+    step2.push(c);
+  }
+  assert.equal(seenMid.length, 2);
+  assert.notEqual(seenMid[1][0].text, "inspect files", "mid-turn retry must send continuation prompt instead of repeating original prompt");
+  assert.match(seenMid[1][0].text, /Continue/i);
+  assert.equal(step2.filter((c) => c.type === "text-delta").map((c) => c.text).join(""), "Continued seamlessly");
+  assert.equal(step2.at(-1).reason.kind, "stop");
+  const thoughts = step2.filter((c) => c.type === "reasoning-delta").map((c) => c.text).join("");
+  assert.match(thoughts, /404 NOT_FOUND.*自动续接重试/);
+});
+
+test("End-to-end: upstream retry caps at max attempts, skips non-retryable 401/400, recovers RPC 404, and cancels cleanly during backoff", async () => {
+  // 1. Exhausted 404 retries report retry count
+  let failCalls = 0;
+  const always404 = {
+    sessionId: "s-fail",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_i, _c, hooks) {
+      failCalls += 1;
+      hooks.onEvent({ type: "text", sessionId: "s-fail", text: "⚠ NOT_FOUND (code 404): Requested entity was not found." });
+      return { stopReason: "end_turn" };
+    }
+  };
+  const agentFail = { id: "s-fail", session: { id: "s-fail", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const failChunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-fail", messages: [{ role: "user", content: "go" }] },
+    { director: { hostFor: () => always404 }, ctx: { agents: { get: () => agentFail } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+  )) {
+    failChunks.push(c);
+  }
+  assert.equal(failCalls, 3);
+  assert.equal(failChunks.at(-1).reason.kind, "error");
+  assert.match(failChunks.at(-1).reason.failure.message, /404 NOT_FOUND.*已自动重试 2 次仍失败/);
+
+  // 2. Non-retryable 401 does NOT retry
+  let authCalls = 0;
+  const authHost = {
+    sessionId: "s-auth",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_i, _c, hooks) {
+      authCalls += 1;
+      hooks.onEvent({ type: "text", sessionId: "s-auth", text: "⚠ UNAUTHENTICATED (code 401): token expired" });
+      return { stopReason: "end_turn" };
+    }
+  };
+  const agentAuth = { id: "s-auth", session: { id: "s-auth", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const authChunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-auth", messages: [{ role: "user", content: "go" }] },
+    { director: { hostFor: () => authHost }, ctx: { agents: { get: () => agentAuth } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+  )) {
+    authChunks.push(c);
+  }
+  assert.equal(authCalls, 1);
+  assert.equal(authChunks.at(-1).reason.kind, "error");
+  assert.match(authChunks.at(-1).reason.failure.message, /401 UNAUTHENTICATED.*本轮已中止/);
+
+  // 3. Transient RPC transport 404 error recovers automatically
+  let rpcCalls = 0;
+  const rpcHost = {
+    sessionId: "s-rpc",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_i, _c, hooks) {
+      rpcCalls += 1;
+      if (rpcCalls === 1) {
+        throw new Error("generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.");
+      }
+      hooks.onEvent({ type: "text", sessionId: "s-rpc", text: "RPC recovered" });
+      return { stopReason: "end_turn" };
+    }
+  };
+  const agentRpc = { id: "s-rpc", session: { id: "s-rpc", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const rpcChunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-rpc", messages: [{ role: "user", content: "go" }] },
+    { director: { hostFor: () => rpcHost }, ctx: { agents: { get: () => agentRpc } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+  )) {
+    rpcChunks.push(c);
+  }
+  assert.equal(rpcCalls, 2);
+  assert.equal(rpcChunks.filter((c) => c.type === "text-delta").map((c) => c.text).join(""), "RPC recovered");
+  assert.equal(rpcChunks.at(-1).reason.kind, "stop");
+
+  // 4. Aborting during backoff stops immediately without firing retry
+  let abortCalls = 0;
+  const ac = new AbortController();
+  const abortHost = {
+    sessionId: "s-abort",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_i, _c, hooks) {
+      abortCalls += 1;
+      hooks.onEvent({ type: "text", sessionId: "s-abort", text: "⚠ NOT_FOUND (code 404): Requested entity was not found." });
+      setTimeout(() => ac.abort(), 15);
+      return { stopReason: "end_turn" };
+    }
+  };
+  const agentAbort = { id: "s-abort", session: { id: "s-abort", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const abortChunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-abort", signal: ac.signal, messages: [{ role: "user", content: "go" }] },
+    { director: { hostFor: () => abortHost }, ctx: { agents: { get: () => agentAbort } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 500 } }
+  )) {
+    abortChunks.push(c);
+  }
+  assert.equal(abortCalls, 1);
+  assert.equal(abortChunks.at(-1).reason.kind, "aborted");
 });
 
 test("HTTP loopback guard & web client directoryFor proxy memoization", () => {
@@ -254,7 +408,7 @@ test("Cordis plugin apply() mounts llm, webServer, and agents cleanly without to
   };
   apply(ctx, { reloadGraceMs: 0 });
   assert.ok(provided.acpModelScope);
-  assert.deepEqual(injected.sort(), ["agents", "llm", "webServer"]);
+  assert.deepEqual(injected.sort(), ["agentPresets", "agents", "llm", "webServer"]);
   assert.ok(!injected.includes("subagents"), "must not register fake startActivation provider");
   for (const dispose of effects) dispose();
 });
