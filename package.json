@@ -1,7 +1,7 @@
 {
   "name": "dsh-acp-client",
   "version": "0.4.1",
-  "description": "Use official ACP agents (CodeBuddy, Claude, Codex, Grok, and Antigravity) from the DSH Agent preset picker and main conversation.",
+  "description": "Use ACP agents (CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen) from the DSH Agent preset picker and main conversation.",
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -55,7 +55,11 @@
     "claude",
     "codex",
     "grok",
-    "antigravity"
+    "antigravity",
+    "kimi",
+    "glm",
+    "minimax",
+    "qwen"
   ],
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-llm": {

@@ -4,7 +4,7 @@
 
 同一个模型在自家 Harness 上往往表现更好，但频繁切换工具很割裂。
 
-`dsh-acp-client` 通过官方 [ACP](https://agentclientprotocol.com)（stdio）把本机 CodeBuddy、Claude、Codex、Grok、Antigravity CLI 接入 DeepSeek Harness Web——**一套界面，跑各自原生的 Harness、工具和登录态**。
+`dsh-acp-client` 通过官方 [ACP](https://agentclientprotocol.com)（stdio）把本机 CodeBuddy、Claude、Codex、Grok、Antigravity、Kimi、GLM、MiniMax、Qwen CLI 接入 DeepSeek Harness Web。
 
 ![在 DSH Web 中使用 Codex 预设](screenshots/acp-codex.png)
 
@@ -19,8 +19,12 @@
 | Codex | 官方 `codex-acp` | `npx -y @agentclientprotocol/codex-acp@2.10.0` |
 | Grok | `grok agent stdio` | `npx -y @xai-official/grok@1.0.90 agent stdio` |
 | Antigravity | `agy acp` | 无 |
+| Kimi Code | `kimi acp` | `npx -y @moonshot-ai/kimi-code acp` |
+| GLM | `glm-acp-agent` | `npx -y glm-acp-agent` |
+| MiniMax Code | `mcode acp` | `npx -y -p @minimax-ai/code mcode acp` |
+| Qwen Code | `qwen --acp` | `npx -y @qwen-code/qwen-code --acp` |
 
-> `claude` / `codex` 通过 `CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH` 复用已有登录；Grok 需 `grok login`（或 `XAI_API_KEY`）；Antigravity 需 `agy acp --login`。
+> `claude` / `codex` 通过 `CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH` 复用已有登录；Grok 需 `grok login`（或 `XAI_API_KEY`）；Antigravity 需 `agy acp --login`；Kimi 需 `kimi acp --login`；MiniMax 需 `mcode login`；Qwen 在 `qwen` 内执行 `/auth`。
 
 ## 安装
 

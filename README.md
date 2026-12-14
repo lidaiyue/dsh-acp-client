@@ -4,7 +4,7 @@ English | [中文](README.zh-CN.md)
 
 The same model often performs better on its own harness, but constantly switching tools breaks your flow.
 
-`dsh-acp-client` connects your local CodeBuddy, Claude, Codex, Grok, and Antigravity CLIs to DeepSeek Harness Web via official [ACP](https://agentclientprotocol.com) (stdio) — **one UI, each agent's own native harness, tools, and login**.
+`dsh-acp-client` connects local CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen CLIs to DeepSeek Harness Web via [ACP](https://agentclientprotocol.com) (stdio).
 
 ![Codex preset in DSH Web](screenshots/acp-codex.png)
 
@@ -19,8 +19,12 @@ Sign in once with each official CLI in your terminal. Sessions require a workspa
 | Codex | official `codex-acp` | `npx -y @agentclientprotocol/codex-acp@2.10.0` |
 | Grok | `grok agent stdio` | `npx -y @xai-official/grok@1.0.90 agent stdio` |
 | Antigravity | `agy acp` | none |
+| Kimi Code | `kimi acp` | `npx -y @moonshot-ai/kimi-code acp` |
+| GLM | `glm-acp-agent` | `npx -y glm-acp-agent` |
+| MiniMax Code | `mcode acp` | `npx -y -p @minimax-ai/code mcode acp` |
+| Qwen Code | `qwen --acp` | `npx -y @qwen-code/qwen-code --acp` |
 
-> `claude` / `codex` reuse existing logins via `CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`. Grok: `grok login` (or `XAI_API_KEY`). Antigravity: `agy acp --login`.
+> `claude` / `codex` reuse existing logins via `CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`. Grok: `grok login` (or `XAI_API_KEY`). Antigravity: `agy acp --login`. Kimi: `kimi acp --login`. MiniMax: `mcode login`. Qwen: `/auth` inside `qwen`.
 
 ## Install
 

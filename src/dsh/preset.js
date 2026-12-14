@@ -128,9 +128,14 @@ function deferSelect(fn) {
   return () => { if (handle !== undefined) { clearImmediate(handle); handle = undefined; } };
 }
 
-function hasAcpSelection(current, provider) {
+function hasAcpSelection(current, provider, models) {
   if (!isObject(current)) return false;
-  return current.provider === provider && trimmed(current.model) !== "" && current.model !== DUMMY_MODEL;
+  const model = trimmed(current.model);
+  if (current.provider !== provider || model === "" || model === DUMMY_MODEL) return false;
+  if (Array.isArray(models) && models.length > 0) {
+    return models.some((m) => m && trimmed(m.id) === model);
+  }
+  return true;
 }
 
 export async function pickOrdinaryFromCtx(ctx, config = {}) {
@@ -177,6 +182,7 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
     const catalog = catalogs && typeof catalogs.get === "function" ? catalogs.get(presetId) : undefined;
     if (def && agent && agent.model) {
       let stopped = false;
+      let refreshSettled = !(catalog && typeof catalog.refresh === "function");
       let cancelRun;
       let stopCatalog;
       const teardown = () => {
@@ -184,29 +190,47 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
         if (stopCatalog) { try { stopCatalog(); } catch {} stopCatalog = undefined; }
         if (cancelRun) { cancelRun(); cancelRun = undefined; }
       };
+      const applySelection = () => {
+        if (stopped) return;
+        const snap = catalog && typeof catalog.snapshot === "function" ? catalog.snapshot() : { currentId: "", models: [] };
+        const models = Array.isArray(snap.models) ? snap.models : [];
+        const cur = typeof agent.model.current === "function" ? agent.model.current() : undefined;
+        if (hasAcpSelection(cur, def.provider, models)) {
+          if (refreshSettled) teardown();
+          return;
+        }
+        const model = trimmed(snap.currentId);
+        if (model !== "" && model !== DUMMY_MODEL) {
+          try { agent.model.select({ provider: def.provider, model }); } catch {}
+          if (refreshSettled) teardown();
+        }
+      };
       const schedule = () => {
         if (stopped || cancelRun) return;
         cancelRun = deferSelect(() => {
           cancelRun = undefined;
-          if (stopped) return;
-          const cur = typeof agent.model.current === "function" ? agent.model.current() : undefined;
-          if (hasAcpSelection(cur, def.provider)) { teardown(); return; }
-          const snap = catalog && typeof catalog.snapshot === "function" ? catalog.snapshot() : { currentId: "" };
-          const model = trimmed(snap.currentId);
-          if (model !== "" && model !== DUMMY_MODEL) {
-            agent.model.select({ provider: def.provider, model });
-            teardown();
-          }
+          applySelection();
         });
       };
       if (catalog && typeof catalog.onChange === "function") stopCatalog = catalog.onChange(schedule);
+      // Apply cached selection immediately so agent-preset/selected and
+      // model/selection land together without flashing "请选择模型".
+      applySelection();
       // Entering the preset is the moment its picker needs a current catalog.
-      // Force one read instead of relying on a timer; when an ACP session is
-      // already live its session/new result is reused without a new process.
+      // Force one read instead of relying on a timer; keep watching until it
+      // settles so a fresh catalog can replace any stale cached selection.
       if (catalog && typeof catalog.refresh === "function") {
-        try { Promise.resolve(catalog.refresh({ force: true })).catch(() => {}); } catch {}
+        try {
+          Promise.resolve(catalog.refresh({ force: true }))
+            .catch(() => {})
+            .finally(() => {
+              refreshSettled = true;
+              if (!stopped) schedule();
+            });
+        } catch {
+          refreshSettled = true;
+        }
       }
-      schedule();
       stop = teardown;
     }
   } else if (agent && agent.model && typeof ordinaryPicker === "function") {

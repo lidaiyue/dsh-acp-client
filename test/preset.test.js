@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { apply } from "../src/index.js";
+import { agentByPreset, BUILTIN_AGENTS, resolveLaunch } from "../src/dsh/agents.js";
+import { buildUpdateTargets } from "../src/dsh/updater.js";
 import {
   AGENT_PRESET_SETTINGS_NS,
   guardDefaultPresetResolution,
@@ -12,6 +15,50 @@ import {
 function makeNotFoundError(id) {
   return Object.assign(new Error(`Unknown agent preset: ${id}`), { code: "agent-preset/not-found" });
 }
+
+test("built-in vendor presets resolve to their ACP CLI commands, npx fallbacks, cordis.patch.yml, client defaults, and updater targets", () => {
+  const expected = {
+    kimi: { bin: "kimi", args: ["acp"], npxArgs: ["-y", "@moonshot-ai/kimi-code", "acp"] },
+    glm: { bin: "glm-acp-agent", args: [], npxArgs: ["-y", "glm-acp-agent"] },
+    minimax: { bin: "mcode", args: ["acp"], npxArgs: ["-y", "-p", "@minimax-ai/code", "mcode", "acp"] },
+    qianwen: { bin: "qwen", args: ["--acp"], npxArgs: ["-y", "@qwen-code/qwen-code", "--acp"] }
+  };
+  for (const [id, spec] of Object.entries(expected)) {
+    const def = agentByPreset(id);
+    assert.ok(def);
+    assert.deepEqual(resolveLaunch(id, {}, { which: () => `/usr/local/bin/${spec.bin}` }), {
+      command: `/usr/local/bin/${spec.bin}`,
+      args: spec.args,
+      env: undefined,
+      agentId: id,
+      loginName: def.name,
+      source: "path"
+    });
+    assert.deepEqual(resolveLaunch(id, {}, { which: () => undefined }), {
+      command: "npx",
+      args: spec.npxArgs,
+      env: undefined,
+      agentId: id,
+      loginName: def.name,
+      source: "npx"
+    });
+  }
+  assert.equal(BUILTIN_AGENTS.length, 9);
+
+  // Every built-in agent must be registered in cordis.patch.yml, client defaults, and updater targets.
+  const patchYml = readFileSync(new URL("../cordis.patch.yml", import.meta.url), "utf8");
+  const clientJs = readFileSync(new URL("../src/client.js", import.meta.url), "utf8");
+  const updaterAgentIds = new Set(buildUpdateTargets().map((t) => t.agentId).filter(Boolean));
+  for (const agent of BUILTIN_AGENTS) {
+    assert.match(patchYml, new RegExp(`id:\\s*preset-${agent.id}\\b`), `cordis.patch.yml missing preset-${agent.id}`);
+    assert.match(patchYml, new RegExp(`\\n\\s+id:\\s*${agent.id}\\b`), `cordis.patch.yml missing config.id ${agent.id}`);
+    assert.match(clientJs, new RegExp(`\\b${agent.id}:\\s*"${agent.id}"`), `src/client.js DEFAULT_ACP_PROVIDERS missing ${agent.id}`);
+    assert.ok(updaterAgentIds.has(agent.id), `src/dsh/updater.js missing target for ${agent.id}`);
+  }
+  assert.doesNotMatch(patchYml, /经 ACP 接入/);
+  assert.equal((patchYml.match(/^\s+description:\s*''$/gm) || []).length, BUILTIN_AGENTS.length);
+  assert.throws(() => resolveLaunch("nonexistent-agent", {}, { which: () => "/bin/codebuddy" }), { code: "UNKNOWN_ACP_AGENT" });
+});
 
 function makeFakeRegistry({ presets, defaultId = "standard", selectedDefault } = {}) {
   const map = new Map(presets.map((p) => [p.id, { ...p }]));

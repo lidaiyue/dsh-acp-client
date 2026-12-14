@@ -8,7 +8,7 @@
 
 import { AcpDirector } from "./dsh/director.js";
 import { AcpLlmAdapter } from "./dsh/adapter.js";
-import { listAgents } from "./dsh/agents.js";
+import { BUILTIN_AGENTS, listAgents } from "./dsh/agents.js";
 import { ModelCatalog, createCatalogCacheStore, formatCatalogFailure, logCatalogFailure, refreshCwd } from "./dsh/models.js";
 import {
   AGENT_PRESET_SETTINGS_NS,
@@ -80,10 +80,12 @@ function runtimeHostOf(ctx) {
   return globalThis;
 }
 
+const BUILTIN_RUNTIME_KEY = BUILTIN_AGENTS.map((a) => a.id).join(",");
+
 function acquireRuntime(ctx, config) {
   const host = runtimeHostOf(ctx);
   let runtime = host[RUNTIME_KEY];
-  if (runtime && runtime.director && runtime.turnRegistry) {
+  if (runtime && runtime.director && runtime.turnRegistry && runtime.builtinKey === BUILTIN_RUNTIME_KEY) {
     if (runtime.detachTimer != null) { clearTimeout(runtime.detachTimer); runtime.detachTimer = null; }
     runtime.director.updateConfig(config);
     for (const turn of runtime.turnRegistry.turns.values()) {
@@ -93,13 +95,28 @@ function acquireRuntime(ctx, config) {
     runtime.owners += 1;
     return { host, runtime };
   }
+  if (runtime) {
+    if (runtime.detachTimer != null) { clearTimeout(runtime.detachTimer); runtime.detachTimer = null; }
+    if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
+    try { runtime.turnRegistry?.clear(); } catch {}
+    try { runtime.director?.dispose(); } catch {}
+  }
   const director = new AcpDirector(config, { sessionStore: createSessionStore() });
   const turnRegistry = new TurnRegistry();
   const updater = new AcpUpdater({ config, director });
   const boundAgents = new WeakSet();
   const onExit = () => { try { director.dispose(); } catch {} };
   try { process.once("exit", onExit); } catch {}
-  runtime = { director, turnRegistry, updater, boundAgents, owners: 1, detachTimer: null, onExit };
+  runtime = {
+    builtinKey: BUILTIN_RUNTIME_KEY,
+    director,
+    turnRegistry,
+    updater,
+    boundAgents,
+    owners: 1,
+    detachTimer: null,
+    onExit
+  };
   host[RUNTIME_KEY] = runtime;
   return { host, runtime };
 }

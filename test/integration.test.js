@@ -365,6 +365,34 @@ test("HTTP loopback guard & web client directoryFor proxy memoization", () => {
   const w2 = models.directoryFor("s1");
   assert.equal(w1, w2);
   assert.equal(w1.store, w2.store);
+
+  // Background catalog reload ("loading") must not flash loading state when scoped groups/failures already exist.
+  let rawSnap = {
+    status: "loading",
+    groups: [{ id: "glm", models: [{ id: "glm-5.4" }] }],
+    failures: [],
+    current: { provider: "glm", model: "glm-5.4" }
+  };
+  const scopedDir = {
+    store: { getSnapshot: () => rawSnap, subscribe: () => () => {} },
+    load: async () => rawSnap,
+    select: async () => ({ ok: true })
+  };
+  const models2 = { directoryFor: () => scopedDir };
+  const sessions2 = {
+    binding: () => ({
+      session: {
+        projections: {
+          faceOf: () => ({ getSnapshot: () => "glm", subscribe: () => () => {} })
+        }
+      }
+    })
+  };
+  loaded.bindScopedModelDirectories({ modelDirectories: models2, sessions: sessions2 });
+  const snapLoading = models2.directoryFor("s2").store.getSnapshot();
+  assert.equal(snapLoading.status, "ready");
+  assert.equal(snapLoading.groups.length, 1);
+  assert.equal(snapLoading.routable, true);
 });
 
 test("web client registers composer live stats, settings updates & header badge slots with React", () => {

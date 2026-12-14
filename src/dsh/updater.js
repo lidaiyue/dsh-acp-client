@@ -16,7 +16,11 @@ import {
   CODEBUDDY_ID,
   CLAUDE_ID,
   CODEX_ID,
+  GLM_ID,
   GROK_ID,
+  KIMI_ID,
+  MINIMAX_ID,
+  QIANWEN_ID,
   clearResolutionCache,
   isOfficialCodexAcp,
   overlayFor,
@@ -340,6 +344,49 @@ export function buildUpdateTargets() {
       nativeUpdateArgs: ["update"],
       checkSupported: false,
       npxFallback: false
+    },
+    {
+      id: "kimi",
+      kind: "agent",
+      group: "agent",
+      agentId: KIMI_ID,
+      name: "Kimi Code CLI",
+      npmPackage: "@moonshot-ai/kimi-code",
+      binaries: ["kimi"],
+      npxFallback: true
+    },
+    {
+      id: "glm",
+      kind: "agent",
+      group: "agent",
+      agentId: GLM_ID,
+      name: "GLM ACP Agent",
+      npmPackage: "glm-acp-agent",
+      binaries: ["glm-acp-agent"],
+      supportsVersionFlag: false,
+      npxFallback: true
+    },
+    {
+      id: "minimax",
+      kind: "agent",
+      group: "agent",
+      agentId: MINIMAX_ID,
+      name: "MiniMax Code CLI",
+      npmPackage: "@minimax-ai/code",
+      binaries: ["mcode"],
+      nativeUpdateArgs: ["update"],
+      npxFallback: true
+    },
+    {
+      id: "qianwen",
+      kind: "agent",
+      group: "agent",
+      agentId: QIANWEN_ID,
+      name: "Qwen Code CLI",
+      npmPackage: "@qwen-code/qwen-code",
+      binaries: ["qwen"],
+      nativeUpdateArgs: ["update"],
+      npxFallback: true
     }
   ];
 }
@@ -372,14 +419,22 @@ export class AcpUpdater {
     }
   }
 
+  #cacheMatchesTargets(report) {
+    if (!report || !Array.isArray(report.items) || report.items.length !== TARGET_LIST.length) return false;
+    const ids = new Set(report.items.map((x) => (isObject(x) && typeof x.id === "string" ? x.id : "")));
+    return TARGET_LIST.every((t) => ids.has(t.id));
+  }
+
   #hydrateCache() {
     const raw = readJsonFileSafe(this.cachePath);
     if (!raw || !Array.isArray(raw.items)) return null;
-    return {
+    const items = raw.items.filter((x) => isObject(x) && typeof x.id === "string");
+    const hydrated = {
       checkedAt: Number.isFinite(raw.checkedAt) ? raw.checkedAt : 0,
       availableCount: Number.isFinite(raw.availableCount) ? raw.availableCount : 0,
-      items: raw.items.filter((x) => isObject(x) && typeof x.id === "string")
+      items
     };
+    return this.#cacheMatchesTargets(hydrated) ? hydrated : null;
   }
 
   #exec(cmd, args, opts = {}) {
@@ -514,6 +569,7 @@ export class AcpUpdater {
       const fromPkg = extractSemver(pkg && pkg.version);
       if (fromPkg) return fromPkg;
     }
+    if (target.supportsVersionFlag === false) return null;
     const args = [...resolved.execArgsPrefix, "--version"];
     const res = await this.#exec(resolved.execCommand, args, { timeoutMs: 5_000 });
     const text = `${res.stdout || ""}\n${res.stderr || ""}`;
@@ -707,6 +763,7 @@ export class AcpUpdater {
     }
 
     const fresh = this._cachedReport
+      && this.#cacheMatchesTargets(this._cachedReport)
       && this.ttlMs > 0
       && Date.now() - this._cachedReport.checkedAt < this.ttlMs;
     if (!force && fresh) {

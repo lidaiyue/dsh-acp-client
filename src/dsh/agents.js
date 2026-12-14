@@ -13,6 +13,10 @@ export const CLAUDE_ID = "claude";
 export const CODEX_ID = "codex";
 export const GROK_ID = "grok";
 export const AGY_ID = "agy";
+export const KIMI_ID = "kimi";
+export const GLM_ID = "glm";
+export const MINIMAX_ID = "minimax";
+export const QIANWEN_ID = "qianwen";
 
 export const OFFICIAL_CODEX_PACKAGE = "@agentclientprotocol/codex-acp";
 
@@ -21,7 +25,6 @@ export const BUILTIN_AGENTS = Object.freeze([
     id: CODEBUDDY_ID,
     provider: CODEBUDDY_ID,
     name: "CodeBuddy",
-    description: "经 ACP 接入本机 CodeBuddy CLI",
     pathBinaries: Object.freeze(["codebuddy"]),
     pathArgs: Object.freeze(["--acp"]),
     npxSpec: null,
@@ -33,7 +36,6 @@ export const BUILTIN_AGENTS = Object.freeze([
     id: CLAUDE_ID,
     provider: CLAUDE_ID,
     name: "Claude",
-    description: "经 ACP 接入本机 Claude CLI",
     pathBinaries: Object.freeze(["claude-agent-acp"]),
     pathArgs: Object.freeze([]),
     npxSpec: "@agentclientprotocol/claude-agent-acp@0.111.0",
@@ -45,7 +47,6 @@ export const BUILTIN_AGENTS = Object.freeze([
     id: CODEX_ID,
     provider: CODEX_ID,
     name: "Codex",
-    description: "经 ACP 接入本机 Codex CLI",
     pathBinaries: Object.freeze(["codex-acp"]),
     pathArgs: Object.freeze([]),
     npxSpec: "@agentclientprotocol/codex-acp@2.10.0",
@@ -58,7 +59,6 @@ export const BUILTIN_AGENTS = Object.freeze([
     id: GROK_ID,
     provider: GROK_ID,
     name: "Grok",
-    description: "经 ACP 接入本机 Grok Build CLI",
     pathBinaries: Object.freeze(["grok"]),
     pathArgs: Object.freeze(["agent", "stdio"]),
     npxSpec: "@xai-official/grok@1.0.90",
@@ -70,14 +70,23 @@ export const BUILTIN_AGENTS = Object.freeze([
     id: AGY_ID,
     provider: AGY_ID,
     name: "Antigravity",
-    description: "经 ACP 接入本机 Antigravity CLI",
     pathBinaries: Object.freeze(["agy"]),
     pathArgs: Object.freeze(["acp"]),
     npxSpec: null,
     requireOfficialPackage: false,
     companionBinary: null,
     executableEnv: null
-  })
+  }),
+  ...[
+    { id: KIMI_ID, name: "Kimi Code", bin: "kimi", args: ["acp"], npx: "@moonshot-ai/kimi-code", npxBin: null },
+    { id: GLM_ID, name: "GLM", bin: "glm-acp-agent", args: [], npx: "glm-acp-agent", npxBin: null },
+    { id: MINIMAX_ID, name: "MiniMax Code", bin: "mcode", args: ["acp"], npx: "@minimax-ai/code", npxBin: "mcode" },
+    { id: QIANWEN_ID, name: "Qwen Code", bin: "qwen", args: ["--acp"], npx: "@qwen-code/qwen-code", npxBin: null }
+  ].map((a) => Object.freeze({
+    id: a.id, provider: a.id, name: a.name,
+    pathBinaries: Object.freeze([a.bin]), pathArgs: Object.freeze(a.args),
+    npxSpec: a.npx, npxBin: a.npxBin, requireOfficialPackage: false, companionBinary: null, executableEnv: null
+  }))
 ]);
 
 const BUILTIN_BY_ID = new Map(BUILTIN_AGENTS.map((a) => [a.id, a]));
@@ -96,7 +105,7 @@ export function listAgents(config = {}) {
       id,
       provider: id,
       name: trimmed(spec.name) || id,
-      description: trimmed(spec.description) || `经 ACP 接入 ${id}`,
+      ...(trimmed(spec.description) ? { description: trimmed(spec.description) } : {}),
       pathBinaries: [trimmed(spec.command)],
       pathArgs: Array.isArray(spec.args) ? spec.args.filter((x) => typeof x === "string") : [],
       npxSpec: null,
@@ -277,9 +286,16 @@ export function overlayFor(config, agentId) {
 }
 
 export function resolveLaunch(agentIdOrDef, config = {}, hooks = {}) {
-  const agent = isObject(agentIdOrDef)
-    ? agentIdOrDef
-    : (agentById(agentIdOrDef, config) || agentById(CODEBUDDY_ID, config));
+  let agent;
+  if (isObject(agentIdOrDef)) {
+    agent = agentIdOrDef;
+  } else {
+    const key = trimmed(agentIdOrDef);
+    agent = key === "" ? agentById(CODEBUDDY_ID, config) : agentById(key, config);
+    if (!agent) {
+      throw Object.assign(new Error(`Unknown ACP agent: ${key}`), { code: "UNKNOWN_ACP_AGENT" });
+    }
+  }
   const overlay = overlayFor(config, agent.id);
   const which = typeof hooks.which === "function" ? hooks.which : whichSync;
   const envParts = [];
@@ -320,9 +336,13 @@ export function resolveLaunch(agentIdOrDef, config = {}, hooks = {}) {
   }
 
   if (trimmed(agent.npxSpec) !== "") {
+    const npxBin = trimmed(agent.npxBin);
+    const npxPrefix = npxBin !== ""
+      ? ["-y", "-p", trimmed(agent.npxSpec), npxBin]
+      : ["-y", trimmed(agent.npxSpec)];
     return {
       command: "npx",
-      args: ["-y", trimmed(agent.npxSpec), ...stringArgs(overlay.args, defaultArgs)],
+      args: [...npxPrefix, ...stringArgs(overlay.args, defaultArgs)],
       env,
       agentId: agent.id,
       loginName: agent.name,

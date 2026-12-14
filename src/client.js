@@ -33,7 +33,11 @@ window.__ModuleLoader__.load({
       claude: "claude",
       codex: "codex",
       grok: "grok",
-      agy: "agy"
+      agy: "agy",
+      kimi: "kimi",
+      glm: "glm",
+      minimax: "minimax",
+      qianwen: "qianwen"
     };
 
     let acpProviders = Object.assign({}, DEFAULT_ACP_PROVIDERS);
@@ -240,7 +244,8 @@ window.__ModuleLoader__.load({
       ".dsh-acp-popover-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }",
       ".dsh-acp-popover-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px; border-radius: 8px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); }",
       ".dsh-acp-popover-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; border-top: 0.5px solid var(--dsw-alias-border-l2); }",
-      ".dsh-acp-output { margin-top: 4px; padding: 6px 8px; border-radius: 6px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover)); font-family: monospace; font-size: 11px; white-space: pre-wrap; max-height: 120px; overflow-y: auto; }"
+      ".dsh-acp-output { margin-top: 4px; padding: 6px 8px; border-radius: 6px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover)); font-family: monospace; font-size: 11px; white-space: pre-wrap; max-height: 120px; overflow-y: auto; }",
+      '[class*="itemDesc"]:empty, [class*="cardDesc"]:empty { display: none; }'
     ].join("\n");
 
     const updateState = {
@@ -506,10 +511,17 @@ window.__ModuleLoader__.load({
           ? failures.filter((f) => f && f.id === scope.provider)
           : failures.filter((f) => f && !isAcpProviderId(f.id));
         const current = state && state.current !== undefined ? state.current : null;
-        const routable = !state || state.status !== "ready"
+        const hasScopedData = nextGroups.length > 0 || nextFailures.length > 0;
+        const nextStatus = state && state.status === "loading" && hasScopedData ? "ready" : (state && state.status);
+        const routable = !state || nextStatus !== "ready"
           ? (state && state.routable !== undefined ? state.routable : null)
           : Boolean(current && nextGroups.some((g) => g.id === current.provider && Array.isArray(g.models) && g.models.some((m) => m && m.id === current.model)));
-        return Object.assign({}, state, { groups: nextGroups, failures: nextFailures, routable });
+        return Object.assign({}, state, {
+          groups: nextGroups,
+          failures: nextFailures,
+          ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+          routable
+        });
       };
 
       const original = models.directoryFor.bind(models);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -96,7 +96,11 @@ test("AcpUpdater.getReport checks plugin + built-in CLIs, isolates errors, respe
       "codex-acp": { path: "/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/bin.js", ver: "2.13.0" },
       codex: { path: "/usr/local/bin/codex", ver: "0.174.0" },
       grok: { path: "/Users/test/.local/bin/grok", ver: "1.0.90" },
-      agy: { path: "/Applications/Antigravity.app/Contents/Resources/app/bin/agy", ver: "1.5.26" }
+      agy: { path: "/Applications/Antigravity.app/Contents/Resources/app/bin/agy", ver: "1.5.26" },
+      kimi: null,
+      "glm-acp-agent": { path: "/opt/npm/lib/node_modules/glm-acp-agent/dist/index.js", ver: "1.21.0" },
+      mcode: null,
+      qwen: null
     };
 
     const execCalls = [];
@@ -194,10 +198,49 @@ test("AcpUpdater.getReport checks plugin + built-in CLIs, isolates errors, respe
     assert.equal(agy.checkSupported, false);
     assert.equal(agy.updateSupported, true);
 
+    const glm = r3.items.find((i) => i.id === "glm");
+    assert.equal(glm.installed, true);
+    assert.equal(execCalls.some(([cmd]) => cmd.endsWith("glm-acp-agent")), false);
+
     // Force refresh bypasses cache.
     await updater.getReport({ force: true });
     assert.ok(fetchCalls > firstFetchCalls);
     assert.ok(execCalls.length > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AcpUpdater invalidates disk cache when new targets are added", async () => {
+  const dir = makeTempDir("dsh-acp-stale-cache-");
+  try {
+    const cachePath = join(dir, "update-cache.json");
+    writeFileSync(cachePath, JSON.stringify({
+      checkedAt: Date.now(),
+      availableCount: 0,
+      items: [{ id: PLUGIN_TARGET_ID, status: "up-to-date" }]
+    }));
+    let fetchCalls = 0;
+    const updater = new AcpUpdater({
+      pluginRoot: dir,
+      cachePath,
+      ttlMs: 60_000,
+      hooks: {
+        hasGitRepo: () => false,
+        readPackageJson: () => ({ name: "dsh-acp-client", version: "0.4.1" }),
+        which: () => null,
+        fetch: async () => {
+          fetchCalls += 1;
+          return { ok: true, json: async () => ({ version: "1.0.0" }) };
+        }
+      }
+    });
+    const report = await updater.getReport({ force: false });
+    assert.ok(fetchCalls > 0);
+    assert.equal(report.items.length, buildUpdateTargets().length);
+    for (const id of ["kimi", "glm", "minimax", "qianwen"]) {
+      assert.ok(report.items.some((i) => i.id === id), `missing target ${id}`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

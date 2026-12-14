@@ -11,8 +11,15 @@ import { explainAgentError } from "../protocol/runtime.js";
 
 export const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 export const RETRY_INTERVAL_MS = 30 * 1000;
+export const AUTH_RETRY_INTERVAL_MS = 5 * 60 * 1000;
 export const DUMMY_MODEL = "codebuddy";
 export const EMPTY_CATALOG_CODE = "empty-catalog";
+
+export function isAuthCatalogError(err, formatted = "") {
+  const raw = err && typeof err === "object" ? trimmed(err.message) : trimmed(err);
+  const text = `${raw}\n${trimmed(formatted)}`;
+  return /\b(?:auth(?:entication|orization)?\s+required|unauthenticated|not\s+logged\s+in|login\s+required|unauthorized)\b|\/auth\b|未登录|请先[^\n]{0,16}登录/i.test(text);
+}
 
 export function defaultCatalogCachePath() {
   return join(homedir(), ".dsh", "dsh-acp-client", "catalogs.json");
@@ -114,6 +121,16 @@ export function createCatalogCacheStore({ path } = {}) {
           ? snapshot.updatedAt
           : (hasModels ? Date.now() : ((prev && Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0)))
       };
+      dirty = true;
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(flush);
+      }
+    },
+    clear(key) {
+      const k = trimmed(key);
+      if (k === "" || !Object.hasOwn(data, k)) return;
+      delete data[k];
       dirty = true;
       if (!scheduled) {
         scheduled = true;
@@ -441,6 +458,7 @@ export class ModelCatalog {
     this.updatedAt = 0;
     this.lastAttemptAt = 0;
     this.lastError = null;
+    this.lastErrorAuth = false;
     this.refreshing = null;
     this.listeners = new Set();
     this.disposed = false;
@@ -542,7 +560,10 @@ export class ModelCatalog {
   }
 
   stale() {
-    if (this.models.length === 0) return !this.lastAttemptAt || Date.now() - this.lastAttemptAt >= RETRY_INTERVAL_MS;
+    if (this.models.length === 0) {
+      const interval = this.lastErrorAuth ? AUTH_RETRY_INTERVAL_MS : RETRY_INTERVAL_MS;
+      return !this.lastAttemptAt || Date.now() - this.lastAttemptAt >= interval;
+    }
     return !this.updatedAt || Date.now() - this.updatedAt >= REFRESH_INTERVAL_MS;
   }
 
@@ -579,6 +600,7 @@ export class ModelCatalog {
       this.models = nextModels;
       this.updatedAt = Date.now();
       this.lastError = null;
+      this.lastErrorAuth = false;
     }
     this.currentId = nextCurrent;
     this.thoughtLevel = nextThought;
@@ -627,10 +649,27 @@ export class ModelCatalog {
   }
 
   #fail(err) {
-    this.lastError = trimmed(this.formatError(err)) || "catalog refresh failed";
+    const prevError = this.lastError;
+    const nextError = trimmed(this.formatError(err)) || "catalog refresh failed";
+    const isAuth = isAuthCatalogError(err, nextError);
+    let cleared = false;
+    if (isAuth && (this.models.length > 0 || this.currentId !== "")) {
+      this.models = [];
+      this.currentId = "";
+      this.thoughtLevel = null;
+      this.updatedAt = 0;
+      cleared = true;
+      if (this.cache && this.cacheKey && typeof this.cache.clear === "function") {
+        try { this.cache.clear(this.cacheKey); } catch {}
+      }
+    }
+    this.lastError = nextError;
+    this.lastErrorAuth = isAuth;
     if (this.onError) { try { this.onError(this.lastError, err); } catch {} }
-    for (const fn of this.listeners) { try { fn(this.snapshot()); } catch {} }
-    if (this.onListChange) { try { this.onListChange(this.snapshot()); } catch {} }
+    if (cleared || nextError !== prevError) {
+      for (const fn of this.listeners) { try { fn(this.snapshot()); } catch {} }
+      if (this.onListChange) { try { this.onListChange(this.snapshot()); } catch {} }
+    }
   }
 
   dispose() {

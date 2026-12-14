@@ -63,3 +63,73 @@ test("a forced refresh that finds a new model notifies list listeners", async ()
 
   catalog.dispose();
 });
+
+test("ModelCatalog deduplicates repeated failures and clears stale models on auth failure", async () => {
+  let clearedKey = null;
+  const listChanges = [];
+  const catalog = new ModelCatalog({
+    cacheKey: "qianwen",
+    cache: {
+      get: () => ({ models: [{ id: "hy4std", name: "Hy4" }], currentId: "hy4std", updatedAt: 1 }),
+      save: () => {},
+      clear: (k) => { clearedKey = k; }
+    },
+    loader: async () => {
+      throw new Error("-32000: Authentication required: Use /auth to sign in");
+    },
+    onListChange: (snap) => listChanges.push({ count: snap.models.length, err: snap.error })
+  });
+
+  assert.equal(catalog.list().length, 1);
+  await assert.rejects(() => catalog.refresh({ force: true }));
+  assert.equal(catalog.list().length, 0);
+  assert.equal(clearedKey, "qianwen");
+  assert.equal(listChanges.length, 1);
+
+  // Repeating the same failure must not emit another list change (prevents UI flicker loop).
+  await assert.rejects(() => catalog.refresh({ force: true }));
+  assert.equal(listChanges.length, 1);
+  catalog.dispose();
+});
+
+test("bindPresetModelWatch selects cached model synchronously and updates when forced refresh replaces stale models", async () => {
+  const listeners = new Set();
+  let snap = { models: [{ id: "stale", name: "Stale" }], currentId: "stale" };
+  let finishRefresh;
+  const catalog = {
+    refresh: () => new Promise((resolve) => { finishRefresh = resolve; }),
+    onChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+    snapshot: () => snap
+  };
+  let current = { provider: "agy", model: "gemini-4-neon" };
+  const selected = [];
+  const agent = {
+    id: "s1",
+    model: {
+      current: () => current,
+      select: (sel) => { current = sel; selected.push(sel); }
+    }
+  };
+
+  const stop = bindPresetModelWatch(agent, "kimi", {
+    catalogs: new Map([["kimi", catalog]]),
+    watches: new Map(),
+    config: {}
+  });
+
+  // Immediately selects cached model on the same tick (no transient "请选择模型" flash).
+  assert.deepEqual(selected, [{ provider: "kimi", model: "stale" }]);
+
+  // Fresh catalog arrives with completely different models: stale model must be replaced.
+  snap = { models: [{ id: "k2.8-preview", name: "K2.8 Preview" }], currentId: "k2.8-preview" };
+  for (const fn of listeners) fn(snap);
+  finishRefresh();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(selected, [
+    { provider: "kimi", model: "stale" },
+    { provider: "kimi", model: "k2.8-preview" }
+  ]);
+  stop();
+});

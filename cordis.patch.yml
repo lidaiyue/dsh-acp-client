@@ -1,4 +1,4 @@
-# ACP client plus CodeBuddy, Claude, Codex, Grok, and Antigravity Agent presets.
+# ACP client plus CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen Agent presets.
 #
 # The host plugin registers one model adapter per official ACP agent. Choosing
 # a preset on a new session routes the main DSH composer through that agent's
@@ -7,7 +7,7 @@
 # Optional config (all values are optional):
 #
 #   command / args / env     overlay for CodeBuddy only
-#   agents.<id>:             overlay for one agent (`codebuddy`, `claude`, `codex`, `grok`, `agy`)
+#   agents.<id>:             overlay for one agent (`codebuddy`, `claude`, `codex`, `grok`, `agy`, `kimi`, `glm`, `minimax`, `qianwen`)
 #     command, args, env
 - insert:
     - id: acp-client
@@ -17,7 +17,7 @@
       config:
         id: codebuddy
         name: CodeBuddy
-        description: 经 ACP 接入本机 CodeBuddy CLI
+        description: ''
         order: 5
         plugins: []
     - id: preset-claude
@@ -25,7 +25,7 @@
       config:
         id: claude
         name: Claude
-        description: 经 ACP 接入本机 Claude CLI
+        description: ''
         order: 6
         plugins: []
     - id: preset-codex
@@ -33,7 +33,7 @@
       config:
         id: codex
         name: Codex
-        description: 经 ACP 接入本机 Codex CLI
+        description: ''
         order: 7
         plugins: []
     - id: preset-grok
@@ -41,7 +41,7 @@
       config:
         id: grok
         name: Grok
-        description: 经 ACP 接入本机 Grok Build CLI
+        description: ''
         order: 8
         plugins: []
     - id: preset-agy
@@ -49,6 +49,38 @@
       config:
         id: agy
         name: Antigravity
-        description: 经 ACP 接入本机 Antigravity CLI
+        description: ''
         order: 9
+        plugins: []
+    - id: preset-kimi
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: kimi
+        name: Kimi Code
+        description: ''
+        order: 10
+        plugins: []
+    - id: preset-glm
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: glm
+        name: GLM
+        description: ''
+        order: 11
+        plugins: []
+    - id: preset-minimax
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: minimax
+        name: MiniMax Code
+        description: ''
+        order: 12
+        plugins: []
+    - id: preset-qianwen
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: qianwen
+        name: Qwen Code
+        description: ''
+        order: 13
         plugins: []
