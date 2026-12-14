@@ -8,7 +8,7 @@ An [Agent Client Protocol](https://agentclientprotocol.com) (ACP) client for Dee
 - It does not reuse a desktop login or call an unofficial gateway; that is `dsh-workbuddy`'s approach.
 - These presets load no DSH tools. The agent uses its own tools, edits, and permission prompts.
 
-Tested with dsh `0.2.2-rc.5`.
+Tested with dsh `0.2.2-rc.5` and `0.3.0-rc.1`.
 
 ![Codex preset in a DSH Web session](screenshots/acp-codex.png)
 
@@ -59,6 +59,8 @@ Optional fields on the `acp-client` bundle entry in `cordis.patch.yml`:
 | `agents.<id>` | built-in | Overlay for `codebuddy`, `claude`, `codex`, `grok`, or `agy` |
 | `idleTtlMs` | `900000` (15 min) | Idle ACP child process eviction timeout in ms (`0` disables) |
 | `updateCheckIntervalMs` | `21600000` (6 h) | Cached ACP update-check interval in ms (`0` disables passive auto-check) |
+| `maxPromptAttempts` | `1` | Max attempts per turn on retryable upstream errors (`1` disables automatic retry; e.g. `3` allows 2 retries) |
+| `retryBackoffMs` | `800` | Linear retry backoff base in ms when `maxPromptAttempts > 1` |
 | `mcpServers` | `[]` | Optional MCP server list passed to `session/new` (global or per-agent) |
 | `debugTrace` | `false` | Write raw JSON-RPC wire traces to `~/.dsh/dsh-acp-client/trace-*.jsonl` |
 

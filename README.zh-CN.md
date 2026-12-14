@@ -8,7 +8,7 @@ DeepSeek Harness Web 上的 [Agent Client Protocol](https://agentclientprotocol.
 - 不读取桌面端登录态，也不调用非官方网关；那是 `dsh-workbuddy` 的做法。
 - 这些预设不加载 DSH 工具。智能体使用自己的工具、改文件能力和权限确认。
 
-已在 dsh `0.2.2-rc.5` 上测试。
+已在 dsh `0.2.2-rc.5`、`0.3.0-rc.1` 上测试。
 
 ![在 DSH Web 会话中使用 Codex 预设](screenshots/acp-codex.png)
 
@@ -59,6 +59,8 @@ dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 | `agents.<id>` | 内置规则 | 覆盖 `codebuddy`、`claude`、`codex`、`grok` 或 `agy` 之一 |
 | `idleTtlMs` | `900000`（15 分钟） | 空闲 ACP 子进程自动回收时间（毫秒，`0` 关闭） |
 | `updateCheckIntervalMs` | `21600000`（6 小时） | ACP 更新检查缓存有效期（毫秒，`0` 关闭后台自动检查） |
+| `maxPromptAttempts` | `1` | 遇到可重试上游错误时的单轮最大尝试次数（`1` 关闭自动重试；如 `3` 表示最多自动重试 2 次） |
+| `retryBackoffMs` | `800` | 开启自动重试（`maxPromptAttempts > 1`）时的线性退避基数（毫秒） |
 | `mcpServers` | `[]` | 透传给 `session/new` 的 MCP 服务列表（支持全局或按智能体配置） |
 | `debugTrace` | `false` | 开启后将原始 JSON-RPC 协议帧写入 `~/.dsh/dsh-acp-client/trace-*.jsonl` |
 
