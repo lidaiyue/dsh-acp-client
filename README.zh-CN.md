@@ -41,9 +41,11 @@ dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 ## 使用
 
 1. 新建会话时打开 **Agent / 智能体** 预设选择器，选中五个预设之一。
-2. 模型列表来自该智能体自己的目录。切换模型和推理等级走 ACP `session/set_config_option`（或 `session/set_model`）。目录加载失败时，预设显示为失败，而不是消失。
+2. 模型列表来自该智能体自己的目录。每次进入该预设都会重新读取目录（有活跃 ACP 会话时直接复用其 `session/new` 结果），目录有变化会推送给已打开的选择器。切换模型和推理等级走 ACP `session/set_config_option`（或 `session/set_model`）。目录加载失败时，预设显示为失败，而不是消失。
 3. 在正常输入框发送。回复、思考、工具卡、权限请求、问题和表单都出现在主对话里。会话标题由你的首条输入在本地生成，不会额外向智能体发一次请求。工具卡只用于展示，不会变成可执行的 DSH 工具。只转发你最新的一条输入（文字和图片）和工作区，不转发 DSH 系统提示词。
 4. 停止本轮会取消等待中的请求。切换预设会新开一个 ACP 会话，旧上下文不会迁移。
+5. **首轮对话统计与上下文显示**：从 ACP `usage_update` 学到的模型上下文窗口会按 `(agent, model)` 持久化到 `~/.dsh/dsh-acp-client/catalogs.json`，并在首轮动态补齐会话上下文容量；在首轮结算前，输入框下方会实时显示估算的 `~tok/s` 与上下文占用，结算后自动切换为 DSH 官方精确统计。
+6. **ACP 检测更新与一键更新**：自动检查 `dsh-acp-client` 插件（GitHub）及内置 ACP CLI / 适配器（`codebuddy`、`claude-agent-acp`、`claude`、`codex-acp`、`codex`、`grok`，以及 `agy` 手动触发更新）。可在 **设置 → ACP 更新**、插件配置页或顶栏更新提示芯片中查看版本并一键更新；插件本体更新后需重启 `dsh web` 并刷新页面。
 
 刷新页面或进程退出后，在智能体支持的前提下，插件会为同一会话、同一智能体重开 ACP 会话。会话 id 保存在 `~/.dsh/dsh-acp-client/sessions.json`。恢复失败时会提示你再发一条消息以开启新会话。
 
@@ -56,6 +58,7 @@ dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 | `command` / `args` / `env` | CodeBuddy | 仅覆盖 CodeBuddy |
 | `agents.<id>` | 内置规则 | 覆盖 `codebuddy`、`claude`、`codex`、`grok` 或 `agy` 之一 |
 | `idleTtlMs` | `900000`（15 分钟） | 空闲 ACP 子进程自动回收时间（毫秒，`0` 关闭） |
+| `updateCheckIntervalMs` | `21600000`（6 小时） | ACP 更新检查缓存有效期（毫秒，`0` 关闭后台自动检查） |
 | `mcpServers` | `[]` | 透传给 `session/new` 的 MCP 服务列表（支持全局或按智能体配置） |
 | `debugTrace` | `false` | 开启后将原始 JSON-RPC 协议帧写入 `~/.dsh/dsh-acp-client/trace-*.jsonl` |
 

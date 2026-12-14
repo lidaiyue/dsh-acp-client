@@ -41,9 +41,11 @@ Restart `dsh web` and hard-refresh the page. The presets and model adapters are 
 ## Use
 
 1. On the new-session screen, open the **Agent / 智能体** preset picker and choose one of the five presets.
-2. The model picker lists that agent's own catalog. Model and reasoning changes go through ACP `session/set_config_option` (or `session/set_model`). If the catalog fails, the preset shows a load failure instead of disappearing.
+2. The model picker lists that agent's own catalog. Entering the preset re-reads it (a live ACP session's `session/new` result is reused when available), and a changed catalog is pushed to an open picker. Model and reasoning changes go through ACP `session/set_config_option` (or `session/set_model`). If the catalog fails, the preset shows a load failure instead of disappearing.
 3. Send from the normal composer. Replies, thoughts, tool cards, permission prompts, questions, and forms appear in the main transcript. The session title is derived locally from your own first message — no extra model call is sent through the agent. Tool cards are display-only and never become executable DSH tools. Only your latest typed turn (text and images) and the workspace are forwarded, not the DSH system prompt.
 4. Stopping the turn cancels a pending prompt. Switching presets starts a new ACP session; the old context is not migrated.
+5. **First-turn live stats**: Model context windows learned from ACP `usage_update` are persisted per `(agent, model)` in `~/.dsh/dsh-acp-client/catalogs.json` and backfilled onto the active session immediately. While a turn is streaming before final ACP settlement, the composer dock displays a lightweight estimated `~tok/s` and context pill, then hands over seamlessly to DSH's official stats once settled.
+6. **ACP update checker & one-click update**: Checks `dsh-acp-client` (against GitHub) and built-in ACP CLIs/adapters (`codebuddy`, `claude-agent-acp`, `claude`, `codex-acp`, `codex`, `grok`, plus manual update trigger for `agy`). Open **Settings → ACP Updates** (or the plugin config page, or the header update chip when updates are found) to inspect versions and trigger one-click updates. Updating the plugin itself requires restarting `dsh web` and refreshing the page.
 
 After a refresh or process exit, the plugin reopens the same ACP session for the same conversation and agent when the agent supports it. Session ids are kept in `~/.dsh/dsh-acp-client/sessions.json`. If resume fails, you are asked to send another message to start a new session.
 
@@ -56,6 +58,7 @@ Optional fields on the `acp-client` bundle entry in `cordis.patch.yml`:
 | `command` / `args` / `env` | CodeBuddy | Overlay for CodeBuddy only |
 | `agents.<id>` | built-in | Overlay for `codebuddy`, `claude`, `codex`, `grok`, or `agy` |
 | `idleTtlMs` | `900000` (15 min) | Idle ACP child process eviction timeout in ms (`0` disables) |
+| `updateCheckIntervalMs` | `21600000` (6 h) | Cached ACP update-check interval in ms (`0` disables passive auto-check) |
 | `mcpServers` | `[]` | Optional MCP server list passed to `session/new` (global or per-agent) |
 | `debugTrace` | `false` | Write raw JSON-RPC wire traces to `~/.dsh/dsh-acp-client/trace-*.jsonl` |
 

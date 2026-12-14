@@ -200,7 +200,12 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
         });
       };
       if (catalog && typeof catalog.onChange === "function") stopCatalog = catalog.onChange(schedule);
-      if (catalog && typeof catalog.scheduleRefresh === "function") { try { catalog.scheduleRefresh(); } catch {} }
+      // Entering the preset is the moment its picker needs a current catalog.
+      // Force one read instead of relying on a timer; when an ACP session is
+      // already live its session/new result is reused without a new process.
+      if (catalog && typeof catalog.refresh === "function") {
+        try { Promise.resolve(catalog.refresh({ force: true })).catch(() => {}); } catch {}
+      }
       schedule();
       stop = teardown;
     }

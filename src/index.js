@@ -23,20 +23,58 @@ import {
   reconcileDefaultPreset,
   scopeForPreset
 } from "./dsh/preset.js";
-import { AGENTS_PATH, createAgentsRoute } from "./dsh/routes.js";
+import {
+  AGENTS_PATH,
+  LIVE_STATS_PATH,
+  UPDATES_APPLY_PATH,
+  UPDATES_CHECK_PATH,
+  UPDATES_PATH,
+  createAgentsRoute,
+  createLiveStatsRoute,
+  createUpdatesApplyRoute,
+  createUpdatesCheckRoute,
+  createUpdatesRoute
+} from "./dsh/routes.js";
+import { AcpUpdater } from "./dsh/updater.js";
 import { ensureAcpJobController } from "./dsh/background-jobs.js";
-import { TurnRegistry, createAcpToolExecutor } from "./dsh/tool-executor.js";
+import {
+  TurnRegistry,
+  cleanupAcpTurn,
+  createAcpToolExecutor,
+  createAcpToolRegistry,
+  markRootRegistryAgent
+} from "./dsh/tool-executor.js";
 import { createSessionStore } from "./protocol/session-store.js";
 import { serviceOf, trimmed } from "./util.js";
 
 export const name = "dsh-acp-client";
 
 const RUNTIME_KEY = Symbol.for("dsh-acp-client.runtime.v1");
+const CORDIS_ROOT = Symbol.for("cordis.root");
 const RELOAD_GRACE_MS = 3000;
+
+// Cordis 4.2 (DSH 0.3) moved the root context from string property `ctx.root`
+// to `ctx[Context.root]` (`Symbol.for("cordis.root")`); reading the old string
+// property throws "cannot get property \"root\" without inject". Probe the
+// symbol first so cross-reload runtime sharing works on 0.3, then fall back to
+// `ctx.root` for 0.2.
+function rootOf(ctx) {
+  if (!ctx || typeof ctx !== "object") return undefined;
+  try {
+    const symRoot = ctx[CORDIS_ROOT];
+    if (symRoot && typeof symRoot === "object") return symRoot;
+  } catch {}
+  try {
+    const root = ctx.root;
+    if (root && typeof root === "object") return root;
+  } catch {}
+  return undefined;
+}
 
 function runtimeHostOf(ctx) {
   if (ctx && typeof ctx === "object") {
-    if (ctx.root && typeof ctx.root === "object") return ctx.root;
+    const root = rootOf(ctx);
+    if (root !== undefined) return root;
     return ctx;
   }
   return globalThis;
@@ -51,14 +89,17 @@ function acquireRuntime(ctx, config) {
     for (const turn of runtime.turnRegistry.turns.values()) {
       if (turn && typeof turn === "object") turn.ctx = ctx;
     }
+    if (!runtime.boundAgents) runtime.boundAgents = new WeakSet();
     runtime.owners += 1;
     return { host, runtime };
   }
   const director = new AcpDirector(config, { sessionStore: createSessionStore() });
   const turnRegistry = new TurnRegistry();
+  const updater = new AcpUpdater({ config, director });
+  const boundAgents = new WeakSet();
   const onExit = () => { try { director.dispose(); } catch {} };
   try { process.once("exit", onExit); } catch {}
-  runtime = { director, turnRegistry, owners: 1, detachTimer: null, onExit };
+  runtime = { director, turnRegistry, updater, boundAgents, owners: 1, detachTimer: null, onExit };
   host[RUNTIME_KEY] = runtime;
   return { host, runtime };
 }
@@ -81,25 +122,108 @@ function releaseRuntime(host, runtime, graceMs = RELOAD_GRACE_MS) {
   if (typeof runtime.detachTimer.unref === "function") runtime.detachTimer.unref();
 }
 
+// Log once if neither the DSH <=0.2 `setExecutor` seam nor the DSH 0.3+
+// per-agent `setRoot` seam can be installed on an ACP agent.
+let toolSeamWarned = false;
+function warnToolSeamMissing(rootCtx, detail) {
+  if (toolSeamWarned) return;
+  toolSeamWarned = true;
+  const message = `dsh-acp-client: ${detail}. ACP 预设仍可打开，但这些会话里的工具调用不再交给 ACP CLI 执行。`;
+  try {
+    const logger = rootCtx && rootCtx.logger;
+    if (logger && typeof logger.warn === "function") { logger.warn(message); return; }
+  } catch {}
+  try { console.warn(message); } catch {}
+}
+
 function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx, config }) {
   if (!agent || !isAcpPreset(preset, config) || boundAgents.has(agent)) return;
   const agentCtx = agent.ctx;
   if (!agentCtx || typeof agentCtx !== "object") return;
   boundAgents.add(agent);
-  const executor = createAcpToolExecutor({
-    agent,
-    turnRegistry,
-    rootTools: () => serviceOf(rootCtx, "tools"),
-    agentPresets: () => serviceOf(rootCtx, "agentPresets"),
-    config
-  });
-  const install = (tools) => {
-    if (tools && typeof tools.setExecutor === "function") { try { tools.setExecutor(executor); } catch {} }
+
+  const install = (tools, scopedCtx) => {
+    if (!tools || typeof tools !== "object") return;
+    if (typeof tools.setExecutor === "function") {
+      const executor = createAcpToolExecutor({
+        agent,
+        turnRegistry,
+        rootTools: () => serviceOf(rootCtx, "tools"),
+        agentPresets: () => serviceOf(rootCtx, "agentPresets"),
+        config
+      });
+      try { tools.setExecutor(executor); } catch (error) {
+        warnToolSeamMissing(rootCtx, `setExecutor() 失败：${error && error.message ? error.message : String(error)}`);
+      }
+      return;
+    }
+    if (typeof tools.setRoot === "function") {
+      const failedOutcomes = new WeakMap();
+      const registry = createAcpToolRegistry({
+        agent,
+        turnRegistry,
+        agentPresets: () => serviceOf(rootCtx, "agentPresets"),
+        config,
+        failedOutcomes
+      });
+      try {
+        tools.setRoot(registry);
+      } catch (error) {
+        warnToolSeamMissing(rootCtx, `setRoot() 失败：${error && error.message ? error.message : String(error)}`);
+        return;
+      }
+      markRootRegistryAgent(agent);
+
+      const eventCtx = scopedCtx && typeof scopedCtx.on === "function"
+        ? scopedCtx
+        : (typeof agentCtx.on === "function" ? agentCtx : undefined);
+      if (eventCtx) {
+        try {
+          eventCtx.on("tools/execute", async (exec, next) => {
+            const res = await next();
+            if (exec && exec.token !== undefined && failedOutcomes.has(exec.token)) {
+              const exact = failedOutcomes.get(exec.token);
+              failedOutcomes.delete(exec.token);
+              return exact;
+            }
+            return res;
+          });
+        } catch {}
+        try {
+          // Run outermost (`prepend: true`) so spurious additionalContexts
+          // (e.g. repeat-tool-reminder) added by inner post-execute listeners
+          // are stripped on ACP turns and never trigger a phantom extra step.
+          eventCtx.on("tools/post-execute", async (exec, _result, next) => {
+            const decision = await next();
+            if (!registry.isAcpActive(exec && exec.agent)) return decision;
+            if (decision && decision.kind === "accept" && Array.isArray(decision.additionalContexts) && decision.additionalContexts.length > 0) {
+              const { additionalContexts: _drop, ...rest } = decision;
+              return rest;
+            }
+            return decision;
+          }, { prepend: true });
+        } catch {}
+        try {
+          eventCtx.on("agent/turn-stopping", async () => {
+            await cleanupAcpTurn(agent, turnRegistry, { force: false });
+          });
+        } catch {}
+        try {
+          eventCtx.on("session/event", (session, event) => {
+            if (session === agent.session && event && event.type === "turn/end") {
+              void cleanupAcpTurn(agent, turnRegistry, { force: true });
+            }
+          });
+        } catch {}
+      }
+      return;
+    }
+    warnToolSeamMissing(rootCtx, "未找到可用的工具执行器接缝（无 setExecutor 也无 setRoot）");
   };
   if (typeof agentCtx.inject === "function") {
-    try { agentCtx.inject(["tools"], (scoped) => install(scoped && scoped.tools)); } catch {}
+    try { agentCtx.inject(["tools"], (scoped) => install(scoped && scoped.tools, scoped)); } catch {}
   } else {
-    install(serviceOf(agentCtx, "tools"));
+    install(serviceOf(agentCtx, "tools"), agentCtx);
   }
 }
 
@@ -124,10 +248,13 @@ function publishModelScope(ctx, catalogs, config) {
 
 export function apply(ctx, config = {}) {
   const { host: runtimeHost, runtime } = acquireRuntime(ctx, config);
-  const { director, turnRegistry } = runtime;
-  const boundAgents = new WeakSet();
+  const { director, turnRegistry, updater, boundAgents } = runtime;
   const catalogCache = createCatalogCacheStore();
   const catalogs = new Map();
+  if (updater) {
+    updater.updateConfig(config);
+    updater.catalogs = catalogs;
+  }
   const rawGrace = config && typeof config === "object" ? config.reloadGraceMs : undefined;
   const reloadGraceMs = Number.isFinite(rawGrace) ? Math.max(0, Number(rawGrace)) : RELOAD_GRACE_MS;
 
@@ -153,6 +280,10 @@ export function apply(ctx, config = {}) {
     const cat = catalogs.get(agentId);
     if (cat) cat.apply(parsed);
   };
+  director.onContextWindow = (size, agentId, modelId) => {
+    const cat = catalogs.get(agentId);
+    if (cat && trimmed(modelId) !== "") cat.noteContextWindow(modelId, size);
+  };
 
   const selections = new Map();
 
@@ -173,12 +304,38 @@ export function apply(ctx, config = {}) {
 
   ctx.inject(["webServer"], (webCtx) => {
     webCtx.effect(() => {
-      const stop = webCtx.webServer.register({
-        kind: "exact",
-        path: AGENTS_PATH,
-        handler: createAgentsRoute(ctx, config)
-      });
-      return () => { try { if (typeof stop === "function") stop(); } catch {} };
+      const stops = [
+        webCtx.webServer.register({
+          kind: "exact",
+          path: AGENTS_PATH,
+          handler: createAgentsRoute(ctx, config)
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: LIVE_STATS_PATH,
+          handler: createLiveStatsRoute(ctx, turnRegistry)
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: UPDATES_PATH,
+          handler: createUpdatesRoute(ctx, updater)
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: UPDATES_CHECK_PATH,
+          handler: createUpdatesCheckRoute(ctx, updater)
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: UPDATES_APPLY_PATH,
+          handler: createUpdatesApplyRoute(ctx, updater)
+        })
+      ];
+      return () => {
+        for (const stop of stops) {
+          try { if (typeof stop === "function") stop(); } catch {}
+        }
+      };
     }, "dsh-acp-client: http routes");
   });
 

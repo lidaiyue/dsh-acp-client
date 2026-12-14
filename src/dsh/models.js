@@ -27,6 +27,33 @@ function readCacheFile(file) {
   }
 }
 
+export function defaultContextWindow(agentId, modelId = "") {
+  const aid = trimmed(agentId).toLowerCase();
+  const mid = trimmed(modelId);
+  if (aid === "grok") return 256_000;
+  if (aid === "agy") {
+    if (/^gemini/i.test(mid)) return 1_048_576;
+    if (/^claude/i.test(mid)) return /\[1m\]/i.test(mid) ? 1_000_000 : 200_000;
+  }
+  if (aid === "claude") {
+    if (/\[1m\]/i.test(mid)) return 1_000_000;
+    if (/^(?:default|opus|sonnet|haiku|claude)/i.test(mid)) return 200_000;
+  }
+  return undefined;
+}
+
+function normalizeContextWindowsMap(raw) {
+  const out = {};
+  if (!isObject(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const id = trimmed(k);
+    if (isWellFormedModelId(id) && typeof v === "number" && Number.isFinite(v) && v > 0) {
+      out[id] = Math.round(v);
+    }
+  }
+  return out;
+}
+
 export function createCatalogCacheStore({ path } = {}) {
   const file = trimmed(path) || defaultCatalogCachePath();
   const data = readCacheFile(file);
@@ -61,14 +88,31 @@ export function createCatalogCacheStore({ path } = {}) {
       const entry = data[k];
       return isObject(entry) && Array.isArray(entry.models) && entry.models.length > 0 ? entry : undefined;
     },
+    getContextWindows(key) {
+      const k = trimmed(key);
+      if (k === "") return {};
+      const entry = data[k];
+      return isObject(entry) ? normalizeContextWindowsMap(entry.contextWindows) : {};
+    },
     save(key, snapshot) {
       const k = trimmed(key);
-      if (k === "" || !snapshot || !Array.isArray(snapshot.models) || snapshot.models.length === 0) return;
+      if (k === "" || !snapshot) return;
+      const hasModels = Array.isArray(snapshot.models) && snapshot.models.length > 0;
+      const contextWindows = normalizeContextWindowsMap(snapshot.contextWindows);
+      const hasWindows = Object.keys(contextWindows).length > 0;
+      if (!hasModels && !hasWindows) return;
+      const prev = isObject(data[k]) ? data[k] : null;
+      const mergedWindows = { ...normalizeContextWindowsMap(prev && prev.contextWindows), ...contextWindows };
       data[k] = {
-        models: snapshot.models.map((m) => ({ ...m })),
-        currentId: typeof snapshot.currentId === "string" ? snapshot.currentId : "",
-        thoughtLevel: snapshot.thoughtLevel || null,
-        updatedAt: Number.isFinite(snapshot.updatedAt) ? snapshot.updatedAt : Date.now()
+        models: hasModels ? snapshot.models.map((m) => ({ ...m })) : (Array.isArray(prev && prev.models) ? prev.models : []),
+        currentId: typeof snapshot.currentId === "string" && snapshot.currentId !== ""
+          ? snapshot.currentId
+          : (typeof (prev && prev.currentId) === "string" ? prev.currentId : ""),
+        thoughtLevel: snapshot.thoughtLevel !== undefined ? (snapshot.thoughtLevel || null) : ((prev && prev.thoughtLevel) || null),
+        ...(Object.keys(mergedWindows).length > 0 ? { contextWindows: mergedWindows } : {}),
+        updatedAt: Number.isFinite(snapshot.updatedAt) && snapshot.updatedAt > 0
+          ? snapshot.updatedAt
+          : (hasModels ? Date.now() : ((prev && Number.isFinite(prev.updatedAt) ? prev.updatedAt : 0)))
       };
       dirty = true;
       if (!scheduled) {
@@ -393,6 +437,7 @@ export class ModelCatalog {
     this.models = [];
     this.currentId = "";
     this.thoughtLevel = null;
+    this.contextWindows = new Map();
     this.updatedAt = 0;
     this.lastAttemptAt = 0;
     this.lastError = null;
@@ -404,12 +449,38 @@ export class ModelCatalog {
 
   #hydrate() {
     if (!this.cache || !this.cacheKey) return;
+    if (typeof this.cache.getContextWindows === "function") {
+      try {
+        const persisted = this.cache.getContextWindows(this.cacheKey);
+        for (const [id, sz] of Object.entries(persisted || {})) {
+          if (isWellFormedModelId(id) && typeof sz === "number" && Number.isFinite(sz) && sz > 0) {
+            this.contextWindows.set(id, Math.round(sz));
+          }
+        }
+      } catch {}
+    }
     let cached;
     try { cached = this.cache.get(this.cacheKey); } catch { cached = undefined; }
-    if (!cached || !Array.isArray(cached.models)) return;
+    if (!cached) return;
+    if (isObject(cached.contextWindows)) {
+      for (const [id, sz] of Object.entries(cached.contextWindows)) {
+        if (isWellFormedModelId(id) && typeof sz === "number" && Number.isFinite(sz) && sz > 0) {
+          this.contextWindows.set(id, Math.round(sz));
+        }
+      }
+    }
+    if (!Array.isArray(cached.models)) return;
     const valid = cached.models.filter((m) => isObject(m) && isWellFormedModelId(m.id));
     if (valid.length === 0) return;
-    this.models = valid.map((m) => ({ ...m }));
+    this.models = valid.map((m) => {
+      const w = positiveWindow(m.contextWindow);
+      if (w !== undefined) {
+        this.contextWindows.set(m.id, w);
+        return { ...m, contextWindow: w };
+      }
+      const learned = this.contextWindows.get(m.id);
+      return learned !== undefined ? { ...m, contextWindow: learned } : { ...m };
+    });
     const cur = trimmed(cached.currentId);
     this.currentId = isWellFormedModelId(cur) && cur !== DUMMY_MODEL ? cur : this.models[0].id;
     this.thoughtLevel = cached.thoughtLevel ? mergeThought(null, cached.thoughtLevel) : null;
@@ -423,6 +494,7 @@ export class ModelCatalog {
       thoughtLevel: this.thoughtLevel
         ? { id: this.thoughtLevel.id, currentValue: this.thoughtLevel.currentValue, efforts: cloneEfforts(this.thoughtLevel.efforts) }
         : null,
+      contextWindows: Object.fromEntries(this.contextWindows),
       updatedAt: this.updatedAt,
       error: this.lastError
     };
@@ -430,6 +502,35 @@ export class ModelCatalog {
 
   list() { return this.models.map((m) => ({ ...m })); }
   failure() { return trimmed(this.lastError) || undefined; }
+
+  contextWindowOf(modelId) {
+    const id = trimmed(modelId);
+    if (id === "") return undefined;
+    const mapped = this.contextWindows.get(id);
+    if (typeof mapped === "number" && Number.isFinite(mapped) && mapped > 0) return mapped;
+    const found = this.models.find((m) => m.id === id);
+    return found ? positiveWindow(found.contextWindow) : undefined;
+  }
+
+  noteContextWindow(modelId, size) {
+    const id = trimmed(modelId);
+    if (!isWellFormedModelId(id) || typeof size !== "number" || !Number.isFinite(size) || size <= 0) return false;
+    const v = Math.round(size);
+    const prev = this.contextWindows.get(id);
+    this.contextWindows.set(id, v);
+    let modelPatched = false;
+    for (let i = 0; i < this.models.length; i += 1) {
+      if (this.models[i].id === id && this.models[i].contextWindow !== v) {
+        this.models[i] = { ...this.models[i], contextWindow: v };
+        modelPatched = true;
+      }
+    }
+    const changed = prev !== v || modelPatched;
+    if (changed && this.cache && this.cacheKey) {
+      try { this.cache.save(this.cacheKey, this.snapshot()); } catch {}
+    }
+    return changed;
+  }
 
   reasoning() {
     const t = this.thoughtLevel;
@@ -453,7 +554,17 @@ export class ModelCatalog {
   apply(parsed) {
     if (!isObject(parsed)) return false;
     const incoming = Array.isArray(parsed.models) ? parsed.models : [];
-    const nextModels = incoming.length > 0 ? incoming.map((m) => ({ ...m })) : this.models;
+    for (const m of incoming) {
+      if (!isObject(m) || !isWellFormedModelId(m.id)) continue;
+      const w = positiveWindow(m.contextWindow);
+      if (w !== undefined) this.contextWindows.set(m.id, w);
+    }
+    const nextModels = incoming.length > 0
+      ? incoming.map((m) => {
+          const learned = m.contextWindow === undefined ? this.contextWindows.get(m.id) : undefined;
+          return learned !== undefined ? { ...m, contextWindow: learned } : { ...m };
+        })
+      : this.models;
     let nextCurrent = trimmed(parsed.currentId);
     if (nextCurrent && !isWellFormedModelId(nextCurrent)) nextCurrent = "";
     if (!nextCurrent) nextCurrent = this.currentId;
@@ -471,7 +582,7 @@ export class ModelCatalog {
     }
     this.currentId = nextCurrent;
     this.thoughtLevel = nextThought;
-    if (this.cache && this.cacheKey && this.models.length > 0 && (incoming.length > 0 || listChanged || currentChanged || thoughtChanged)) {
+    if (this.cache && this.cacheKey && (this.models.length > 0 || this.contextWindows.size > 0) && (incoming.length > 0 || listChanged || currentChanged || thoughtChanged)) {
       try { this.cache.save(this.cacheKey, this.snapshot()); } catch {}
     }
     if (listChanged || currentChanged || thoughtChanged) {

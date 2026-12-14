@@ -138,6 +138,11 @@ const CACHE_TTL_MS = 60_000;
 const whichCache = new Map();
 const officialCodexCache = new Map();
 
+export function clearResolutionCache() {
+  whichCache.clear();
+  officialCodexCache.clear();
+}
+
 export function isExecutable(filePath) {
   if (trimmed(filePath) === "") return false;
   try {
@@ -184,14 +189,14 @@ export function whichSync(command, env = process.env) {
   return found;
 }
 
-function readPackageNameNear(binPath) {
+export function readPackageJsonNear(binPath) {
   let dir = dirname(binPath);
   for (let i = 0; i < 8; i++) {
     const pkg = join(dir, "package.json");
     if (existsSync(pkg)) {
       try {
         const json = JSON.parse(readFileSync(pkg, "utf8"));
-        if (json && typeof json.name === "string") return json.name;
+        if (json && typeof json === "object") return { dir, json };
       } catch {
         return undefined;
       }
@@ -201,6 +206,11 @@ function readPackageNameNear(binPath) {
     dir = parent;
   }
   return undefined;
+}
+
+function readPackageNameNear(binPath) {
+  const found = readPackageJsonNear(binPath);
+  return found && typeof found.json.name === "string" ? found.json.name : undefined;
 }
 
 export function binaryReportsVersion(bin) {

@@ -140,12 +140,22 @@ export class ToolCallStore {
     if (newlyLinked.length > 0) entry.linkedSessionIds = [...linked];
 
     const nowTerminal = isTerminalStatus(entry.status);
-    // CodeBuddy / streaming-JSON agents open with empty rawInput + generic/weak title,
-    // stream partial rawInput via tool_call_update, then send status:"pending" / rich title / terminal.
-    if (created && !nowTerminal && !hasIncomingInput && !hasRichIncomingTitle && newlyLinked.length === 0) {
+    const argsComplete = Boolean(event._meta && event._meta["codebuddy.ai/toolArgumentsComplete"] === true);
+    const bareNameTitle = looksLikeToolName(event.title);
+    // CodeBuddy / streaming-JSON agents open with empty rawInput + generic/bare-name title,
+    // stream partial rawInput via tool_call_update, then send toolArgumentsComplete / status:"pending" / terminal.
+    if (
+      created
+      && !nowTerminal
+      && !argsComplete
+      && !hasIncomingInput
+      && (!hasRichIncomingTitle || (event.status === "in_progress" && bareNameTitle))
+      && newlyLinked.length === 0
+    ) {
       track.streamingArgs = true;
     } else if (track.streamingArgs) {
-      if (nowTerminal || event.status === "pending" || hasRichIncomingTitle || newlyLinked.length > 0) {
+      const explicitNonStreamingTitle = hasRichIncomingTitle && !bareNameTitle && event.status !== "in_progress";
+      if (nowTerminal || argsComplete || event.status === "pending" || explicitNonStreamingTitle || newlyLinked.length > 0) {
         track.streamingArgs = false;
       }
     }

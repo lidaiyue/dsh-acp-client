@@ -767,14 +767,15 @@ export class AcpSessionRuntime {
   #noteContext(update, record) {
     const viewed = readUsageUpdate(update);
     if (!viewed) return;
+    const meta = isObject(update && update._meta) ? update._meta : null;
     if (viewed.size !== undefined) {
       this.reportedContextWindow = viewed.size;
+      const modelId = trimmed(this.currentModelId) || trimmed(meta && meta.model);
       if (this.onContextWindow) {
-        try { this.onContextWindow(viewed.size); } catch {}
+        try { this.onContextWindow(viewed.size, modelId); } catch {}
       }
     }
     if (typeof record === "function") {
-      const meta = isObject(update && update._meta) ? update._meta : null;
       const reqUsage = meta ? readRequestUsage(meta.usage) : null;
       if (reqUsage !== null) record({ type: "step_usage", sessionId: this.sessionId, usage: reqUsage });
       record({ type: "context", sessionId: this.sessionId, used: viewed.used, size: viewed.size });
@@ -1051,10 +1052,7 @@ export class AcpSessionRuntime {
     this._updateHandler = onUpdate;
     this._onPermission = (event) => record(event);
 
-    const onAbort = () => {
-      clearIdleTimers();
-      this.#cancelWaiters("cancelled");
-    };
+    const onAbort = () => clearIdleTimers();
     if (signal !== undefined) {
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
@@ -1408,11 +1406,16 @@ export class AcpSessionRuntime {
   #cancelWaiters(reason = "cancelled", { notify = true } = {}) {
     const err = Object.assign(new Error(reason), { code: "cancelled" });
     if (notify) {
+      const hasActiveTurn = this._inflightPromptId !== null || this._v2TurnActive;
       if (this._inflightPromptId !== null) this._awaitingCancelAck = this._inflightPromptId;
       else if (this._v2TurnActive) this._awaitingCancelAck = "v2";
-      try {
-        if (this.sessionId) this.#notify("session/cancel", { sessionId: this.sessionId });
-      } catch {}
+      this._inflightPromptId = null;
+      this._v2TurnActive = false;
+      if (hasActiveTurn && this.sessionId) {
+        try {
+          this.#notify("session/cancel", { sessionId: this.sessionId });
+        } catch {}
+      }
     }
     this.#rejectPermissions();
     this.#rejectPending(err);

@@ -345,6 +345,121 @@ test("per-step usage is not replaced by a turn rollup", async () => {
   }
 });
 
+test("streaming tool_call emits early tool-call-delta for firstTokenTime and stays open until toolArgumentsComplete", async () => {
+  const opened = openTurn();
+  try {
+    const timestamps = [];
+    const draining = (async () => {
+      const chunks = [];
+      for await (const chunk of drainTurnStep(opened.turn, undefined, "CodeBuddy")) {
+        timestamps.push({ type: chunk.type, name: chunk.name, argsDelta: chunk.argumentsDelta, t: Date.now() });
+        chunks.push(chunk);
+      }
+      return chunks;
+    })();
+
+    // Initial streaming frame (empty rawInput + generic title) -> should open tool-call block immediately.
+    opened.turn.onEvent({
+      type: "tool",
+      toolCallId: "w-1",
+      name: "Write",
+      title: "Write",
+      status: "in_progress",
+      rawInput: {}
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    // Partial streaming update with >150ms total span must NOT cut the step prematurely.
+    opened.turn.onEvent({
+      type: "tool",
+      toolCallId: "w-1",
+      name: "Write",
+      title: "Write game.html",
+      status: "in_progress",
+      rawInput: { file_path: "/tmp/game.html", content: "<!DOCTYPE" }
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    // Completion frame closes the tool-call block cleanly.
+    opened.turn.onEvent({
+      type: "tool",
+      toolCallId: "w-1",
+      name: "Write",
+      title: "Write game.html",
+      status: "pending",
+      rawInput: { file_path: "/tmp/game.html", content: "<!DOCTYPE html></html>" },
+      _meta: { "codebuddy.ai/toolArgumentsComplete": true }
+    });
+
+    const chunks = await draining;
+    const deltas = timestamps.filter((x) => x.type === "tool-call-delta");
+    const finish = timestamps.find((x) => x.type === "finish");
+    assert.equal(deltas.length, 2, "must emit opening name-bearing delta then final arguments delta");
+    assert.equal(deltas[0].name, "write");
+    assert.equal(deltas[0].argsDelta, "");
+    assert.ok(finish.t - deltas[0].t >= 200, "decode window must cover the full streaming args duration");
+
+    const blockEnd = chunks.find((c) => c.type === "block-end" && c.block.type === "tool-call");
+    assert.equal(JSON.parse(blockEnd.block.arguments).content, "<!DOCTYPE html></html>");
+  } finally {
+    await opened.close();
+  }
+});
+
+test("late per-step usage scales outputTokens against unbilledDecodeMs instead of inflating short follow-up steps", async () => {
+  const opened = openTurn();
+  try {
+    // Step 1 streams thinking for ~220ms and hands off before CodeBuddy's debounced step_usage arrives.
+    const step1Promise = collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
+    opened.turn.onEvent({ type: "thought", text: "long thinking" });
+    await new Promise((r) => setTimeout(r, 220));
+    opened.turn.onEvent(toolEvent("c1"));
+    const step1 = await step1Promise;
+    assert.deepEqual(usagesOf(step1), []);
+    assert.ok(opened.turn.unbilledDecodeMs >= 200);
+
+    // Step 1's late step_usage (10,000 output tokens) arrives before Step 2 finishes (~30ms).
+    const lateStep1Usage = {
+      inputTokens: 1000,
+      outputTokens: 10000,
+      totalTokens: 31000,
+      cacheReadTokens: 20000,
+      reasoningTokens: 9000
+    };
+    opened.turn.onEvent({ type: "step_usage", usage: lateStep1Usage });
+    opened.turn.onEvent({ type: "thought", text: "quick" });
+    opened.turn.onEvent(toolEvent("c2"));
+    const step2 = await collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
+    const emitted = usagesOf(step2);
+    assert.equal(emitted.length, 1);
+    const u = emitted[0];
+    // Prompt & cache buckets stay untouched; outputTokens scaled down to Step 2's decode share.
+    assert.equal(u.inputTokens, 1000);
+    assert.equal(u.cacheReadTokens, 20000);
+    assert.ok(u.outputTokens > 0 && u.outputTokens < 4000, `expected scaled outputTokens, got ${u.outputTokens}`);
+    assert.equal(u.totalTokens, u.inputTokens + u.cacheReadTokens + u.outputTokens);
+    assert.equal(hostWouldKeep(u), true);
+    assert.equal(opened.turn.unbilledDecodeMs, 0);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("buffered tool-only intermediate steps contribute estimated decode time to unbilledDecodeMs for turn rollups", async () => {
+  const opened = openTurn();
+  try {
+    // Step 1 has NO thought/text; agent spends ~240ms generating a buffered tool call.
+    const step1Promise = collect(drainTurnStep(opened.turn, undefined, "Antigravity"));
+    await new Promise((r) => setTimeout(r, 240));
+    opened.turn.onEvent(toolEvent("c-buffered"));
+    await step1Promise;
+    assert.ok(
+      opened.turn.unbilledDecodeMs >= 100,
+      `expected buffered tool-only step to record >=100ms unbilledDecodeMs, got ${opened.turn.unbilledDecodeMs}`
+    );
+  } finally {
+    await opened.close();
+  }
+});
+
 test("runtime tracks Grok live _meta.totalTokens and emits single-request prompt usage", async () => {
   const dir = mkdtempSync(join(tmpdir(), "acp-usage-grok-"));
   const script = join(dir, "fake-grok.mjs");

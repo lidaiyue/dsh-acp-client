@@ -6,8 +6,8 @@
 import { isBlank, isObject, tailText, trimmed } from "../util.js";
 
 const GENERIC_TITLES = new Set([
-  "工具", "tool", "tools", "read", "edit", "delete", "move",
-  "search", "execute", "think", "fetch", "switch_mode", "other"
+  "工具", "tool", "tools", "read", "write", "edit", "bash", "grep", "glob",
+  "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"
 ]);
 
 const BASH_NAMES = /^(?:bash|shell|sh|zsh|exec|execute|run_command|terminal|command|pwsh|powershell|run_terminal_cmd)$/i;

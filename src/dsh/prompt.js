@@ -76,7 +76,7 @@ function mergeAdjacentText(blocks) {
 export function isHarnessSnapshot(message) {
   if (!message || typeof message !== "object") return false;
   const kind = message.source && typeof message.source === "object" ? message.source.kind : undefined;
-  if (kind === "runtime-context" || kind === "system-prompt") return true;
+  if (kind === "runtime-context" || kind === "system-prompt" || kind === "user-question-reply") return true;
   if (kind !== undefined) return false;
   const t = messageText(message.content).trim();
   return t !== "" && /^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder\s*>$/i.test(t);

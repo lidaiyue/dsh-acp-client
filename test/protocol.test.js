@@ -250,3 +250,71 @@ test("AcpSessionRuntime: pre-response staging, replay stripping, terminal enrich
     }
   });
 });
+
+test("AcpSessionRuntime sends exactly one session/cancel per aborted turn and none when aborted before prompt", async () => {
+  await withTempDir(async (dir) => {
+    const launch = writeFakeAgent(dir, `
+      import readline from "node:readline";
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin });
+      let cancelCount = 0;
+      let inflightId = null;
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-cancel-1" } });
+        } else if (msg.method === "session/set_config_option") {
+          // Hold set_config_option open until client aborts before session/prompt starts
+          setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: {} }), 400);
+        } else if (msg.method === "session/prompt") {
+          if (msg.params.prompt[0].text === "abort-me") {
+            inflightId = msg.id;
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-cancel-1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "working" } } } });
+          } else {
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-cancel-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cancels=" + cancelCount } } } });
+            send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          }
+        } else if (msg.method === "session/cancel") {
+          cancelCount += 1;
+          if (inflightId !== null) {
+            const id = inflightId;
+            inflightId = null;
+            setTimeout(() => send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } }), 25);
+          }
+        }
+      });
+    `);
+
+    const host = new AcpSessionRuntime(launch);
+    try {
+      // 1. Abort during an active session/prompt -> must send exactly 1 session/cancel.
+      const ac1 = new AbortController();
+      const p1 = host.prompt("abort-me", dir, {
+        signal: ac1.signal,
+        onEvent: (ev) => { if (ev.type === "thought") ac1.abort(); }
+      });
+      await assert.rejects(p1, (err) => err && err.code === "cancelled");
+
+      // Wait for the fake agent to process any duplicate notifications if they existed.
+      await new Promise((r) => setTimeout(r, 80));
+
+      // 2. Abort during setModel (before session/prompt starts) -> must send 0 additional session/cancel.
+      const ac2 = new AbortController();
+      const p2 = host.prompt("never-sent", dir, { signal: ac2.signal, model: "m-slow" });
+      setTimeout(() => ac2.abort(), 40);
+      await assert.rejects(p2, (err) => err && err.code === "cancelled");
+
+      // 3. Follow-up turn on the reused session reports total cancelCount === 1.
+      let text = "";
+      const res = await host.prompt("check", dir, {
+        onEvent: (ev) => { if (ev.type === "text") text += ev.text; }
+      });
+      assert.equal(res.stopReason, "end_turn");
+      assert.equal(text, "cancels=1");
+    } finally {
+      host.dispose();
+    }
+  });
+});

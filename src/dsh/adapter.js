@@ -4,7 +4,7 @@
 
 import { LlmAdapter } from "@deepseek-ai/dsh-llm";
 import { CODEBUDDY_ID, agentByPreset, agentByProvider, loginNameOf } from "./agents.js";
-import { isWellFormedModelId } from "./models.js";
+import { defaultContextWindow, isWellFormedModelId } from "./models.js";
 import { presetOf, workspaceOf } from "./preset.js";
 import {
   IMAGE_READ_ERROR,
@@ -52,6 +52,34 @@ function selectedModelId(options) {
 
 function selectedReasoningEffort(options) {
   return trimmed(options && options.reasoningEffort) || trimmed(options && options.config && options.config.reasoningEffort);
+}
+
+export function resolveAcpContextWindow({ director, catalog, provider, modelInfo, modelId = "" } = {}) {
+  const id = trimmed(modelId) || trimmed(modelInfo && modelInfo.id);
+  if (director && typeof director.contextWindowOf === "function" && id !== "") {
+    const perModel = director.contextWindowOf(provider, id);
+    if (typeof perModel === "number" && Number.isFinite(perModel) && perModel > 0) return Math.round(perModel);
+  }
+  if (id !== "" && catalog && typeof catalog.contextWindowOf === "function") {
+    const cached = catalog.contextWindowOf(id);
+    if (typeof cached === "number" && Number.isFinite(cached) && cached > 0) return Math.round(cached);
+  }
+  if (modelInfo && typeof modelInfo.contextWindow === "number" && Number.isFinite(modelInfo.contextWindow) && modelInfo.contextWindow > 0) {
+    return Math.round(modelInfo.contextWindow);
+  }
+  const def = defaultContextWindow(provider, id);
+  if (typeof def === "number" && Number.isFinite(def) && def > 0) return Math.round(def);
+  const reported = director && typeof director.contextWindowOf === "function"
+    ? director.contextWindowOf(provider)
+    : (director && director.reportedContextWindow);
+  if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) return Math.round(reported);
+  return undefined;
+}
+
+function catalogFromDeps(deps, agentId) {
+  const catalogs = deps && deps.catalogs;
+  if (!catalogs) return undefined;
+  return typeof catalogs.get === "function" ? catalogs.get(agentId) : catalogs[agentId];
 }
 
 function displayNameOf(agent, options, config) {
@@ -156,6 +184,18 @@ export async function* streamTurn(options, deps = {}) {
     const subagentRouter = typeof director.routerFor === "function"
       ? director.routerFor(sessionId, agentId)
       : undefined;
+    const modelId = selectedModelId(options);
+    const catalog = catalogFromDeps(deps, agentId);
+    const modelInfo = catalog && typeof catalog.list === "function"
+      ? catalog.list().find((m) => m.id === modelId)
+      : undefined;
+    const contextWindow = resolveAcpContextWindow({
+      director,
+      catalog,
+      provider: agentId,
+      modelInfo,
+      modelId
+    });
     turn = new TurnMachine({
       host,
       sessionId,
@@ -169,8 +209,9 @@ export async function* streamTurn(options, deps = {}) {
       ...(Number.isFinite(config.maxPromptAttempts) ? { maxPromptAttempts: config.maxPromptAttempts } : {}),
       prompt,
       cwd,
-      model: selectedModelId(options),
-      reasoningEffort: selectedReasoningEffort(options)
+      model: modelId,
+      reasoningEffort: selectedReasoningEffort(options),
+      ...(contextWindow !== undefined ? { contextWindow } : {})
     });
     registry.set(sessionId, turn);
   }
@@ -193,15 +234,14 @@ export class AcpLlmAdapter extends LlmAdapter {
     return typeof this.catalogs.get === "function" ? this.catalogs.get(provider) : this.catalogs[provider];
   }
 
-  contextWindow(provider, modelInfo) {
-    const reported = this.director && typeof this.director.contextWindowOf === "function"
-      ? this.director.contextWindowOf(provider)
-      : (this.director && this.director.reportedContextWindow);
-    if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) return Math.round(reported);
-    if (modelInfo && typeof modelInfo.contextWindow === "number" && Number.isFinite(modelInfo.contextWindow) && modelInfo.contextWindow > 0) {
-      return Math.round(modelInfo.contextWindow);
-    }
-    return undefined;
+  contextWindow(provider, modelInfo, modelId = "") {
+    return resolveAcpContextWindow({
+      director: this.director,
+      catalog: this.catalogOf(provider),
+      provider,
+      modelInfo,
+      modelId
+    });
   }
 
   providerInfo(provider) {
@@ -232,7 +272,7 @@ export class AcpLlmAdapter extends LlmAdapter {
     if (!isWellFormedModelId(id)) return undefined;
     const catalog = this.catalogOf(provider);
     const found = catalog && typeof catalog.list === "function" ? catalog.list().find((m) => m.id === id) : undefined;
-    const contextWindow = this.contextWindow(provider, found);
+    const contextWindow = this.contextWindow(provider, found, id);
     const reasoning = (found && found.reasoning && Array.isArray(found.reasoning.efforts) && found.reasoning.efforts.length > 0)
       ? found.reasoning
       : (catalog && typeof catalog.reasoning === "function" ? catalog.reasoning() : undefined);
@@ -251,6 +291,7 @@ export class AcpLlmAdapter extends LlmAdapter {
     yield* streamTurn(options, {
       director: this.director,
       ctx: this.ctx,
+      catalogs: this.catalogs,
       turnRegistry: this.turnRegistry,
       config: this.config
     });

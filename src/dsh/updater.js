@@ -1,0 +1,974 @@
+/**
+ * ACP plugin + CLI/adapter version checker and allowlisted one-click updater.
+ */
+
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { agentEnv } from "../protocol/runtime.js";
+import { isObject, redact, tailText, trimmed } from "../util.js";
+import {
+  AGY_ID,
+  CODEBUDDY_ID,
+  CLAUDE_ID,
+  CODEX_ID,
+  GROK_ID,
+  clearResolutionCache,
+  isOfficialCodexAcp,
+  overlayFor,
+  readPackageJsonNear,
+  whichSync
+} from "./agents.js";
+
+export const PLUGIN_TARGET_ID = "dsh-acp-client";
+export const DEFAULT_UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
+export const PLUGIN_REMOTE_PACKAGE_URL = "https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/package.json";
+export const PLUGIN_GITHUB_SPEC = "github:lidaiyue/dsh-acp-client";
+
+const CHECK_TIMEOUT_MS = 8_000;
+const UPDATE_TIMEOUT_MS = 180_000;
+const MAX_CAPTURE_BYTES = 64 * 1024;
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PLUGIN_ROOT = resolve(HERE, "../..");
+
+export function defaultUpdateCachePath() {
+  return join(homedir(), ".dsh", "dsh-acp-client", "update-cache.json");
+}
+
+export function extractSemver(text) {
+  if (typeof text !== "string" || text.trim() === "") return null;
+  const m = text.match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+  return m ? m[1] : null;
+}
+
+function parseSemver(v) {
+  const clean = extractSemver(String(v ?? "").trim());
+  if (!clean) return null;
+  const dash = clean.indexOf("-");
+  const core = dash === -1 ? clean : clean.slice(0, dash);
+  const preStr = dash === -1 ? "" : clean.slice(dash + 1);
+  const parts = core.split(".").map((n) => Number(n));
+  if (parts.length !== 3 || parts.some((n) => !Number.isSafeInteger(n) || n < 0)) return null;
+  const pre = preStr === "" ? [] : preStr.split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id));
+  return { major: parts[0], minor: parts[1], patch: parts[2], pre };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === y) continue;
+    const xNum = typeof x === "number";
+    const yNum = typeof y === "number";
+    if (xNum && yNum) return x < y ? -1 : 1;
+    if (xNum !== yNum) return xNum ? -1 : 1;
+    return String(x) < String(y) ? -1 : 1;
+  }
+  return 0;
+}
+
+export function detectPackageManager(binRealpath) {
+  const p = String(binRealpath || "").toLowerCase().replace(/\\/g, "/");
+  if (p.includes("/pnpm/") || p.includes("/.pnpm/") || p.includes("/pnpm-global/")) return "pnpm";
+  if (p.includes("/node_modules/")) return "npm";
+  return "native";
+}
+
+export function readNpmRegistry(env = process.env, npmrcPath = join(homedir(), ".npmrc")) {
+  const fromEnv = trimmed(env && (env.npm_config_registry || env.NPM_CONFIG_REGISTRY));
+  if (/^https?:\/\//i.test(fromEnv)) return fromEnv.replace(/\/+$/, "");
+  try {
+    if (existsSync(npmrcPath)) {
+      const lines = readFileSync(npmrcPath, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        const clean = line.trim();
+        if (clean === "" || clean.startsWith("#") || clean.startsWith(";")) continue;
+        const m = clean.match(/^registry\s*=\s*(.+)$/i);
+        if (m) {
+          const val = m[1].trim().replace(/^['"]|['"]$/g, "");
+          if (/^https?:\/\//i.test(val)) return val.replace(/\/+$/, "");
+        }
+      }
+    }
+  } catch {}
+  return DEFAULT_NPM_REGISTRY;
+}
+
+function quoteWinArg(arg) {
+  const s = String(arg);
+  if (s === "") return '""';
+  if (!/[\s"&|<>^()%]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function defaultExec(cmd, args = [], opts = {}) {
+  const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(500, Number(opts.timeoutMs)) : CHECK_TIMEOUT_MS;
+  const cwd = opts.cwd || undefined;
+  const env = agentEnv(process.env, opts.env);
+  if (process.env.npm_config_registry && !env.npm_config_registry) {
+    env.npm_config_registry = process.env.npm_config_registry;
+  }
+
+  return new Promise((resolvePromise) => {
+    const isWin = process.platform === "win32";
+    const useShellShim = isWin && /\.(?:cmd|bat)$/i.test(cmd) || (isWin && /^(?:npm|pnpm|dsh|npx)$/i.test(cmd));
+    let child;
+    try {
+      if (useShellShim) {
+        const line = [quoteWinArg(cmd), ...args.map(quoteWinArg)].join(" ");
+        child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
+          cwd,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          windowsVerbatimArguments: true
+        });
+      } else {
+        child = spawn(cmd, args, {
+          cwd,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true
+        });
+      }
+    } catch (err) {
+      resolvePromise({ status: null, stdout: "", stderr: "", error: err, timedOut: false });
+      return;
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+
+    const appendCap = (cur, chunk) => {
+      const next = cur + chunk;
+      return Buffer.byteLength(next, "utf8") > MAX_CAPTURE_BYTES ? tailText(next, MAX_CAPTURE_BYTES) : next;
+    };
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ status: code, stdout, stderr, error: null, timedOut });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1000).unref();
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    child.stdout?.on("data", (d) => { stdout = appendCap(stdout, String(d)); });
+    child.stderr?.on("data", (d) => { stderr = appendCap(stderr, String(d)); });
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ status: null, stdout, stderr, error: err, timedOut });
+    });
+    child.once("close", (code) => finish(code));
+  });
+}
+
+function readJsonFileSafe(file) {
+  try {
+    const raw = readFileSync(file, "utf8");
+    const parsed = JSON.parse(raw);
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeJsonAtomic(file, obj) {
+  const payload = JSON.stringify(obj, null, 2) + "\n";
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+    await rename(tmp, file);
+  } catch {
+    try { await unlink(tmp); } catch {}
+  }
+}
+
+function resolveTargetBinary(target, config, hooks) {
+  const which = typeof hooks.which === "function" ? hooks.which : whichSync;
+  const realpath = typeof hooks.realpath === "function" ? hooks.realpath : realpathSync;
+  const checkOfficial = typeof hooks.isOfficialCodexAcp === "function"
+    ? hooks.isOfficialCodexAcp
+    : (bin) => isOfficialCodexAcp(bin, hooks);
+
+  if (target.agentId && target.kind === "agent") {
+    const overlay = overlayFor(config, target.agentId);
+    const cmd = trimmed(overlay.command);
+    if (cmd !== "") {
+      let scriptOrBin = cmd;
+      // Handle Windows wrapper form: node.exe .../package/bin/cli --acp
+      if (/^(?:node(?:\.exe)?)$/i.test(cmd.split(/[\\/]/).pop() || "") && Array.isArray(overlay.args)) {
+        const scriptArg = overlay.args.find((a) => typeof a === "string" && !a.startsWith("-"));
+        if (scriptArg) scriptOrBin = scriptArg;
+      }
+      let resolvedPath = scriptOrBin;
+      try { resolvedPath = realpath(scriptOrBin); } catch {}
+      return {
+        found: cmd,
+        execCommand: cmd,
+        execArgsPrefix: cmd !== scriptOrBin ? [scriptOrBin] : [],
+        realpath: resolvedPath,
+        source: "config"
+      };
+    }
+  }
+
+  for (const bin of target.binaries || []) {
+    const found = which(bin);
+    if (trimmed(found) === "") continue;
+    if (target.requireOfficialCodex && checkOfficial(found) !== true) continue;
+    let resolvedPath = found;
+    try { resolvedPath = realpath(found); } catch {}
+    return { found, execCommand: found, execArgsPrefix: [], realpath: resolvedPath, source: "path" };
+  }
+
+  return null;
+}
+
+export function buildUpdateTargets() {
+  return [
+    {
+      id: PLUGIN_TARGET_ID,
+      kind: "plugin",
+      group: "plugin",
+      agentId: null,
+      name: "dsh-acp-client",
+      description: "DSH ACP 客户端插件"
+    },
+    {
+      id: "codebuddy",
+      kind: "agent",
+      group: "agent",
+      agentId: CODEBUDDY_ID,
+      name: "CodeBuddy",
+      npmPackage: "@tencent-ai/codebuddy-code",
+      binaries: ["codebuddy"],
+      nativeUpdateArgs: ["update"],
+      npxFallback: false
+    },
+    {
+      id: "claude-acp",
+      kind: "agent",
+      group: "agent",
+      agentId: CLAUDE_ID,
+      name: "Claude ACP",
+      npmPackage: "@agentclientprotocol/claude-agent-acp",
+      binaries: ["claude-agent-acp"],
+      npxFallback: true
+    },
+    {
+      id: "claude",
+      kind: "companion",
+      group: "agent",
+      agentId: CLAUDE_ID,
+      name: "Claude Code CLI",
+      npmPackage: "@anthropic-ai/claude-code",
+      binaries: ["claude"],
+      nativeUpdateArgs: ["update"],
+      npxFallback: false
+    },
+    {
+      id: "codex-acp",
+      kind: "agent",
+      group: "agent",
+      agentId: CODEX_ID,
+      name: "Codex ACP",
+      npmPackage: "@agentclientprotocol/codex-acp",
+      binaries: ["codex-acp"],
+      requireOfficialCodex: true,
+      npxFallback: true
+    },
+    {
+      id: "codex",
+      kind: "companion",
+      group: "agent",
+      agentId: CODEX_ID,
+      name: "Codex CLI",
+      npmPackage: "@openai/codex",
+      binaries: ["codex"],
+      nativeUpdateArgs: ["update"],
+      npxFallback: false
+    },
+    {
+      id: "grok",
+      kind: "agent",
+      group: "agent",
+      agentId: GROK_ID,
+      name: "Grok CLI",
+      npmPackage: "@xai-official/grok",
+      binaries: ["grok"],
+      nativeCheckArgs: ["update", "--check", "--json"],
+      nativeUpdateArgs: ["update"],
+      npxFallback: true
+    },
+    {
+      id: "agy",
+      kind: "agent",
+      group: "agent",
+      agentId: AGY_ID,
+      name: "Antigravity CLI",
+      npmPackage: null,
+      binaries: ["agy"],
+      nativeUpdateArgs: ["update"],
+      checkSupported: false,
+      npxFallback: false
+    }
+  ];
+}
+
+const TARGET_LIST = Object.freeze(buildUpdateTargets());
+const TARGET_BY_ID = new Map(TARGET_LIST.map((t) => [t.id, t]));
+
+export class AcpUpdater {
+  constructor({ config = {}, director, catalogs, pluginRoot, cachePath, ttlMs, hooks = {} } = {}) {
+    this.config = isObject(config) ? config : {};
+    this.director = director;
+    this.catalogs = catalogs;
+    this.pluginRoot = trimmed(pluginRoot) || DEFAULT_PLUGIN_ROOT;
+    this.cachePath = trimmed(cachePath) || defaultUpdateCachePath();
+    this.hooks = isObject(hooks) ? hooks : {};
+
+    const rawTtl = ttlMs !== undefined ? ttlMs : this.config.updateCheckIntervalMs;
+    this.ttlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_UPDATE_TTL_MS;
+
+    this.updating = new Set();
+    this._inflightCheck = null;
+    this._cachedReport = this.#hydrateCache();
+  }
+
+  updateConfig(config = {}) {
+    this.config = isObject(config) ? config : {};
+    const rawTtl = this.config.updateCheckIntervalMs;
+    if (rawTtl !== undefined && Number.isFinite(rawTtl)) {
+      this.ttlMs = Math.max(0, Number(rawTtl));
+    }
+  }
+
+  #hydrateCache() {
+    const raw = readJsonFileSafe(this.cachePath);
+    if (!raw || !Array.isArray(raw.items)) return null;
+    return {
+      checkedAt: Number.isFinite(raw.checkedAt) ? raw.checkedAt : 0,
+      availableCount: Number.isFinite(raw.availableCount) ? raw.availableCount : 0,
+      items: raw.items.filter((x) => isObject(x) && typeof x.id === "string")
+    };
+  }
+
+  #exec(cmd, args, opts = {}) {
+    const fn = typeof this.hooks.exec === "function" ? this.hooks.exec : defaultExec;
+    return fn(cmd, args, opts);
+  }
+
+  #fetchJson(url, timeoutMs = CHECK_TIMEOUT_MS) {
+    const fetchFn = typeof this.hooks.fetch === "function" ? this.hooks.fetch : globalThis.fetch;
+    if (typeof fetchFn !== "function") {
+      return Promise.reject(new Error("fetch is unavailable"));
+    }
+    return Promise.resolve(fetchFn(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs)
+    })).then(async (res) => {
+      if (!res || !res.ok) {
+        throw new Error(`HTTP ${res ? res.status : "error"}`);
+      }
+      return res.json();
+    });
+  }
+
+  #readPackageJson(file) {
+    if (typeof this.hooks.readPackageJson === "function") {
+      return this.hooks.readPackageJson(file);
+    }
+    return readJsonFileSafe(file);
+  }
+
+  #readPackageNear(binPath, expectedName) {
+    if (typeof this.hooks.readPackageNear === "function") {
+      return this.hooks.readPackageNear(binPath, expectedName);
+    }
+    const found = readPackageJsonNear(binPath);
+    if (!found || !found.json) return null;
+    if (expectedName && found.json.name !== expectedName) return null;
+    return found.json;
+  }
+
+  #hasGitRepo() {
+    if (typeof this.hooks.hasGitRepo === "function") return Boolean(this.hooks.hasGitRepo(this.pluginRoot));
+    return existsSync(join(this.pluginRoot, ".git"));
+  }
+
+  #npmRegistry() {
+    if (typeof this.hooks.npmRegistry === "function") return this.hooks.npmRegistry();
+    return readNpmRegistry();
+  }
+
+  async #fetchNpmLatest(pkgName) {
+    const reg = this.#npmRegistry();
+    const url = `${reg}/${encodeURIComponent(pkgName)}/latest`;
+    const data = await this.#fetchJson(url, CHECK_TIMEOUT_MS);
+    const version = extractSemver(data && data.version);
+    if (!version) throw new Error("invalid npm latest payload");
+    return version;
+  }
+
+  async #checkPluginTarget(target) {
+    const pkgPath = join(this.pluginRoot, "package.json");
+    const pkg = this.#readPackageJson(pkgPath);
+    const currentVersion = extractSemver(pkg && pkg.version);
+    const isGit = this.#hasGitRepo();
+    let localSha = null;
+    let remoteSha = null;
+    let branch = null;
+
+    if (isGit) {
+      const [headRes, branchRes, remoteRes] = await Promise.all([
+        this.#exec("git", ["rev-parse", "--short", "HEAD"], { cwd: this.pluginRoot, timeoutMs: 4_000 }),
+        this.#exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: this.pluginRoot, timeoutMs: 4_000 }),
+        this.#exec("git", ["ls-remote", "origin", "HEAD"], { cwd: this.pluginRoot, timeoutMs: CHECK_TIMEOUT_MS })
+      ]);
+      if (headRes.status === 0) localSha = trimmed(headRes.stdout) || null;
+      if (branchRes.status === 0) branch = trimmed(branchRes.stdout) || null;
+      if (remoteRes.status === 0) {
+        const line = trimmed(remoteRes.stdout).split(/\s+/)[0] || "";
+        if (line.length >= 7) remoteSha = line.slice(0, 7);
+      }
+    }
+
+    const remoteUrl = typeof this.hooks.pluginPackageUrl === "string"
+      ? this.hooks.pluginPackageUrl
+      : PLUGIN_REMOTE_PACKAGE_URL;
+    let latestVersion = null;
+    let error = null;
+    try {
+      const remotePkg = await this.#fetchJson(remoteUrl, CHECK_TIMEOUT_MS);
+      latestVersion = extractSemver(remotePkg && remotePkg.version);
+      if (!latestVersion) throw new Error("remote package.json missing version");
+    } catch (err) {
+      error = redact(err && err.message ? err.message : String(err));
+    }
+
+    const cmp = currentVersion && latestVersion ? compareSemver(latestVersion, currentVersion) : null;
+    const shaDiff = Boolean(isGit && branch === "main" && localSha && remoteSha && localSha !== remoteSha);
+    const updateAvailable = cmp !== null ? cmp > 0 : false;
+    const status = error
+      ? "error"
+      : (updateAvailable ? "update-available" : "up-to-date");
+    const which = typeof this.hooks.which === "function" ? this.hooks.which : whichSync;
+    const canDshAdd = !isGit && Boolean(which("dsh"));
+
+    return {
+      id: target.id,
+      kind: target.kind,
+      group: target.group,
+      agentId: null,
+      name: target.name,
+      description: target.description,
+      installed: true,
+      packageManager: isGit ? "git" : "dsh-plugin",
+      currentVersion,
+      latestVersion,
+      localSha,
+      remoteSha,
+      branch,
+      updateAvailable,
+      checkSupported: true,
+      updateSupported: isGit || canDshAdd,
+      requiresRestart: true,
+      status,
+      note: shaDiff && !updateAvailable ? `远端提交 ${remoteSha} 与本地 ${localSha} 不同` : undefined,
+      error
+    };
+  }
+
+  async #readBinaryVersion(resolved, target) {
+    if (target.npmPackage) {
+      const pkg = this.#readPackageNear(resolved.realpath || resolved.found, target.npmPackage);
+      const fromPkg = extractSemver(pkg && pkg.version);
+      if (fromPkg) return fromPkg;
+    }
+    const args = [...resolved.execArgsPrefix, "--version"];
+    const res = await this.#exec(resolved.execCommand, args, { timeoutMs: 5_000 });
+    const text = `${res.stdout || ""}\n${res.stderr || ""}`;
+    return extractSemver(text);
+  }
+
+  async #checkAgentTarget(target) {
+    const resolved = resolveTargetBinary(target, this.config, this.hooks);
+    if (!resolved) {
+      const canInstallViaNpm = Boolean(target.npmPackage && target.kind === "agent" && target.npxFallback);
+      let latestVersion = null;
+      if (target.npmPackage && target.checkSupported !== false) {
+        try { latestVersion = await this.#fetchNpmLatest(target.npmPackage); } catch {}
+      }
+      return {
+        id: target.id,
+        kind: target.kind,
+        group: target.group,
+        agentId: target.agentId,
+        name: target.name,
+        npmPackage: target.npmPackage || null,
+        installed: false,
+        packageManager: null,
+        currentVersion: null,
+        latestVersion,
+        updateAvailable: false,
+        checkSupported: target.checkSupported !== false,
+        updateSupported: canInstallViaNpm,
+        requiresRestart: false,
+        status: "not-installed",
+        note: target.npxFallback ? "未全局安装（当前走 npx 兜底）" : "未在 PATH 中检测到",
+        error: null
+      };
+    }
+
+    const pm = detectPackageManager(resolved.realpath);
+    const currentVersion = await this.#readBinaryVersion(resolved, target);
+
+    if (target.checkSupported === false) {
+      return {
+        id: target.id,
+        kind: target.kind,
+        group: target.group,
+        agentId: target.agentId,
+        name: target.name,
+        npmPackage: target.npmPackage || null,
+        installed: true,
+        packageManager: pm,
+        currentVersion,
+        latestVersion: null,
+        updateAvailable: false,
+        checkSupported: false,
+        updateSupported: Array.isArray(target.nativeUpdateArgs),
+        requiresRestart: false,
+        status: "manual",
+        note: "该 CLI 不支持静默预检，可点击手动更新",
+        error: null
+      };
+    }
+
+    let latestVersion = null;
+    let error = null;
+    let updateAvailable = false;
+    let note;
+
+    if (pm === "native" && Array.isArray(target.nativeCheckArgs)) {
+      const res = await this.#exec(resolved.execCommand, [...resolved.execArgsPrefix, ...target.nativeCheckArgs], {
+        timeoutMs: CHECK_TIMEOUT_MS
+      });
+      let parsed = null;
+      try {
+        const line = trimmed(res.stdout).split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+        if (line) parsed = JSON.parse(line);
+      } catch {}
+      if (isObject(parsed)) {
+        const nativeCur = extractSemver(parsed.currentVersion) || currentVersion;
+        const rawLatest = extractSemver(parsed.latestVersion);
+        const cmp = nativeCur && rawLatest ? compareSemver(rawLatest, nativeCur) : null;
+        if (parsed.error) {
+          error = redact(String(parsed.error));
+        } else if (parsed.updateAvailable === true && (cmp === null || cmp > 0)) {
+          latestVersion = rawLatest;
+          updateAvailable = true;
+        } else {
+          latestVersion = cmp !== null && cmp < 0 ? null : rawLatest;
+          updateAvailable = false;
+        }
+      } else if (target.npmPackage) {
+        try {
+          const rawLatest = await this.#fetchNpmLatest(target.npmPackage);
+          const cmp = currentVersion && rawLatest ? compareSemver(rawLatest, currentVersion) : null;
+          latestVersion = cmp !== null && cmp < 0 ? null : rawLatest;
+          updateAvailable = cmp !== null ? cmp > 0 : false;
+        } catch (err) {
+          error = redact(err && err.message ? err.message : String(err));
+        }
+      } else {
+        error = redact(trimmed(res.stderr) || trimmed(res.stdout) || "update check failed");
+      }
+    } else if (target.npmPackage) {
+      try {
+        latestVersion = await this.#fetchNpmLatest(target.npmPackage);
+        const cmp = currentVersion && latestVersion ? compareSemver(latestVersion, currentVersion) : null;
+        updateAvailable = cmp !== null ? cmp > 0 : false;
+      } catch (err) {
+        error = redact(err && err.message ? err.message : String(err));
+      }
+    }
+
+    const canUpdate = pm === "native"
+      ? Array.isArray(target.nativeUpdateArgs)
+      : Boolean(target.npmPackage);
+
+    return {
+      id: target.id,
+      kind: target.kind,
+      group: target.group,
+      agentId: target.agentId,
+      name: target.name,
+      npmPackage: target.npmPackage || null,
+      installed: true,
+      packageManager: pm,
+      currentVersion,
+      latestVersion,
+      updateAvailable,
+      checkSupported: true,
+      updateSupported: canUpdate,
+      requiresRestart: false,
+      status: error ? "error" : (updateAvailable ? "update-available" : "up-to-date"),
+      ...(note ? { note } : {}),
+      error
+    };
+  }
+
+  async #checkOne(target) {
+    try {
+      return target.id === PLUGIN_TARGET_ID
+        ? await this.#checkPluginTarget(target)
+        : await this.#checkAgentTarget(target);
+    } catch (err) {
+      return {
+        id: target.id,
+        kind: target.kind,
+        group: target.group,
+        agentId: target.agentId,
+        name: target.name,
+        npmPackage: target.npmPackage || null,
+        installed: false,
+        packageManager: null,
+        currentVersion: null,
+        latestVersion: null,
+        updateAvailable: false,
+        checkSupported: target.checkSupported !== false,
+        updateSupported: false,
+        requiresRestart: target.id === PLUGIN_TARGET_ID,
+        status: "error",
+        error: redact(err && err.message ? err.message : String(err))
+      };
+    }
+  }
+
+  #formatReport(report) {
+    return {
+      checkedAt: report.checkedAt,
+      availableCount: report.availableCount,
+      updating: [...this.updating],
+      items: report.items.map((item) => ({ ...item }))
+    };
+  }
+
+  async getReport({ force = false, targetId } = {}) {
+    if (trimmed(targetId) !== "") {
+      const id = trimmed(targetId);
+      if (!TARGET_BY_ID.has(id)) {
+        throw Object.assign(new Error(`Unknown update target: ${id}`), { code: "INVALID_TARGET" });
+      }
+      if (!force && this._cachedReport && this.ttlMs > 0 && Date.now() - this._cachedReport.checkedAt < this.ttlMs) {
+        return this.#formatReport(this._cachedReport);
+      }
+      const updatedItem = await this.#checkOne(TARGET_BY_ID.get(id));
+      const prevItems = this._cachedReport ? this._cachedReport.items : [];
+      const items = TARGET_LIST.map((t) => (t.id === id ? updatedItem : (prevItems.find((p) => p.id === t.id) || null))).filter(Boolean);
+      const report = {
+        checkedAt: Date.now(),
+        availableCount: items.filter((i) => i.updateAvailable === true).length,
+        items
+      };
+      this._cachedReport = report;
+      await writeJsonAtomic(this.cachePath, report);
+      return this.#formatReport(report);
+    }
+
+    const fresh = this._cachedReport
+      && this.ttlMs > 0
+      && Date.now() - this._cachedReport.checkedAt < this.ttlMs;
+    if (!force && fresh) {
+      return this.#formatReport(this._cachedReport);
+    }
+    if (!force && this.ttlMs === 0 && !this._cachedReport) {
+      // Passive check disabled by config updateCheckIntervalMs=0: return empty baseline without hitting network.
+      return {
+        checkedAt: 0,
+        availableCount: 0,
+        updating: [...this.updating],
+        items: TARGET_LIST.map((t) => ({
+          id: t.id,
+          kind: t.kind,
+          group: t.group,
+          agentId: t.agentId,
+          name: t.name,
+          npmPackage: t.npmPackage || null,
+          installed: true,
+          packageManager: null,
+          currentVersion: null,
+          latestVersion: null,
+          updateAvailable: false,
+          checkSupported: t.checkSupported !== false,
+          updateSupported: false,
+          requiresRestart: t.id === PLUGIN_TARGET_ID,
+          status: "unchecked",
+          error: null
+        }))
+      };
+    }
+
+    if (this._inflightCheck) return this._inflightCheck;
+
+    this._inflightCheck = (async () => {
+      const items = await Promise.all(TARGET_LIST.map((t) => this.#checkOne(t)));
+      const report = {
+        checkedAt: Date.now(),
+        availableCount: items.filter((i) => i.updateAvailable === true).length,
+        items
+      };
+      this._cachedReport = report;
+      await writeJsonAtomic(this.cachePath, report);
+      return this.#formatReport(report);
+    })().finally(() => {
+      this._inflightCheck = null;
+    });
+
+    return this._inflightCheck;
+  }
+
+  async #runPluginUpdate(beforeItem) {
+    const isGit = this.#hasGitRepo();
+    if (isGit) {
+      const statusRes = await this.#exec("git", ["status", "--porcelain"], {
+        cwd: this.pluginRoot,
+        timeoutMs: 5_000
+      });
+      if (statusRes.status !== 0) {
+        return {
+          ok: false,
+          message: "无法检查插件 Git 状态",
+          output: redact(statusRes.stderr || statusRes.stdout)
+        };
+      }
+      if (trimmed(statusRes.stdout) !== "") {
+        return {
+          ok: false,
+          message: "插件目录有未提交的本地修改，已取消自动更新",
+          output: redact(statusRes.stdout)
+        };
+      }
+      const oldHeadRes = await this.#exec("git", ["rev-parse", "HEAD"], { cwd: this.pluginRoot, timeoutMs: 4_000 });
+      const oldHead = oldHeadRes.status === 0 ? trimmed(oldHeadRes.stdout) : "";
+      const pullRes = await this.#exec("git", ["pull", "--ff-only"], {
+        cwd: this.pluginRoot,
+        timeoutMs: UPDATE_TIMEOUT_MS
+      });
+      const pullOut = `${pullRes.stdout || ""}\n${pullRes.stderr || ""}`.trim();
+      if (pullRes.status !== 0 || pullRes.error || pullRes.timedOut) {
+        return {
+          ok: false,
+          message: pullRes.timedOut ? "git pull 超时" : "git pull --ff-only 失败",
+          output: redact(pullOut || (pullRes.error && pullRes.error.message) || "")
+        };
+      }
+
+      if (oldHead) {
+        const diffRes = await this.#exec("git", ["diff", "--name-only", oldHead, "HEAD"], {
+          cwd: this.pluginRoot,
+          timeoutMs: 5_000
+        });
+        const changedFiles = trimmed(diffRes.stdout).split(/\r?\n/).filter(Boolean);
+        if (changedFiles.some((f) => f === "package.json" || f === "package-lock.json")) {
+          const npmRes = await this.#exec("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+            cwd: this.pluginRoot,
+            timeoutMs: UPDATE_TIMEOUT_MS
+          });
+          if (npmRes.status !== 0 || npmRes.error || npmRes.timedOut) {
+            return {
+              ok: false,
+              message: "代码已拉取，但安装依赖失败",
+              output: redact(`${npmRes.stdout || ""}\n${npmRes.stderr || ""}`)
+            };
+          }
+        }
+      }
+      return {
+        ok: true,
+        requiresRestart: true,
+        message: "插件已更新，请重启 DSH Web 并刷新页面以生效",
+        output: redact(pullOut || "Already up to date.")
+      };
+    }
+
+    const which = typeof this.hooks.which === "function" ? this.hooks.which : whichSync;
+    if (!which("dsh")) {
+      return {
+        ok: false,
+        message: "未找到 dsh 命令且非 Git 仓库，请手动更新插件",
+        output: ""
+      };
+    }
+    const addRes = await this.#exec("dsh", ["plugin", "--profile", "web", "add", PLUGIN_GITHUB_SPEC], {
+      timeoutMs: UPDATE_TIMEOUT_MS
+    });
+    const out = `${addRes.stdout || ""}\n${addRes.stderr || ""}`.trim();
+    if (addRes.status !== 0 || addRes.error || addRes.timedOut) {
+      return {
+        ok: false,
+        message: addRes.timedOut ? "插件更新超时" : "dsh plugin add 更新失败",
+        output: redact(out || (addRes.error && addRes.error.message) || "")
+      };
+    }
+    return {
+      ok: true,
+      requiresRestart: true,
+      message: beforeItem?.requiresRestart !== false
+        ? "插件已更新，请重启 DSH Web 并刷新页面以生效"
+        : "插件已更新",
+      output: redact(out)
+    };
+  }
+
+  async #runAgentUpdate(target, resolved) {
+    const pm = resolved ? detectPackageManager(resolved.realpath) : (target.npmPackage ? "npm" : "native");
+    let cmd;
+    let args;
+    if (pm === "native" && resolved && Array.isArray(target.nativeUpdateArgs)) {
+      cmd = resolved.execCommand;
+      args = [...resolved.execArgsPrefix, ...target.nativeUpdateArgs];
+    } else if (pm === "pnpm" && target.npmPackage) {
+      cmd = "pnpm";
+      args = ["add", "-g", `${target.npmPackage}@latest`];
+    } else if (target.npmPackage) {
+      cmd = "npm";
+      args = ["install", "-g", `${target.npmPackage}@latest`, "--no-audit", "--no-fund"];
+    } else {
+      return { ok: false, message: `${target.name} 当前安装方式不支持自动更新`, output: "" };
+    }
+
+    const res = await this.#exec(cmd, args, { timeoutMs: UPDATE_TIMEOUT_MS });
+    const out = `${res.stdout || ""}\n${res.stderr || ""}`.trim();
+    if (res.status !== 0 || res.error || res.timedOut) {
+      return {
+        ok: false,
+        message: res.timedOut ? `${target.name} 更新超时` : `${target.name} 更新失败`,
+        output: redact(out || (res.error && res.error.message) || "")
+      };
+    }
+    return {
+      ok: true,
+      requiresRestart: false,
+      message: `${target.name} 更新完成`,
+      output: redact(out)
+    };
+  }
+
+  async applyUpdate(rawTargetId) {
+    const targetId = trimmed(rawTargetId);
+    const target = TARGET_BY_ID.get(targetId);
+    if (!target) {
+      throw Object.assign(new Error(`Unknown update target: ${targetId}`), { code: "INVALID_TARGET" });
+    }
+    if (this.updating.has(targetId)) {
+      throw Object.assign(new Error(`${target.name} is already updating`), { code: "BUSY" });
+    }
+
+    this.updating.add(targetId);
+    try {
+      const beforeItem = (this._cachedReport && this._cachedReport.items.find((i) => i.id === targetId))
+        || await this.#checkOne(target);
+      const previousVersion = beforeItem.currentVersion || null;
+      const resolved = target.id === PLUGIN_TARGET_ID ? null : resolveTargetBinary(target, this.config, this.hooks);
+
+      const execResult = target.id === PLUGIN_TARGET_ID
+        ? await this.#runPluginUpdate(beforeItem)
+        : await this.#runAgentUpdate(target, resolved);
+
+      let skippedBusy = 0;
+      if (execResult.ok && target.agentId) {
+        if (typeof this.hooks.clearResolutionCache === "function") this.hooks.clearResolutionCache();
+        else clearResolutionCache();
+        if (this.director && typeof this.director.disposeIdleForAgent === "function") {
+          const disposed = this.director.disposeIdleForAgent(target.agentId);
+          skippedBusy = disposed && Number.isFinite(disposed.skippedBusy) ? disposed.skippedBusy : 0;
+        }
+        const catalog = this.catalogs && typeof this.catalogs.get === "function"
+          ? this.catalogs.get(target.agentId)
+          : (this.catalogs && this.catalogs[target.agentId]);
+        if (catalog && typeof catalog.refresh === "function") {
+          Promise.resolve(catalog.refresh({ force: true })).catch(() => {});
+        }
+      }
+
+      const report = await this.getReport({ force: true, targetId });
+      const afterItem = report.items.find((i) => i.id === targetId) || null;
+      const newVersion = afterItem ? afterItem.currentVersion : previousVersion;
+      let message = execResult.message;
+      if (execResult.ok && skippedBusy > 0) {
+        message += `（有 ${skippedBusy} 个进行中的会话将在下轮或空闲重建后使用新版本）`;
+      }
+
+      return {
+        ok: execResult.ok,
+        targetId,
+        previousVersion,
+        newVersion,
+        requiresRestart: Boolean(execResult.requiresRestart),
+        skippedBusy,
+        message,
+        output: execResult.output || "",
+        report
+      };
+    } finally {
+      this.updating.delete(targetId);
+    }
+  }
+
+  async applyUpdates(targetIds = []) {
+    const unique = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(targetIds) ? targetIds : []) {
+      const id = trimmed(raw);
+      if (id === "" || seen.has(id)) continue;
+      if (!TARGET_BY_ID.has(id)) {
+        throw Object.assign(new Error(`Unknown update target: ${id}`), { code: "INVALID_TARGET" });
+      }
+      seen.add(id);
+      unique.push(id);
+    }
+    const results = [];
+    for (const id of unique) {
+      results.push(await this.applyUpdate(id));
+    }
+    const report = results.length > 0
+      ? results[results.length - 1].report
+      : await this.getReport({ force: false });
+    return {
+      ok: results.every((r) => r.ok),
+      results,
+      report
+    };
+  }
+}

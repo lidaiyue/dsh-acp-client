@@ -7,8 +7,16 @@ import vm from "node:vm";
 import { apply } from "../src/index.js";
 import { streamTurn } from "../src/dsh/adapter.js";
 import { AcpDirector } from "../src/dsh/director.js";
-import { TurnRegistry, executeAcpToolBatch } from "../src/dsh/tool-executor.js";
-import { loopbackRequest } from "../src/dsh/routes.js";
+import {
+  ACP_BRIDGED_TOOL_NAMES,
+  TurnRegistry,
+  cleanupAcpTurn,
+  createAcpToolRegistry,
+  executeAcpToolBatch,
+  markRootRegistryAgent,
+  normalizeMappedCallForAgent
+} from "../src/dsh/tool-executor.js";
+import { createAgentsRoute, loopbackRequest } from "../src/dsh/routes.js";
 
 function createFakeSessions() {
   const created = [];
@@ -149,7 +157,7 @@ test("End-to-end: upstream 404 retries before tools with original prompt, and mi
   const chunks = [];
   for await (const c of streamTurn(
     { provider: "agy", sessionId: "s-retry", messages: [{ role: "user", content: "hi" }] },
-    { director: { hostFor: () => preHost }, ctx: { agents: { get: () => agent } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+    { director: { hostFor: () => preHost }, ctx: { agents: { get: () => agent } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0, maxPromptAttempts: 3 } }
   )) {
     chunks.push(c);
   }
@@ -184,7 +192,7 @@ test("End-to-end: upstream 404 retries before tools with original prompt, and mi
     director: { hostFor: () => midHost },
     ctx: { agents: { get: () => midAgent } },
     turnRegistry: midRegistry,
-    config: { retryBackoffMs: 0 }
+    config: { retryBackoffMs: 0, maxPromptAttempts: 3 }
   };
   const step1 = [];
   for await (const c of streamTurn({ provider: "agy", sessionId: "s-mid", messages: [{ role: "user", content: "inspect files" }] }, midDeps)) {
@@ -225,7 +233,7 @@ test("End-to-end: upstream retry caps at max attempts, skips non-retryable 401/4
   const failChunks = [];
   for await (const c of streamTurn(
     { provider: "agy", sessionId: "s-fail", messages: [{ role: "user", content: "go" }] },
-    { director: { hostFor: () => always404 }, ctx: { agents: { get: () => agentFail } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+    { director: { hostFor: () => always404 }, ctx: { agents: { get: () => agentFail } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0, maxPromptAttempts: 3 } }
   )) {
     failChunks.push(c);
   }
@@ -249,7 +257,7 @@ test("End-to-end: upstream retry caps at max attempts, skips non-retryable 401/4
   const authChunks = [];
   for await (const c of streamTurn(
     { provider: "agy", sessionId: "s-auth", messages: [{ role: "user", content: "go" }] },
-    { director: { hostFor: () => authHost }, ctx: { agents: { get: () => agentAuth } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+    { director: { hostFor: () => authHost }, ctx: { agents: { get: () => agentAuth } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0, maxPromptAttempts: 3 } }
   )) {
     authChunks.push(c);
   }
@@ -276,7 +284,7 @@ test("End-to-end: upstream retry caps at max attempts, skips non-retryable 401/4
   const rpcChunks = [];
   for await (const c of streamTurn(
     { provider: "agy", sessionId: "s-rpc", messages: [{ role: "user", content: "go" }] },
-    { director: { hostFor: () => rpcHost }, ctx: { agents: { get: () => agentRpc } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+    { director: { hostFor: () => rpcHost }, ctx: { agents: { get: () => agentRpc } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0, maxPromptAttempts: 3 } }
   )) {
     rpcChunks.push(c);
   }
@@ -302,12 +310,36 @@ test("End-to-end: upstream retry caps at max attempts, skips non-retryable 401/4
   const abortChunks = [];
   for await (const c of streamTurn(
     { provider: "agy", sessionId: "s-abort", signal: ac.signal, messages: [{ role: "user", content: "go" }] },
-    { director: { hostFor: () => abortHost }, ctx: { agents: { get: () => agentAbort } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 500 } }
+    { director: { hostFor: () => abortHost }, ctx: { agents: { get: () => agentAbort } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 500, maxPromptAttempts: 3 } }
   )) {
     abortChunks.push(c);
   }
   assert.equal(abortCalls, 1);
   assert.equal(abortChunks.at(-1).reason.kind, "aborted");
+
+  // 5. Default config disables automatic retry (maxPromptAttempts defaults to 1)
+  let defaultCalls = 0;
+  const defaultHost = {
+    sessionId: "s-default-no-retry",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt(_i, _c, hooks) {
+      defaultCalls += 1;
+      hooks.onEvent({ type: "text", sessionId: "s-default-no-retry", text: "⚠ NOT_FOUND (code 404): Requested entity was not found." });
+      return { stopReason: "end_turn" };
+    }
+  };
+  const agentDefault = { id: "s-default-no-retry", session: { id: "s-default-no-retry", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const defaultChunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-default-no-retry", messages: [{ role: "user", content: "go" }] },
+    { director: { hostFor: () => defaultHost }, ctx: { agents: { get: () => agentDefault } }, turnRegistry: new TurnRegistry(), config: { retryBackoffMs: 0 } }
+  )) {
+    defaultChunks.push(c);
+  }
+  assert.equal(defaultCalls, 1);
+  assert.equal(defaultChunks.at(-1).reason.kind, "error");
+  assert.match(defaultChunks.at(-1).reason.failure.message, /404 NOT_FOUND.*本轮已中止/);
 });
 
 test("HTTP loopback guard & web client directoryFor proxy memoization", () => {
@@ -333,6 +365,73 @@ test("HTTP loopback guard & web client directoryFor proxy memoization", () => {
   const w2 = models.directoryFor("s1");
   assert.equal(w1, w2);
   assert.equal(w1.store, w2.store);
+});
+
+test("web client registers composer live stats, settings updates & header badge slots with React", () => {
+  let factory;
+  const loadSandbox = {
+    window: { __ModuleLoader__: { load(spec) { factory = spec.factory; } } },
+    console, URL, Proxy, Reflect, Set, WeakMap, Object, Array, Number, String, decodeURIComponent, encodeURIComponent,
+    setTimeout, clearTimeout, setInterval, clearInterval
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/client.js", import.meta.url), "utf8"), loadSandbox);
+
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (v) => ({ current: v })
+  };
+  const mod = factory((id) => (id === "react" ? mockReact : null));
+
+  assert.equal(mod.LIVE_STATS_PATH, "/plugins/dsh-acp-client/live-stats");
+  assert.equal(mod.UPDATES_PATH, "/plugins/dsh-acp-client/updates");
+  assert.equal(mod.UPDATES_CHECK_PATH, "/plugins/dsh-acp-client/updates/check");
+  assert.equal(mod.UPDATES_APPLY_PATH, "/plugins/dsh-acp-client/updates/apply");
+  assert.equal(mod.formatTps(42.34), "42");
+  assert.equal(mod.formatTps(4.36), "4.4");
+  assert.equal(mod.formatCompactTokens(15400), "15.4K");
+
+  assert.deepEqual({ ...mod.shouldShowLiveStats("codebuddy", null, null) }, { showSpeed: true, showContext: true });
+  assert.deepEqual({ ...mod.shouldShowLiveStats("claude", { decodeMs: 500 }, { projectedTokens: 1000, contextWindow: 200000 }) }, {
+    showSpeed: false,
+    showContext: false
+  });
+  assert.deepEqual({ ...mod.shouldShowLiveStats("default", null, null) }, { showSpeed: false, showContext: false });
+
+  const registered = [];
+  const effects = [];
+  const slots = {
+    inject(slotName, fn) {
+      return fn();
+    },
+    register(meta, component) {
+      registered.push({ meta, component });
+      return () => {};
+    }
+  };
+  const fakeCtx = {
+    inject(deps, cb) {
+      if (deps.includes("slots")) cb({ get: (k) => (k === "slots" ? slots : undefined), slots });
+    },
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === "function") effects.push(cleanup);
+    }
+  };
+
+  mod.apply(fakeCtx);
+  assert.deepEqual(
+    registered.map((r) => `${r.meta.name}:${r.meta.id || r.meta.key}`),
+    [
+      "conversation.composer.dock:acp-live-stats",
+      "settings.section:acp-updates",
+      "settings.section.icon:acp-updates",
+      "plugins.bundle.config:dsh-acp-client",
+      "conversation.session.header.utilities:acp-update-badge"
+    ]
+  );
+  for (const stop of effects) stop();
 });
 
 test("End-to-end: ACP v1 _meta.parentToolCallId (CodeBuddy/Claude) routes concurrent subagents + child permissions cleanly", async () => {
@@ -951,4 +1050,280 @@ test("End-to-end: CodeBuddy streaming TaskCreate/TaskUpdate synthesizes official
     { content: "总结差异", status: "pending" }
   ]);
   assert.deepEqual(todoWrites[4].data.todos, [{ content: "读 README", status: "completed" }]);
+});
+
+test("End-to-end: unexpected upstream stopReason=cancelled aborts turn and marks in-flight tool cancelled instead of fake completed", async () => {
+  const { service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-upstream-cancel",
+    header: { cwd: tmpdir(), agentPreset: "codebuddy" },
+    append(type, data) {
+      const seq = parentEvents.length + 1;
+      parentEvents.push({ seq, type, data });
+      return { seq };
+    }
+  };
+  const agent = { id: "dsh-upstream-cancel", session: parentSession };
+
+  let releasePrompt;
+  const host = {
+    sessionId: "cb-cancel-root",
+    command: "codebuddy",
+    loginName: "CodeBuddy",
+    async prompt(_input, _cwd, hooks) {
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "cb-cancel-root",
+        toolCallId: "call-git-1",
+        name: "Bash",
+        title: "回退文档改动",
+        status: "in_progress",
+        rawInput: { command: "git checkout -- README.md", description: "回退文档改动" }
+      });
+      await new Promise((resolve) => { releasePrompt = resolve; });
+      return { stopReason: "cancelled" };
+    }
+  };
+
+  const registry = new TurnRegistry();
+  const deps = {
+    director: { hostFor: () => host },
+    ctx: { agents: { get: () => agent }, sessions: service },
+    turnRegistry: registry
+  };
+
+  // Step 1 yields the Bash tool-call while host.prompt is still pending.
+  const step1Chunks = [];
+  for await (const c of streamTurn({ provider: "codebuddy", sessionId: "dsh-upstream-cancel", messages: [{ role: "user", content: "revert docs" }] }, deps)) {
+    step1Chunks.push(c);
+  }
+  const calls = step1Chunks.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  assert.equal(calls.length, 1);
+
+  // While DSH awaits the tool result, upstream abruptly ends the prompt with stopReason: "cancelled".
+  const batchPromise = executeAcpToolBatch({ calls, agent, log: { turn: 1, step: 1 } }, registry);
+  releasePrompt();
+  const batch = await batchPromise;
+  assert.equal(batch.concluded, false);
+
+  const toolResultEvent = parentEvents.find((e) => e.type === "tool/result");
+  assert.ok(toolResultEvent);
+  assert.equal(toolResultEvent.data.message.isError, true, "in-flight tool must fail/cancel, not fake-complete");
+
+  // Step 2 must emit finish(aborted) instead of silently emitting finish(stop).
+  const step2Chunks = [];
+  for await (const c of streamTurn({ provider: "codebuddy", sessionId: "dsh-upstream-cancel", messages: [{ role: "user", content: "revert docs" }, { role: "tool", content: "Cancelled" }] }, deps)) {
+    step2Chunks.push(c);
+  }
+  const finish = step2Chunks.find((c) => c.type === "finish");
+  assert.ok(finish);
+  assert.equal(finish.reason.kind, "aborted");
+  assert.match(finish.reason.failure.message, /CodeBuddy.*中止/);
+});
+
+test("DSH 0.3 ToolRegistry bridge: setRoot per-agent executes ACP tools, preserves error meta, normalizes dynamic MCP names, and delegates non-ACP presets", async () => {
+  const { service } = createFakeSessions();
+  const parentEvents = [];
+  const parentSession = {
+    id: "dsh-v03",
+    header: { cwd: tmpdir(), agentPreset: "codebuddy" },
+    append(type, data) {
+      const seq = parentEvents.length + 1;
+      parentEvents.push({ seq, type, data });
+      return { seq };
+    }
+  };
+  let currentPreset = "codebuddy";
+  const agent = { id: "dsh-v03", session: parentSession };
+
+  const host = {
+    sessionId: "cb-v03-root",
+    command: "codebuddy",
+    loginName: "CodeBuddy",
+    async prompt(_input, _cwd, hooks) {
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "cb-v03-root",
+        toolCallId: "t-edit",
+        name: "edit",
+        status: "completed",
+        rawInput: { file_path: "/tmp/a.js", old_string: "a", new_string: "b" },
+        content: [{ type: "diff", path: "/tmp/a.js", oldText: "a", newText: "b" }],
+        rawOutput: "patched"
+      });
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "cb-v03-root",
+        toolCallId: "t-todo",
+        name: "todo_write",
+        status: "completed",
+        rawInput: { todos: [{ content: "ship 0.3 bridge", status: "completed" }] }
+      });
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "cb-v03-root",
+        toolCallId: "t-mcp",
+        name: "mcp__github__list_issues",
+        title: "List GitHub issues",
+        status: "completed",
+        rawInput: { repo: "dsh" },
+        rawOutput: "issue #1"
+      });
+      hooks.onEvent({
+        type: "tool",
+        sessionId: "cb-v03-root",
+        toolCallId: "t-fail",
+        name: "bash",
+        status: "failed",
+        rawInput: { command: "false" },
+        content: [{ type: "diff", path: "/tmp/err.js", oldText: "x", newText: "y" }],
+        rawOutput: "exit 1",
+        error: "exit 1"
+      });
+      return { stopReason: "end_turn" };
+    }
+  };
+
+  const turnRegistry = new TurnRegistry();
+  const failedOutcomes = new WeakMap();
+  const agentPresets = { presetOf: () => currentPreset };
+  const registry = createAcpToolRegistry({ agent, turnRegistry, agentPresets, failedOutcomes });
+  const fallbackTool = {
+    name: "native_only",
+    description: "native",
+    parameters: { type: "object", properties: {} },
+    output: { schema: {}, render: () => [{ type: "text", text: "native" }] },
+    execute: async () => "native"
+  };
+  registry.include({
+    get: (name) => (name === "native_only" ? fallbackTool : undefined),
+    getAll: () => [fallbackTool]
+  });
+
+  // Active ACP preset exposes all bridged tools, NOT native fallback
+  const declared = registry.getAll(agent);
+  assert.deepEqual(declared.map((d) => d.name), [...ACP_BRIDGED_TOOL_NAMES]);
+  assert.equal(registry.get("native_only", agent), undefined);
+
+  // Mark agent as root-registry bridged so drainTurnStep normalizes dynamic MCP tool names
+  markRootRegistryAgent(agent);
+  const step1 = [];
+  for await (const c of streamTurn(
+    { provider: "codebuddy", sessionId: "dsh-v03", messages: [{ role: "user", content: "go" }] },
+    { director: { hostFor: () => host }, ctx: { agents: { get: () => agent }, sessions: service }, turnRegistry }
+  )) {
+    step1.push(c);
+  }
+  const calls = step1.filter((c) => c.type === "block-end" && c.block.type === "tool-call").map((c) => c.block);
+  const mcpCall = calls.find((c) => c.id === "t-mcp");
+  assert.equal(mcpCall.name, "tool", "undeclared MCP tool must normalize to pre-declared 'tool' on DSH 0.3");
+  assert.equal(JSON.parse(mcpCall.arguments).tool, "mcp__github__list_issues");
+
+  // Execute edit, todo_write, and normalized MCP tool through registry definitions
+  let concludedCount = 0;
+  const editDef = registry.get("edit", agent);
+  const editVal = await editDef.execute(JSON.parse(calls.find((c) => c.id === "t-edit").arguments), {
+    callId: "t-edit",
+    agent,
+    concludeTurn: () => { concludedCount += 1; }
+  });
+  assert.equal(editDef.output.render({}, editVal)[0].text, "patched");
+  assert.equal(editDef.output.presentationMeta({}, editVal).diffs[0].path, "/tmp/a.js");
+  assert.equal(concludedCount, 1);
+
+  const todoDef = registry.get("todo_write", agent);
+  await todoDef.execute(JSON.parse(calls.find((c) => c.id === "t-todo").arguments), {
+    callId: "t-todo",
+    agent,
+    concludeTurn: () => {}
+  });
+  const todoEv = parentEvents.find((e) => e.type === "todo/write");
+  assert.ok(todoEv);
+  assert.equal(todoEv.data.todos[0].content, "ship 0.3 bridge");
+
+  const mcpDef = registry.get("tool", agent);
+  const mcpVal = await mcpDef.execute(JSON.parse(mcpCall.arguments), {
+    callId: "t-mcp",
+    agent,
+    concludeTurn: () => {}
+  });
+  assert.equal(mcpDef.output.render({}, mcpVal)[0].text, "issue #1");
+  assert.equal(mcpDef.output.presentationMeta({}, mcpVal), null, "absent meta must return JSON null, never undefined");
+
+  // Failed ACP tool throws AcpToolExecutionError and stashes exact ToolExecutionFailure (with meta) on token
+  const failToken = Symbol("exec");
+  const bashDef = registry.get("bash", agent);
+  await assert.rejects(
+    () => bashDef.execute({ command: "false" }, { callId: "t-fail", agent, token: failToken }),
+    (err) => err.code === "TOOL_FAILED" && err.message === "exit 1"
+  );
+  const exactFail = failedOutcomes.get(failToken);
+  assert.equal(exactFail.isError, true);
+  assert.equal(exactFail.content[0].text, "exit 1");
+  assert.equal(exactFail.meta.diffs[0].path, "/tmp/err.js");
+
+  // Turn cleanup runs after batch completes
+  assert.ok(turnRegistry.get("dsh-v03"));
+  await cleanupAcpTurn(agent, turnRegistry, { force: false });
+  assert.equal(turnRegistry.get("dsh-v03"), undefined);
+
+  // Switching to a non-ACP preset delegates transparently to included native registrations
+  currentPreset = "standard";
+  agent.session.header.agentPreset = "standard";
+  assert.equal(registry.get("native_only", agent), fallbackTool);
+  assert.deepEqual(registry.getAll(agent), [fallbackTool]);
+});
+
+test("Cordis 4.2 Symbol.for('cordis.root') preserves runtime across reloads and routes.js enforces admit() & comma Sec-Fetch-Site", async () => {
+  // 1. Cordis 4.2 root symbol sharing (even when string property `ctx.root` throws)
+  const sharedRoot = {};
+  const makeChildCtx = () => {
+    const effects = [];
+    const ctx = {
+      [Symbol.for("cordis.root")]: sharedRoot,
+      get root() { throw new Error('cannot get property "root" without inject'); },
+      reflect: { provide: () => {} },
+      effect: (fn) => { const d = fn(); if (typeof d === "function") effects.push(d); },
+      inject: () => {},
+      emit: () => {}
+    };
+    return { ctx, dispose: () => { for (const d of effects) d(); } };
+  };
+  const c1 = makeChildCtx();
+  const c2 = makeChildCtx();
+  apply(c1.ctx, { reloadGraceMs: 500 });
+  const rt1 = sharedRoot[Symbol.for("dsh-acp-client.runtime.v1")];
+  assert.ok(rt1, "runtime must be anchored on ctx[Symbol.for('cordis.root')]");
+  assert.equal(rt1.owners, 1);
+
+  apply(c2.ctx, { reloadGraceMs: 0 });
+  const rt2 = sharedRoot[Symbol.for("dsh-acp-client.runtime.v1")];
+  assert.equal(rt2, rt1, "reloaded plugin instance must share the same runtime");
+  assert.equal(rt1.owners, 2);
+  c1.dispose();
+  assert.equal(rt1.owners, 1);
+  c2.dispose();
+  assert.equal(rt1.owners, 0);
+
+  // 2. routes.js comma Sec-Fetch-Site rejection and connection.admit() branch
+  const sock = { remoteAddress: "127.0.0.1" };
+  assert.equal(loopbackRequest({ method: "GET", headers: { host: "127.0.0.1:3080", "sec-fetch-site": "," }, socket: sock }), false);
+  assert.equal(loopbackRequest({ method: "GET", headers: { host: "127.0.0.1:3080", "sec-fetch-site": " , " }, socket: sock }), false);
+
+  const runAgentsRoute = async (admitResult) => {
+    let status = 0;
+    let body = "";
+    const handler = createAgentsRoute({ get: (k) => (k === "connection" ? { admit: () => admitResult } : undefined) });
+    await handler(
+      { method: "GET", headers: {} },
+      { writeHead(code) { status = code; }, end(chunk) { body = String(chunk ?? ""); } }
+    );
+    return { status, body };
+  };
+  assert.deepEqual(await runAgentsRoute({ rejection: 401 }), { status: 401, body: "unauthorized" });
+  assert.deepEqual(await runAgentsRoute({ rejection: 403 }), { status: 403, body: "forbidden" });
+  const okRes = await runAgentsRoute({ peer: { id: "p1" } });
+  assert.equal(okRes.status, 200);
+  assert.equal(JSON.parse(okRes.body).ok, true);
 });

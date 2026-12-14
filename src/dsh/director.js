@@ -18,9 +18,11 @@ export class AcpDirector {
     this.hosts = new Map();
     this.routers = new Map();
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
+    this.onContextWindow = typeof hooks.onContextWindow === "function" ? hooks.onContextWindow : undefined;
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
     this.reportedContextWindow = undefined;
     this.contextWindows = new Map();
+    this.modelContextWindows = new Map();
 
     const rawTtl = hooks.idleTtlMs !== undefined ? hooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
@@ -37,6 +39,7 @@ export class AcpDirector {
     if (isObject(hooks)) {
       this.launchHooks = hooks;
       if (typeof hooks.onCatalog === "function") this.onCatalog = hooks.onCatalog;
+      if (typeof hooks.onContextWindow === "function") this.onContextWindow = hooks.onContextWindow;
     }
     const rawTtl = this.launchHooks.idleTtlMs !== undefined ? this.launchHooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
@@ -62,17 +65,31 @@ export class AcpDirector {
     };
   }
 
-  noteContextWindow(size, agentId) {
+  noteContextWindow(size, agentId, modelId = "") {
     if (typeof size === "number" && Number.isFinite(size) && size > 0) {
       const v = Math.round(size);
+      const id = trimmed(agentId);
+      const mid = trimmed(modelId);
       this.reportedContextWindow = v;
-      if (trimmed(agentId) !== "") this.contextWindows.set(trimmed(agentId), v);
+      if (id !== "") {
+        this.contextWindows.set(id, v);
+        if (mid !== "") this.modelContextWindows.set(`${id}\0${mid}`, v);
+      }
+      if (this.onContextWindow) {
+        try { this.onContextWindow(v, id, mid); } catch {}
+      }
     }
   }
 
-  contextWindowOf(agentId) {
-    if (trimmed(agentId) !== "") {
-      const v = this.contextWindows.get(trimmed(agentId));
+  contextWindowOf(agentId, modelId = "") {
+    const id = trimmed(agentId);
+    const mid = trimmed(modelId);
+    if (id !== "" && mid !== "") {
+      const exact = this.modelContextWindows.get(`${id}\0${mid}`);
+      return typeof exact === "number" && Number.isFinite(exact) && exact > 0 ? exact : undefined;
+    }
+    if (id !== "") {
+      const v = this.contextWindows.get(id);
       return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
     }
     const v = this.reportedContextWindow;
@@ -97,7 +114,7 @@ export class AcpDirector {
     if (!host) {
       host = new AcpSessionRuntime(this.launchOf(id), {
         onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
-        onContextWindow: (size) => this.noteContextWindow(size, id),
+        onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
         onTermination: (err) => {
           const router = this.routers.get(key);
           if (router) {
@@ -132,7 +149,7 @@ export class AcpDirector {
     if (existing !== null) return existing;
     const host = new AcpSessionRuntime(this.launchOf(id), {
       onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
-      onContextWindow: (size) => this.noteContextWindow(size, id)
+      onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId)
     });
     try {
       return await host.openSession(refreshCwd(cwd));
@@ -160,6 +177,31 @@ export class AcpDirector {
       evicted += 1;
     }
     return evicted;
+  }
+
+  disposeIdleForAgent(agentId) {
+    const id = trimmed(agentId);
+    if (id === "") return { disposed: 0, skippedBusy: 0 };
+    let disposed = 0;
+    let skippedBusy = 0;
+    for (const [key, host] of [...this.hosts.entries()]) {
+      if (!host) { this.hosts.delete(key); continue; }
+      if (host.agentId !== id) continue;
+      const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
+      if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) {
+        skippedBusy += 1;
+        continue;
+      }
+      this.hosts.delete(key);
+      const router = this.routers.get(key);
+      if (router) {
+        this.routers.delete(key);
+        router.closeAll({ cancelled: false }).catch(() => {});
+      }
+      try { host.dispose(); } catch {}
+      disposed += 1;
+    }
+    return { disposed, skippedBusy };
   }
 
   release(sessionId) {

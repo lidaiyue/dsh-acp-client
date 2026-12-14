@@ -45,9 +45,11 @@ import {
   subagentPrompt
 } from "../dsh/tool-mapper.js";
 import { startMirroredSubagent } from "../dsh/subagent-mirror.js";
+import { normalizeMappedCallForAgent } from "../dsh/tool-executor.js";
+import { recordQuestionReply } from "../dsh/question-reply.js";
 import { attachBackgroundJobs, ensureAcpJobController } from "../dsh/background-jobs.js";
 import { createFileLinkNormalizer } from "../dsh/file-links.js";
-import { combineUsage, usageWithOccupancy } from "../dsh/usage.js";
+import { combineUsage, estimateOutputTokens, scaleUsageOutput, usageWithOccupancy } from "../dsh/usage.js";
 import {
   CONTINUATION_RETRY_PROMPT,
   MAX_NOTICE_CHARS,
@@ -61,13 +63,19 @@ import {
 import { redact } from "../util.js";
 
 const TAIL_TEXT_CAP = MAX_NOTICE_CHARS * 2;
-const MAX_PROMPT_ATTEMPTS = 3;
+const MAX_PROMPT_ATTEMPTS = 1;
 const DEFAULT_RETRY_BACKOFF_MS = 800;
 const MAX_LEADING_WHITESPACE_HOLD = 64;
 /** Tiny micro-batching window only for concurrent sibling root tool calls. */
 const SIBLING_TOOL_COALESCE_MS = 30;
 /** Conditional guard ONLY for split-frame weak-titled subagent tool calls (0ms when title/input is rich). */
 const WEAK_SUBAGENT_GUARD_MS = 150;
+/** Idle fallback for streaming tool-call arguments (e.g. CodeBuddy partial JSON); resets on every update. */
+const STREAMING_ARGS_GUARD_MS = 2_500;
+/** Conservative prefill TTFT allowance used when estimating hidden decode time on buffered/thinking steps. */
+const PREFILL_TTFT_ESTIMATE_MS = 1_500;
+/** Brief grace on CodeBuddy handoffs so debounced Step-1 usage can land before tool execution begins. */
+export const CODEBUDDY_STEP1_USAGE_GRACE_MS = 300;
 export const FULL_ACCESS_PRESET = "danger-full-access";
 
 export function failureOf(message, code = "PROVIDER") {
@@ -149,6 +157,15 @@ export async function decisionFromApproval(ctx, agent, event, signal, toolName, 
         questions: toUserQuestionItems(event.questions),
         signal
       });
+      recordQuestionReply(agent, {
+        callId: event.toolCallId || event.id,
+        questions: event.questions.map((q, index) => ({
+          id: questionKey(q, index),
+          question: q.question,
+          header: q.header
+        })),
+        answers: answer && answer.answers
+      });
       return answerFromQuestions(event, answersMapFromUserQuestions(answer));
     } catch {
       return "cancelled";
@@ -193,6 +210,11 @@ export async function resolveElicitationViaUserQuestions(ctx, agent, event, sign
   }
   try {
     const answer = await userQuestions.ask({ agent, questions, signal });
+    recordQuestionReply(agent, {
+      callId: event.id,
+      questions,
+      answers: answer && answer.answers
+    });
     const values = elicitationValuesFromAnswers(form, answer);
     return { reply: JSON.stringify(values) };
   } catch {
@@ -219,7 +241,7 @@ export function errorCodeOf(err) {
 }
 
 export class TurnMachine {
-  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, retryBackoffMs, maxPromptAttempts, prompt, cwd, model, reasoningEffort }) {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, cwd, model, reasoningEffort, contextWindow }) {
     this.host = host;
     this.sessionId = sessionId;
     this.agent = agent;
@@ -239,6 +261,9 @@ export class TurnMachine {
     this.weakSubagentGuardMs = Number.isFinite(weakSubagentGuardMs)
       ? Math.max(0, Number(weakSubagentGuardMs))
       : WEAK_SUBAGENT_GUARD_MS;
+    this.streamingArgsGuardMs = Number.isFinite(streamingArgsGuardMs)
+      ? Math.max(0, Number(streamingArgsGuardMs))
+      : STREAMING_ARGS_GUARD_MS;
     this.terminalOutputs = new Map();
 
     const mirrorFactory = (info) => this.#createChildMirror(info);
@@ -286,9 +311,29 @@ export class TurnMachine {
     this.stepUsages = [];
     this.stepUsagesEmitted = 0;
     this.unbilledDecodeMs = 0;
+    this.turnPromptSentAt = undefined;
     this.seedAttempted = false;
     this.usageEmitted = false;
     this.wake = undefined;
+    this._stepUsageWakes = [];
+    this.stepUsageGraceMs = Number.isFinite(stepUsageGraceMs)
+      ? Math.max(0, Number(stepUsageGraceMs))
+      : (host && host.agentId === "codebuddy" ? CODEBUDDY_STEP1_USAGE_GRACE_MS : 0);
+    this.liveMetrics = {
+      agentId: trimmed(host && host.agentId),
+      model: trimmed(model),
+      startedAt: Date.now(),
+      firstTokenAt: undefined,
+      lastTokenAt: undefined,
+      stepFirstTokenAt: undefined,
+      stepLastTokenAt: undefined,
+      priorDecodeMs: 0,
+      outputTokensEst: 0,
+      steps: 0,
+      contextWindow: typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+        ? Math.round(contextWindow)
+        : undefined
+    };
 
     this.promptInput = prompt;
     this.promptCwd = cwd;
@@ -344,7 +389,15 @@ export class TurnMachine {
   #startPrompt(input = this.promptInput) {
     this.attempts += 1;
     this.promptPromise = this.host.prompt(input, this.promptCwd, this.promptHooks).then(
-      () => this.#finish(undefined),
+      (res) => {
+        const stop = trimmed(res && res.stopReason).toLowerCase();
+        if ((stop === "cancelled" || stop === "canceled") && !(this.signal && this.signal.aborted)) {
+          const who = trimmed(this.label) || "ACP";
+          this.#finish(Object.assign(new Error(`${who} 已中止本轮回复`), { code: "cancelled" }));
+          return;
+        }
+        this.#finish(undefined);
+      },
       (err) => this.#finish(err)
     );
   }
@@ -490,9 +543,9 @@ export class TurnMachine {
     this.weakSubagentTimers.clear();
   }
 
-  #scheduleWeakSubagentEnqueue(track, { reset = false } = {}) {
+  #scheduleWeakSubagentEnqueue(track, { reset = false, delayMs = this.weakSubagentGuardMs } = {}) {
     if (!track || track.enqueued) return;
-    if (this.weakSubagentGuardMs <= 0) {
+    if (delayMs <= 0) {
       track.streamingArgs = false;
       this.#enqueueRootTool(track);
       return;
@@ -510,7 +563,7 @@ export class TurnMachine {
         }
         this.#enqueueRootTool(track);
       }
-    }, this.weakSubagentGuardMs);
+    }, delayMs);
     if (typeof timer.unref === "function") timer.unref();
     this.weakSubagentTimers.set(track.callId, timer);
   }
@@ -689,7 +742,13 @@ export class TurnMachine {
       }
       return;
     }
-    if (event.type === "step_usage") { if (event.usage) this.stepUsages.push(event.usage); return; }
+    if (event.type === "step_usage") {
+      if (event.usage) {
+        this.stepUsages.push(event.usage);
+        this.#wakeStepUsage();
+      }
+      return;
+    }
     if (event.type === "context") {
       const used = typeof event.used === "number" && Number.isFinite(event.used) && event.used >= 0 ? Math.round(event.used) : undefined;
       const size = typeof event.size === "number" && Number.isFinite(event.size) && event.size > 0 ? Math.round(event.size) : undefined;
@@ -699,11 +758,27 @@ export class TurnMachine {
           size: size !== undefined ? size : (this.context && this.context.size)
         };
       }
+      if (size !== undefined) {
+        this.liveMetrics.contextWindow = size;
+        try {
+          const session = this.agent && this.agent.session;
+          if (session && typeof session.requestContext === "function" && typeof session.append === "function") {
+            const prev = session.requestContext();
+            if (prev && prev.provider && prev.model && prev.contextWindow !== size) {
+              session.append("request/context", { ...prev, contextWindow: size });
+            }
+          }
+        } catch {}
+      }
       return;
     }
     if (event.type === "user") {
       const sid = trimmed(event.sessionId);
-      if (sid !== "" && this.rootAcpSessionId && sid !== this.rootAcpSessionId && typeof event.text === "string" && event.text !== "") {
+      if (sid === "" || !this.rootAcpSessionId || sid === this.rootAcpSessionId) {
+        this.turnPromptSentAt = Date.now();
+        return;
+      }
+      if (typeof event.text === "string" && event.text !== "") {
         const linked = this.subagentRouter.linkSessionByExactPrompt(sid, event.text, this.rootAcpSessionId);
         if (!linked) {
           const existing = this.subagentRouter.getBySessionId(sid);
@@ -852,9 +927,28 @@ export class TurnMachine {
       }
     }
 
+    if (
+      track.streamingArgs
+      && !track.enqueued
+      && !track.startEmitted
+      && !isIncrementalTodoTool(entry)
+      && detectOfficialName(entry) !== "todo_write"
+      && (trimmed(entry.name) !== "" || trimmed(entry.title) !== "")
+    ) {
+      track.startEmitted = true;
+      this.#releaseHeldText();
+      this.tailText = "";
+      this.#enqueueItem({ type: "tool_start", callId: track.callId });
+    }
+
     if (isToolReady(entry) && !track.enqueued) {
-      if (track.streamingArgs || isWeakSubagentEntry(entry)) {
-        this.#scheduleWeakSubagentEnqueue(track, { reset: Boolean(track.streamingArgs && inputChanged) });
+      if (track.streamingArgs) {
+        this.#scheduleWeakSubagentEnqueue(track, {
+          delayMs: this.streamingArgsGuardMs,
+          reset: Boolean(inputChanged || (Array.isArray(event.content) && event.content.length > 0))
+        });
+      } else if (isWeakSubagentEntry(entry)) {
+        this.#scheduleWeakSubagentEnqueue(track, { delayMs: this.weakSubagentGuardMs });
       } else {
         this.#enqueueRootTool(track);
       }
@@ -1056,7 +1150,119 @@ export class TurnMachine {
       if (!cancelled && !track.enqueued) this.#enqueueRootTool(track);
     }
     this.settled = true;
+    this.#wakeStepUsage();
     this.#bump();
+  }
+
+  #wakeStepUsage() {
+    if (!this._stepUsageWakes || this._stepUsageWakes.length === 0) return;
+    const wakes = this._stepUsageWakes.splice(0, this._stepUsageWakes.length);
+    for (const fn of wakes) {
+      try { fn(); } catch {}
+    }
+  }
+
+  async waitForStepUsage(timeoutMs) {
+    if (
+      this.stepUsages.length > 0
+      || this.settled
+      || (this.signal && this.signal.aborted)
+      || !(typeof timeoutMs === "number" && timeoutMs > 0)
+    ) {
+      return;
+    }
+    await new Promise((resolve) => {
+      let timer;
+      let onAbort;
+      const done = () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        if (onAbort && this.signal) {
+          try { this.signal.removeEventListener("abort", onAbort); } catch {}
+          onAbort = undefined;
+        }
+        const idx = this._stepUsageWakes.indexOf(done);
+        if (idx !== -1) this._stepUsageWakes.splice(idx, 1);
+        resolve();
+      };
+      this._stepUsageWakes.push(done);
+      if (this.signal) {
+        onAbort = () => done();
+        this.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      timer = setTimeout(done, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+  }
+
+  noteLiveStepStart() {
+    this.liveMetrics.stepFirstTokenAt = undefined;
+    this.liveMetrics.stepLastTokenAt = undefined;
+  }
+
+  noteLiveDelta(text) {
+    if (typeof text !== "string" || text.length === 0) return;
+    const now = Date.now();
+    this.liveMetrics.outputTokensEst += estimateOutputTokens(text);
+    if (this.liveMetrics.firstTokenAt === undefined) this.liveMetrics.firstTokenAt = now;
+    this.liveMetrics.lastTokenAt = now;
+    if (this.liveMetrics.stepFirstTokenAt === undefined) this.liveMetrics.stepFirstTokenAt = now;
+    this.liveMetrics.stepLastTokenAt = now;
+  }
+
+  noteLiveStepEnd() {
+    const first = this.liveMetrics.stepFirstTokenAt;
+    const last = this.liveMetrics.stepLastTokenAt;
+    if (first !== undefined && last !== undefined) {
+      this.liveMetrics.priorDecodeMs += Math.max(1, last - first);
+    }
+    this.liveMetrics.stepFirstTokenAt = undefined;
+    this.liveMetrics.stepLastTokenAt = undefined;
+    this.liveMetrics.steps += 1;
+  }
+
+  liveStatsSnapshot(now = Date.now()) {
+    const first = this.liveMetrics.stepFirstTokenAt;
+    const last = this.liveMetrics.stepLastTokenAt;
+    let activeStepDecodeMs = 0;
+    if (first !== undefined && last !== undefined) {
+      const tailAt = now - last <= 1_500 && !this.settled ? now : last;
+      activeStepDecodeMs = Math.max(1, tailAt - first);
+    }
+    const decodeMs = this.liveMetrics.priorDecodeMs + activeStepDecodeMs;
+    const estimatedOutputTokens = Math.round(this.liveMetrics.outputTokensEst);
+    const tps = decodeMs >= 150 && estimatedOutputTokens > 0
+      ? Math.round((estimatedOutputTokens / (decodeMs / 1000)) * 10) / 10
+      : null;
+    const promptSentAt = typeof this.turnPromptSentAt === "number" ? this.turnPromptSentAt : this.liveMetrics.startedAt;
+    const anchorAt = this.liveMetrics.firstTokenAt !== undefined
+      ? (this.liveMetrics.firstTokenAt >= promptSentAt ? promptSentAt : this.liveMetrics.startedAt)
+      : undefined;
+    const ttftMs = this.liveMetrics.firstTokenAt !== undefined && anchorAt !== undefined
+      ? Math.max(0, this.liveMetrics.firstTokenAt - anchorAt)
+      : null;
+    const contextUsed = this.context && Number.isFinite(this.context.used) ? this.context.used : null;
+    const contextSize = (this.context && Number.isFinite(this.context.size)
+      ? this.context.size
+      : this.liveMetrics.contextWindow) ?? null;
+    const contextPercent = contextUsed !== null && contextSize !== null && contextSize > 0
+      ? Math.min(100, Math.round((contextUsed / contextSize) * 100))
+      : null;
+    return {
+      sessionId: this.sessionId,
+      agentId: this.liveMetrics.agentId,
+      model: this.liveMetrics.model,
+      running: !this.settled,
+      steps: this.liveMetrics.steps,
+      estimatedOutputTokens,
+      decodeMs,
+      tps,
+      ttftMs,
+      contextUsed,
+      contextSize,
+      contextPercent,
+      hasExactUsage: Boolean(this.usage || this.stepUsagesEmitted > 0),
+      updatedAt: now
+    };
   }
 
   abort(reason = "cancelled") {
@@ -1116,18 +1322,39 @@ export class TurnMachine {
       }
       await this.subagentRouter.flushAll();
     }
-    if (this.registry) this.registry.delete(this.sessionId, this);
+    if (this.registry) {
+      if (typeof this.registry.rememberStats === "function") {
+        this.registry.rememberStats(this.sessionId, this.liveStatsSnapshot());
+      }
+      this.registry.delete(this.sessionId, this);
+    }
   }
 }
 
 // ── StreamChunk generator driving DSH's multi-step loop ──────────────────
 
-function* emitStepUsage(turn) {
+function* emitStepUsage(turn, state) {
   if (!turn.stepUsages || turn.stepUsages.length === 0) return false;
-  const usage = turn.stepUsages.length === 1
+  const count = turn.stepUsages.length;
+  let usage = count === 1
     ? turn.stepUsages.shift()
-    : combineUsage(turn.stepUsages.splice(0, turn.stepUsages.length));
+    : combineUsage(turn.stepUsages.splice(0, count));
   if (!usage) return false;
+  const rawDecodeMs = stepDecodeWindowMs(state);
+  const estDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
+  let trueDecodeMs = rawDecodeMs;
+  if (count === 1 && turn.unbilledDecodeMs > 0) {
+    // Late per-step usage (e.g. CodeBuddy's ~250ms debounce) arrived after the
+    // previous step handed off unbilled. Scale outputTokens to this step's
+    // share so DSH's tok/s doesn't charge a long unbilled step to a tiny step.
+    trueDecodeMs = turn.unbilledDecodeMs + estDecodeMs;
+  } else if (state && !state.streamedContent && estDecodeMs > rawDecodeMs * 2) {
+    trueDecodeMs = estDecodeMs;
+  }
+  if (rawDecodeMs > 0 && trueDecodeMs > rawDecodeMs) {
+    usage = scaleUsageOutput(usage, rawDecodeMs / trueDecodeMs);
+  }
+  turn.unbilledDecodeMs = 0;
   turn.stepUsagesEmitted += 1;
   yield { type: "usage", usage };
   return true;
@@ -1158,10 +1385,38 @@ function stepDecodeWindowMs(state) {
   return Math.max(1, Date.now() - state.firstTokenAt);
 }
 
-function* emitTurnUsage(turn, stepDecodeMs = 0) {
+function stepWallWindowMs(turn, state) {
+  if (!state || state.stepStartedAt === undefined) return 0;
+  const promptSentAt = turn && typeof turn.turnPromptSentAt === "number" ? turn.turnPromptSentAt : 0;
+  const startedAt = Math.max(state.stepStartedAt, promptSentAt);
+  return Math.max(0, Date.now() - startedAt);
+}
+
+function stepEffectiveDecodeMs(turn, state, rawDecodeMs) {
+  const wallMs = stepWallWindowMs(turn, state);
+  if (wallMs <= rawDecodeMs) return rawDecodeMs;
+  const prefill = Math.min(PREFILL_TTFT_ESTIMATE_MS, wallMs * 0.5);
+  return Math.max(rawDecodeMs, Math.round(wallMs - prefill));
+}
+
+function* emitTurnUsage(turn, state) {
   if (turn.usageEmitted || turn.stepUsagesEmitted > 0) return false;
-  const decodeShare = !turn.usageSingleRequest && turn.unbilledDecodeMs > 0 && stepDecodeMs > 0
-    ? stepDecodeMs / (turn.unbilledDecodeMs + stepDecodeMs)
+  const rawDecodeMs = stepDecodeWindowMs(state);
+  const estDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
+  const wallMs = stepWallWindowMs(turn, state);
+  let trueDecodeMs = rawDecodeMs;
+  if (!turn.usageSingleRequest && rawDecodeMs > 0) {
+    if (turn.unbilledDecodeMs > 0) {
+      trueDecodeMs = turn.unbilledDecodeMs + estDecodeMs;
+    } else if (
+      (state && !state.streamedContent && estDecodeMs > rawDecodeMs * 2)
+      || (wallMs - rawDecodeMs > PREFILL_TTFT_ESTIMATE_MS * 2)
+    ) {
+      trueDecodeMs = estDecodeMs;
+    }
+  }
+  const decodeShare = !turn.usageSingleRequest && rawDecodeMs > 0 && trueDecodeMs > rawDecodeMs
+    ? rawDecodeMs / trueDecodeMs
     : undefined;
   const u = usageWithOccupancy(turn.usage, turn.context, {
     singleRequest: turn.usageSingleRequest,
@@ -1175,21 +1430,23 @@ function* emitTurnUsage(turn, stepDecodeMs = 0) {
 
 function* emitHandoffUsage(turn, state) {
   if (turn.usageEmitted) return;
-  if (yield* emitStepUsage(turn)) return;
-  const stepDecodeMs = stepDecodeWindowMs(state);
+  if (yield* emitStepUsage(turn, state)) return;
+  const rawDecodeMs = stepDecodeWindowMs(state);
   const closing = turn.settled && turn.streamQueue.length === 0;
   if (closing) {
-    if (yield* emitTurnUsage(turn, stepDecodeMs)) return;
+    if (yield* emitTurnUsage(turn, state)) return;
     if (turn.stepUsagesEmitted === 0 && (yield* emitStaleContextSeed(turn))) return;
     return;
   }
   // Do not emit synthetic { inputTokens: 0, outputTokens: 0 } placeholders on
   // intermediate steps: last-wins contextPressure would drop the context ring
   // to 0% mid-turn, and aborted/failed turns would dilute session tok/s with
-  // zero-token decode windows. Instead, record this step's decode window so
-  // turn-rollup providers (Agy/Codex/Claude) scale final outputTokens accurately.
-  if (stepDecodeMs > 0) {
-    turn.unbilledDecodeMs += stepDecodeMs;
+  // zero-token decode windows. Instead, record this step's effective decode
+  // window (capturing hidden thinking & buffered tool-arg generation) so both
+  // turn-rollup providers and late per-step usage scale outputTokens accurately.
+  const effectiveDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
+  if (effectiveDecodeMs > 0) {
+    turn.unbilledDecodeMs += effectiveDecodeMs;
   }
 }
 
@@ -1197,7 +1454,7 @@ function noteFirstToken(state) {
   if (state.firstTokenAt === undefined) state.firstTokenAt = Date.now();
 }
 
-function* closeBlock(state, which) {
+function* closeBlock(state, which, turn) {
   if ((which === "thought" || which === "all") && state.thought !== undefined) {
     yield { type: "block-end", index: state.thought.index, block: { type: "reasoning", text: state.thought.text } };
     state.thought = undefined;
@@ -1207,6 +1464,7 @@ function* closeBlock(state, which) {
     if (tail !== "") {
       state.text.text += tail;
       noteFirstToken(state);
+      if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(tail);
       yield { type: "text-delta", index: state.text.index, text: tail };
     }
     yield { type: "block-end", index: state.text.index, block: { type: "text", text: state.text.text } };
@@ -1214,9 +1472,9 @@ function* closeBlock(state, which) {
   }
 }
 
-function* emitPlainText(state, text) {
+function* emitPlainText(state, text, turn) {
   if (typeof text !== "string" || text === "") return;
-  yield* closeBlock(state, "thought");
+  yield* closeBlock(state, "thought", turn);
   if (state.text === undefined) {
     state.text = { index: state.nextIndex++, text: "", normalizer: createFileLinkNormalizer() };
     yield { type: "block-start", index: state.text.index, blockType: "text" };
@@ -1224,13 +1482,39 @@ function* emitPlainText(state, text) {
   const normalized = state.text.normalizer.push(text);
   if (normalized !== "") {
     state.text.text += normalized;
+    state.streamedContent = true;
     noteFirstToken(state);
+    if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(normalized);
     yield { type: "text-delta", index: state.text.index, text: normalized };
   }
 }
 
+async function* flushHandoffUsage(turn, state) {
+  if (
+    turn.stepUsagesEmitted === 0
+    && (!turn.stepUsages || turn.stepUsages.length === 0)
+    && !turn.usageEmitted
+    && turn.stepUsageGraceMs > 0
+    && !turn.settled
+    && typeof turn.waitForStepUsage === "function"
+  ) {
+    await turn.waitForStepUsage(turn.stepUsageGraceMs);
+  }
+  yield* emitHandoffUsage(turn, state);
+  if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
+}
+
 export async function* drainTurnStep(turn, signal, label) {
-  const state = { nextIndex: 0, text: undefined, thought: undefined, firstTokenAt: undefined };
+  if (typeof turn.noteLiveStepStart === "function") turn.noteLiveStepStart();
+  const state = {
+    nextIndex: 0,
+    text: undefined,
+    thought: undefined,
+    openTools: new Map(),
+    stepStartedAt: Date.now(),
+    firstTokenAt: undefined,
+    streamedContent: false
+  };
   let emittedTools = 0;
   let emittedTodoWrite = false;
 
@@ -1238,13 +1522,17 @@ export async function* drainTurnStep(turn, signal, label) {
     if ((signal && signal.aborted) || (turn.settled && isCancelledError(turn.endError, signal))) break;
 
     if (turn.streamQueue.length === 0) {
+      if (state.openTools.size > 0 && !turn.settled) {
+        await turn.waitForQueue();
+        continue;
+      }
       if (emittedTools > 0) {
         if (!turn.settled) await turn.waitForQueue(SIBLING_TOOL_COALESCE_MS);
         if (turn.streamQueue.length > 0) continue;
-        yield* closeBlock(state, "all");
+        yield* closeBlock(state, "all", turn);
         if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
         if (turn.streamQueue.length > 0) continue;
-        yield* emitHandoffUsage(turn, state);
+        yield* flushHandoffUsage(turn, state);
         yield finishToolCalls();
         return;
       }
@@ -1254,17 +1542,17 @@ export async function* drainTurnStep(turn, signal, label) {
     }
 
     const next = turn.streamQueue[0];
-    if (emittedTools > 0 && next.type !== "tool") {
-      yield* closeBlock(state, "all");
-      yield* emitHandoffUsage(turn, state);
+    if (emittedTools > 0 && state.openTools.size === 0 && next.type !== "tool" && next.type !== "tool_start") {
+      yield* closeBlock(state, "all", turn);
+      yield* flushHandoffUsage(turn, state);
       yield finishToolCalls();
       return;
     }
     if (emittedTodoWrite && next.type === "tool") {
       const peek = turn.rootTools.get(next.callId);
       if (peek && !peek.emitted && detectOfficialName(peek.entry) === "todo_write") {
-        yield* closeBlock(state, "all");
-        yield* emitHandoffUsage(turn, state);
+        yield* closeBlock(state, "all", turn);
+        yield* flushHandoffUsage(turn, state);
         yield finishToolCalls();
         return;
       }
@@ -1273,51 +1561,85 @@ export async function* drainTurnStep(turn, signal, label) {
     turn.streamQueue.shift();
 
     if (next.type === "thought") {
-      yield* closeBlock(state, "text");
+      yield* closeBlock(state, "text", turn);
       if (state.thought === undefined) {
         state.thought = { index: state.nextIndex++, text: "" };
         yield { type: "block-start", index: state.thought.index, blockType: "reasoning" };
       }
       state.thought.text += next.text;
-      if (next.text !== "") noteFirstToken(state);
+      if (next.text !== "") {
+        state.streamedContent = true;
+        noteFirstToken(state);
+        if (typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(next.text);
+      }
       yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
       continue;
     }
 
     if (next.type === "text") {
-      yield* emitPlainText(state, next.text);
+      yield* emitPlainText(state, next.text, turn);
+      continue;
+    }
+
+    if (next.type === "tool_start") {
+      const track = turn.rootTools.get(next.callId);
+      if (!track || track.emitted || state.openTools.has(next.callId)) continue;
+      yield* closeBlock(state, "all", turn);
+      const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
+      const index = state.nextIndex++;
+      state.openTools.set(next.callId, { index, id: mapped.id, name: mapped.name });
+      state.streamedContent = true;
+      yield { type: "block-start", index, blockType: "tool-call" };
+      noteFirstToken(state);
+      yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: "" };
       continue;
     }
 
     if (next.type === "tool") {
       const track = turn.rootTools.get(next.callId);
       if (!track || track.emitted) continue;
-      yield* closeBlock(state, "all");
-      const mapped = mapToolCall(track.entry);
-      const index = state.nextIndex++;
+      yield* closeBlock(state, "all", turn);
+      const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
+      const open = state.openTools.get(next.callId);
       track.emitted = true;
       emittedTools += 1;
       if (mapped.name === "todo_write") emittedTodoWrite = true;
-      yield { type: "block-start", index, blockType: "tool-call" };
-      noteFirstToken(state);
-      yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
-      yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+      if (open !== undefined) {
+        state.openTools.delete(next.callId);
+        if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
+        yield {
+          type: "tool-call-delta",
+          index: open.index,
+          id: mapped.id,
+          ...(mapped.name !== open.name ? { name: mapped.name } : {}),
+          argumentsDelta: mapped.arguments
+        };
+        yield { type: "block-end", index: open.index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+      } else {
+        const index = state.nextIndex++;
+        yield { type: "block-start", index, blockType: "tool-call" };
+        noteFirstToken(state);
+        if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
+        yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
+        yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+      }
     }
   }
 
   await turn.cleanup();
 
   if (turn.endError instanceof SessionLoadError) {
-    yield* emitPlainText(state, turn.endError.userMessage("zh"));
+    yield* emitPlainText(state, turn.endError.userMessage("zh"), turn);
   }
-  yield* closeBlock(state, "all");
+  yield* closeBlock(state, "all", turn);
 
   if (!turn.usageEmitted) {
-    const stepEmitted = yield* emitStepUsage(turn);
-    if (!stepEmitted && !(yield* emitTurnUsage(turn, stepDecodeWindowMs(state))) && turn.stepUsagesEmitted === 0) {
+    const stepEmitted = yield* emitStepUsage(turn, state);
+    if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
       yield* emitStaleContextSeed(turn);
     }
   }
+  if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
 
   if (isCancelledError(turn.endError, signal)) {
     const rawReason = turn.endError && turn.endError.message ? String(turn.endError.message) : "cancelled";

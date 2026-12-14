@@ -232,3 +232,39 @@ export function usageWithOccupancy(billing, context, opts = {}) {
   if (reasoningTokens !== undefined) out.reasoningTokens = reasoningTokens;
   return out;
 }
+
+export function scaleUsageOutput(usage, decodeShare) {
+  if (!usage || !isFiniteNonNeg(usage.outputTokens)) return usage;
+  if (typeof decodeShare !== "number" || !Number.isFinite(decodeShare) || decodeShare <= 0 || decodeShare >= 1) {
+    return usage;
+  }
+  const outputTokens = Math.max(0, Math.round(toTokens(usage.outputTokens) * decodeShare));
+  const out = { ...usage, outputTokens };
+  if (isFiniteNonNeg(usage.reasoningTokens)) {
+    out.reasoningTokens = Math.min(outputTokens, Math.max(0, Math.round(toTokens(usage.reasoningTokens) * decodeShare)));
+  }
+  if (isFiniteNonNeg(usage.totalTokens) && isFiniteNonNeg(usage.inputTokens)) {
+    const promptTotal = toTokens(usage.inputTokens) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    out.totalTokens = promptTotal + outputTokens;
+  }
+  return out;
+}
+
+/**
+ * Single-pass lightweight token estimator for live pre-settlement streaming telemetry.
+ * CJK ideographs/kana/hangul count ~0.65 tok/char; other characters ~0.25 tok/char.
+ */
+export function estimateOutputTokens(text) {
+  if (typeof text !== "string" || text.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const isCjk = (code >= 0x4e00 && code <= 0x9fff)
+      || (code >= 0x3400 && code <= 0x4dbf)
+      || (code >= 0x3040 && code <= 0x30ff)
+      || (code >= 0xac00 && code <= 0xd7af)
+      || (code >= 0xff00 && code <= 0xffef);
+    total += isCjk ? 0.65 : 0.25;
+  }
+  return total;
+}
