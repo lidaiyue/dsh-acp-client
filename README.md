@@ -6,7 +6,7 @@ The same model often performs better on its own harness, but constantly switchin
 
 `dsh-acp-client` connects local CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen CLIs to DeepSeek Harness Web via [ACP](https://agentclientprotocol.com) (stdio).
 
-![Codex preset in DSH Web](screenshots/acp-codex.png)
+![Codex preset in DSH Web](https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/screenshots/acp-codex.png)
 
 ## Prerequisites
 
@@ -28,6 +28,12 @@ Sign in once with each official CLI in your terminal. Sessions require a workspa
 
 ## Install & Update
 
+**Option 1 — DSH Web UI (easiest)**
+
+Open **Plugins → Add plugin**, enter `dsh-acp-client`, then install and enable it. Future updates can be applied in one click from **Settings → ACP Updates**.
+
+**Option 2 — CLI**
+
 ```sh
 # Install from npm
 dsh plugin --profile web add dsh-acp-client
@@ -35,12 +41,12 @@ dsh plugin --profile web add dsh-acp-client
 # Update to latest
 dsh plugin --profile web add dsh-acp-client@latest
 
-# Or install directly from GitHub / local path
+# Or install from GitHub / local path
 dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 ```
 
-Restart `dsh web` and hard-refresh. Pick an agent from the **Agent** preset selector on a new session.
+Restart `dsh web` (if installed via CLI) and hard-refresh. Pick an agent from the **Agent** preset selector on a new session.
 
 ## Highlights
 
@@ -57,7 +63,7 @@ Optional fields on the `acp-client` entry in `cordis.patch.yml`:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `command` / `args` / `env` | CodeBuddy | Override CodeBuddy launch |
-| `agents.<id>` | built-in | Override `codebuddy` / `claude` / `codex` / `grok` / `agy` |
+| `agents.<id>` | built-in | Override `codebuddy` / `claude` / `codex` / `grok` / `agy` / `kimi` / `glm` / `minimax` / `qianwen` |
 | `idleTtlMs` | `900000` | Idle child process eviction in ms (`0` disables) |
 | `updateCheckIntervalMs` | `21600000` | Update-check cache TTL in ms (`0` disables passive check) |
 | `maxPromptAttempts` | `1` | Max attempts per turn on retryable errors (`1` disables retry) |

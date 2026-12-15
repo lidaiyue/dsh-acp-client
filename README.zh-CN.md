@@ -6,7 +6,7 @@
 
 `dsh-acp-client` 通过官方 [ACP](https://agentclientprotocol.com)（stdio）把本机 CodeBuddy、Claude、Codex、Grok、Antigravity、Kimi、GLM、MiniMax、Qwen CLI 接入 DeepSeek Harness Web。
 
-![在 DSH Web 中使用 Codex 预设](screenshots/acp-codex.png)
+![在 DSH Web 中使用 Codex 预设](https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/screenshots/acp-codex.png)
 
 ## 前提
 
@@ -28,6 +28,12 @@
 
 ## 安装与更新
 
+**方式一：DSH Web 界面安装（最简单）**
+
+在 DSH Web 侧边栏打开 **插件 → 添加插件**，输入 `dsh-acp-client` 点击安装并启用；后续可在 **设置 → ACP 更新** 一键升级。
+
+**方式二：命令行安装**
+
 ```sh
 # 从 npm 安装（推荐，兼容国内镜像）
 dsh plugin --profile web add dsh-acp-client
@@ -40,7 +46,7 @@ dsh plugin --profile web add github:lidaiyue/dsh-acp-client
 dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 ```
 
-重启 `dsh web` 并硬刷新页面，新建会话时在 **Agent / 智能体** 预设中选择即可。
+命令行安装后重启 `dsh web` 并硬刷新页面，新建会话时在 **Agent / 智能体** 预设中选择即可。
 
 ## 特性
 
@@ -57,7 +63,7 @@ dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `command` / `args` / `env` | CodeBuddy | 仅覆盖 CodeBuddy 启动参数 |
-| `agents.<id>` | 内置 | 覆盖 `codebuddy` / `claude` / `codex` / `grok` / `agy` |
+| `agents.<id>` | 内置 | 覆盖 `codebuddy` / `claude` / `codex` / `grok` / `agy` / `kimi` / `glm` / `minimax` / `qianwen` |
 | `idleTtlMs` | `900000` | 空闲子进程回收时间（ms，`0` 关闭） |
 | `updateCheckIntervalMs` | `21600000` | 更新检查缓存周期（ms，`0` 关闭自动检查） |
 | `maxPromptAttempts` | `1` | 上游报错单轮最大尝试次数（`1` 关闭自动重试） |
