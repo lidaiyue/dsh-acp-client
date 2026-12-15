@@ -32,6 +32,7 @@ export const PLUGIN_TARGET_ID = "dsh-acp-client";
 export const DEFAULT_UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
 export const PLUGIN_REMOTE_PACKAGE_URL = "https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/package.json";
+export const PLUGIN_NPM_SPEC = "dsh-acp-client@latest";
 export const PLUGIN_GITHUB_SPEC = "github:lidaiyue/dsh-acp-client";
 
 const CHECK_TIMEOUT_MS = 8_000;
@@ -517,17 +518,32 @@ export class AcpUpdater {
       }
     }
 
-    const remoteUrl = typeof this.hooks.pluginPackageUrl === "string"
-      ? this.hooks.pluginPackageUrl
-      : PLUGIN_REMOTE_PACKAGE_URL;
     let latestVersion = null;
+    let updateSource = null;
     let error = null;
-    try {
-      const remotePkg = await this.#fetchJson(remoteUrl, CHECK_TIMEOUT_MS);
-      latestVersion = extractSemver(remotePkg && remotePkg.version);
-      if (!latestVersion) throw new Error("remote package.json missing version");
-    } catch (err) {
-      error = redact(err && err.message ? err.message : String(err));
+    if (typeof this.hooks.pluginPackageUrl === "string") {
+      try {
+        const remotePkg = await this.#fetchJson(this.hooks.pluginPackageUrl, CHECK_TIMEOUT_MS);
+        latestVersion = extractSemver(remotePkg && remotePkg.version);
+        if (!latestVersion) throw new Error("remote package.json missing version");
+        updateSource = "github";
+      } catch (err) {
+        error = redact(err && err.message ? err.message : String(err));
+      }
+    } else {
+      try {
+        latestVersion = await this.#fetchNpmLatest(PLUGIN_TARGET_ID);
+        updateSource = "npm";
+      } catch (npmErr) {
+        try {
+          const remotePkg = await this.#fetchJson(PLUGIN_REMOTE_PACKAGE_URL, CHECK_TIMEOUT_MS);
+          latestVersion = extractSemver(remotePkg && remotePkg.version);
+          if (!latestVersion) throw new Error("remote package.json missing version");
+          updateSource = "github";
+        } catch (ghErr) {
+          error = redact((ghErr && ghErr.message) || (npmErr && npmErr.message) || String(ghErr || npmErr));
+        }
+      }
     }
 
     const cmp = currentVersion && latestVersion ? compareSemver(latestVersion, currentVersion) : null;
@@ -548,6 +564,7 @@ export class AcpUpdater {
       description: target.description,
       installed: true,
       packageManager: isGit ? "git" : "dsh-plugin",
+      ...(updateSource ? { updateSource } : {}),
       currentVersion,
       latestVersion,
       localSha,
@@ -887,15 +904,23 @@ export class AcpUpdater {
         output: ""
       };
     }
-    const addRes = await this.#exec("dsh", ["plugin", "--profile", "web", "add", PLUGIN_GITHUB_SPEC], {
-      timeoutMs: UPDATE_TIMEOUT_MS
-    });
-    const out = `${addRes.stdout || ""}\n${addRes.stderr || ""}`.trim();
-    if (addRes.status !== 0 || addRes.error || addRes.timedOut) {
+    const specs = beforeItem?.updateSource === "github"
+      ? [PLUGIN_GITHUB_SPEC, PLUGIN_NPM_SPEC]
+      : [PLUGIN_NPM_SPEC, PLUGIN_GITHUB_SPEC];
+    let addRes = null;
+    let out = "";
+    for (const spec of specs) {
+      addRes = await this.#exec("dsh", ["plugin", "--profile", "web", "add", spec], {
+        timeoutMs: UPDATE_TIMEOUT_MS
+      });
+      out = `${addRes.stdout || ""}\n${addRes.stderr || ""}`.trim();
+      if (addRes.status === 0 && !addRes.error && !addRes.timedOut) break;
+    }
+    if (!addRes || addRes.status !== 0 || addRes.error || addRes.timedOut) {
       return {
         ok: false,
-        message: addRes.timedOut ? "插件更新超时" : "dsh plugin add 更新失败",
-        output: redact(out || (addRes.error && addRes.error.message) || "")
+        message: addRes && addRes.timedOut ? "插件更新超时" : "dsh plugin add 更新失败",
+        output: redact(out || (addRes && addRes.error && addRes.error.message) || "")
       };
     }
     return {

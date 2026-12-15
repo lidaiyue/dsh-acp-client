@@ -139,6 +139,9 @@ test("AcpUpdater.getReport checks plugin + built-in CLIs, isolates errors, respe
         },
         fetch: async (url) => {
           fetchCalls += 1;
+          if (url.includes(encodeURIComponent("dsh-acp-client"))) {
+            return { ok: true, json: async () => ({ version: "0.5.0" }) };
+          }
           if (url.includes("raw.githubusercontent.com")) {
             return { ok: true, json: async () => ({ version: "0.5.0" }) };
           }
@@ -343,6 +346,60 @@ test("AcpUpdater.applyUpdate validates targets, guards dirty git, prevents concu
     assert.deepEqual(disposedAgents, ["codebuddy"]);
     assert.equal(catalogRefreshed, 1);
     assert.ok(cmds.some((c) => c[0] === "npm" && c.includes("@tencent-ai/codebuddy-code@latest")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AcpUpdater checks plugin via npm first (updating via dsh-acp-client@latest) and falls back to GitHub on 404", async () => {
+  const dir = makeTempDir("dsh-acp-npm-plugin-");
+  try {
+    const cmds = [];
+    let npmStatus = 200;
+    const updater = new AcpUpdater({
+      pluginRoot: dir,
+      cachePath: join(dir, "cache.json"),
+      hooks: {
+        hasGitRepo: () => false,
+        readPackageJson: () => ({ name: "dsh-acp-client", version: "0.4.2" }),
+        npmRegistry: () => "https://registry.example.test",
+        which: (bin) => (bin === "dsh" ? "/usr/local/bin/dsh" : null),
+        fetch: async (url) => {
+          if (url.includes("/dsh-acp-client/latest")) {
+            return npmStatus === 200
+              ? { ok: true, json: async () => ({ version: "0.4.3" }) }
+              : { ok: false, status: 404 };
+          }
+          if (url.includes("raw.githubusercontent.com")) {
+            return { ok: true, json: async () => ({ version: "0.4.4" }) };
+          }
+          return { ok: true, json: async () => ({ version: "1.0.0" }) };
+        },
+        exec: async (cmd, args) => {
+          cmds.push([cmd, ...args]);
+          return { status: 0, stdout: "ok\n", stderr: "" };
+        }
+      }
+    });
+
+    const npmReport = await updater.getReport({ force: true, targetId: PLUGIN_TARGET_ID });
+    const npmPlugin = npmReport.items.find((i) => i.id === PLUGIN_TARGET_ID);
+    assert.equal(npmPlugin.latestVersion, "0.4.3");
+    assert.equal(npmPlugin.updateSource, "npm");
+    assert.equal(npmPlugin.updateAvailable, true);
+
+    await updater.applyUpdate(PLUGIN_TARGET_ID);
+    assert.deepEqual(cmds[0], ["dsh", "plugin", "--profile", "web", "add", "dsh-acp-client@latest"]);
+
+    // When npm 404s, falls back cleanly to GitHub raw package.json and github: spec.
+    npmStatus = 404;
+    cmds.length = 0;
+    const ghReport = await updater.getReport({ force: true, targetId: PLUGIN_TARGET_ID });
+    const ghPlugin = ghReport.items.find((i) => i.id === PLUGIN_TARGET_ID);
+    assert.equal(ghPlugin.latestVersion, "0.4.4");
+    assert.equal(ghPlugin.updateSource, "github");
+    await updater.applyUpdate(PLUGIN_TARGET_ID);
+    assert.deepEqual(cmds[0], ["dsh", "plugin", "--profile", "web", "add", "github:lidaiyue/dsh-acp-client"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

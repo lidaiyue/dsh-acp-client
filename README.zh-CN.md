@@ -26,11 +26,17 @@
 
 > `claude` / `codex` 通过 `CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH` 复用已有登录；Grok 需 `grok login`（或 `XAI_API_KEY`）；Antigravity 需 `agy acp --login`；Kimi 需 `kimi acp --login`；MiniMax 需 `mcode login`；Qwen 在 `qwen` 内执行 `/auth`。
 
-## 安装
+## 安装与更新
 
 ```sh
+# 从 npm 安装（推荐，兼容国内镜像）
+dsh plugin --profile web add dsh-acp-client
+
+# 更新到最新版本
+dsh plugin --profile web add dsh-acp-client@latest
+
+# 或从 GitHub / 本地路径安装
 dsh plugin --profile web add github:lidaiyue/dsh-acp-client
-# 或本地路径
 dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 ```
 

@@ -26,11 +26,17 @@ Sign in once with each official CLI in your terminal. Sessions require a workspa
 
 > `claude` / `codex` reuse existing logins via `CLAUDE_CODE_EXECUTABLE` / `CODEX_PATH`. Grok: `grok login` (or `XAI_API_KEY`). Antigravity: `agy acp --login`. Kimi: `kimi acp --login`. MiniMax: `mcode login`. Qwen: `/auth` inside `qwen`.
 
-## Install
+## Install & Update
 
 ```sh
+# Install from npm
+dsh plugin --profile web add dsh-acp-client
+
+# Update to latest
+dsh plugin --profile web add dsh-acp-client@latest
+
+# Or install directly from GitHub / local path
 dsh plugin --profile web add github:lidaiyue/dsh-acp-client
-# or from a local path
 dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 ```
 
