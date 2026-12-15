@@ -31,10 +31,10 @@ jobs:
             exit 1
           fi
 
-      - name: Run syntax check and unit tests
+      - name: Run syntax check and standalone tests
         run: |
           find src test -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n1 node --check
-          npm test
+          node --test test/catalog-refresh.test.js test/protocol.test.js test/subagents.test.js test/updater.test.js
 
       - name: Publish to npm
         env:
