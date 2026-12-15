@@ -241,13 +241,16 @@ export function errorCodeOf(err) {
 }
 
 export class TurnMachine {
-  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, cwd, model, reasoningEffort, contextWindow }) {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow }) {
     this.host = host;
     this.sessionId = sessionId;
     this.agent = agent;
     this.ctx = ctx;
     this.label = label;
     this.signal = signal;
+    this.turnAbort = new AbortController();
+    this.turnSignal = this.turnAbort.signal;
+    this.promptKey = typeof promptKey === "string" ? promptKey : "";
     this.registry = registry;
     this.rootAcpSessionId = host && host.sessionId ? String(host.sessionId) : "";
 
@@ -339,7 +342,7 @@ export class TurnMachine {
     this.promptCwd = cwd;
     this.promptHooks = {
       onEvent: (event) => this.onEvent(event),
-      signal,
+      signal: this.turnSignal,
       model,
       reasoningEffort
     };
@@ -391,7 +394,7 @@ export class TurnMachine {
     this.promptPromise = this.host.prompt(input, this.promptCwd, this.promptHooks).then(
       (res) => {
         const stop = trimmed(res && res.stopReason).toLowerCase();
-        if ((stop === "cancelled" || stop === "canceled") && !(this.signal && this.signal.aborted)) {
+        if ((stop === "cancelled" || stop === "canceled") && !(this.turnSignal.aborted || (this.signal && this.signal.aborted))) {
           const who = trimmed(this.label) || "ACP";
           this.#finish(Object.assign(new Error(`${who} 已中止本轮回复`), { code: "cancelled" }));
           return;
@@ -485,7 +488,7 @@ export class TurnMachine {
       && !(err instanceof WorkspaceError)
       && !(err instanceof SessionLoadError)
       && err.code !== "exited"
-      && !isCancelledError(err, this.signal)
+      && !isCancelledError(err, this.turnSignal)
     ) {
       return upstreamFailureFromError(err);
     }
@@ -495,7 +498,7 @@ export class TurnMachine {
   #scheduleUpstreamRetry(notice) {
     if (!isRetryableUpstreamNotice(notice)) return false;
     if (this.attempts >= this.maxPromptAttempts) return false;
-    if (this.signal && this.signal.aborted) return false;
+    if (this.turnSignal.aborted || (this.signal && this.signal.aborted)) return false;
     if (this.host && this.host.exited === true) return false;
 
     const shouldContinue = this.rootTools.size > 0 || this.hasEmittedText;
@@ -523,7 +526,7 @@ export class TurnMachine {
     this.#clearRetryTimer();
     this._retryTimer = setTimeout(() => {
       this._retryTimer = undefined;
-      if (this.settled || (this.signal && this.signal.aborted)) return;
+      if (this.settled || this.turnSignal.aborted || (this.signal && this.signal.aborted)) return;
       this.#startPrompt(nextPrompt);
     }, delayMs);
     if (typeof this._retryTimer.unref === "function") this._retryTimer.unref();
@@ -620,15 +623,16 @@ export class TurnMachine {
     const controller = new AbortController();
     const state = { controller, closedExternally: false };
     const onTurnAbort = () => {
-      try { controller.abort(this.signal && this.signal.reason !== undefined ? this.signal.reason : "cancelled"); } catch {}
+      const reason = this.turnSignal.reason !== undefined
+        ? this.turnSignal.reason
+        : (this.signal && this.signal.reason !== undefined ? this.signal.reason : "cancelled");
+      try { controller.abort(reason); } catch {}
     };
-    if (this.signal !== undefined) {
-      if (this.signal.aborted) onTurnAbort();
-      else this.signal.addEventListener("abort", onTurnAbort, { once: true });
-    }
+    if (this.turnSignal.aborted) onTurnAbort();
+    else this.turnSignal.addEventListener("abort", onTurnAbort, { once: true });
     if (key !== "") this.pendingInteractions.set(key, state);
     const dispose = () => {
-      if (this.signal !== undefined) this.signal.removeEventListener("abort", onTurnAbort);
+      this.turnSignal.removeEventListener("abort", onTurnAbort);
       if (key !== "" && this.pendingInteractions.get(key) === state) this.pendingInteractions.delete(key);
     };
     return { state, signal: controller.signal, dispose };
@@ -1127,7 +1131,7 @@ export class TurnMachine {
 
   #finish(err) {
     if (this.settled) return;
-    const incomingCancelled = isCancelledError(err ?? this.endError, this.signal);
+    const incomingCancelled = isCancelledError(err ?? this.endError, this.turnSignal);
     if (!incomingCancelled && this.endError === undefined) {
       const notice = this.#extractUpstreamNotice(err);
       if (notice !== undefined) {
@@ -1139,7 +1143,7 @@ export class TurnMachine {
     if (err !== undefined && this.endError === undefined) this.endError = err;
     this.#clearAllWeakSubagentTimers();
     this.#clearRetryTimer();
-    const cancelled = isCancelledError(this.endError, this.signal);
+    const cancelled = isCancelledError(this.endError, this.turnSignal);
     if (cancelled) this.heldText = "";
     else this.#releaseHeldText();
     const failed = Boolean(this.endError && !cancelled);
@@ -1166,6 +1170,7 @@ export class TurnMachine {
     if (
       this.stepUsages.length > 0
       || this.settled
+      || this.turnSignal.aborted
       || (this.signal && this.signal.aborted)
       || !(typeof timeoutMs === "number" && timeoutMs > 0)
     ) {
@@ -1176,8 +1181,8 @@ export class TurnMachine {
       let onAbort;
       const done = () => {
         if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
-        if (onAbort && this.signal) {
-          try { this.signal.removeEventListener("abort", onAbort); } catch {}
+        if (onAbort) {
+          try { this.turnSignal.removeEventListener("abort", onAbort); } catch {}
           onAbort = undefined;
         }
         const idx = this._stepUsageWakes.indexOf(done);
@@ -1185,10 +1190,8 @@ export class TurnMachine {
         resolve();
       };
       this._stepUsageWakes.push(done);
-      if (this.signal) {
-        onAbort = () => done();
-        this.signal.addEventListener("abort", onAbort, { once: true });
-      }
+      onAbort = () => done();
+      this.turnSignal.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(done, timeoutMs);
       if (typeof timer.unref === "function") timer.unref();
     });
@@ -1271,6 +1274,9 @@ export class TurnMachine {
     if (this.endError === undefined) {
       this.endError = Object.assign(new Error(reason), { code: "cancelled" });
     }
+    if (!this.turnAbort.signal.aborted) {
+      try { this.turnAbort.abort(this.endError); } catch {}
+    }
     this.#finish(this.endError);
   }
 
@@ -1312,7 +1318,7 @@ export class TurnMachine {
     if (this.permissionTasks.length > 0) await Promise.allSettled(this.permissionTasks);
     try { await this.promptPromise; } catch {}
 
-    const cancelled = isCancelledError(this.endError, this.signal);
+    const cancelled = isCancelledError(this.endError, this.turnSignal);
     const failed = Boolean(this.endError && !cancelled);
     if (this.ownsSubagentRouter) {
       await this.subagentRouter.closeAll({ failed, cancelled });

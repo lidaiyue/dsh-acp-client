@@ -17,7 +17,8 @@ import {
   isToolContinuation,
   noPromptMessage,
   titleFromTitleRequest,
-  userTurnContent
+  userTurnContent,
+  userTurnKey
 } from "./prompt.js";
 import { TurnRegistry } from "./tool-executor.js";
 import {
@@ -138,9 +139,29 @@ export async function* streamTurn(options, deps = {}) {
 
   let turn = registry.get(sessionId);
   if (turn !== undefined && turn.signal !== signal) {
-    turn.abort("superseded");
+    if (!turn.settled) turn.abort("superseded");
     await turn.cleanup();
     turn = undefined;
+    if (signal !== undefined && signal.aborted) {
+      yield finishAborted();
+      return;
+    }
+  }
+
+  if (turn !== undefined) {
+    const nextKey = userTurnKey(options && options.messages);
+    if (nextKey !== "" && nextKey !== turn.promptKey) {
+      const nextContent = userTurnContent(options && options.messages);
+      if (hasUserPrompt(nextContent)) {
+        if (!turn.settled) turn.abort("superseded");
+        await turn.cleanup();
+        turn = undefined;
+        if (signal !== undefined && signal.aborted) {
+          yield finishAborted();
+          return;
+        }
+      }
+    }
   }
 
   if (turn === undefined) {
@@ -149,6 +170,7 @@ export async function* streamTurn(options, deps = {}) {
       return;
     }
     const content = userTurnContent(options && options.messages);
+    const promptKey = userTurnKey(options && options.messages);
     if (!hasUserPrompt(content)) {
       if (isToolContinuation(options && options.messages)) {
         yield finishAborted(interruptedTurnMessage(label));
@@ -208,6 +230,7 @@ export async function* streamTurn(options, deps = {}) {
       ...(Number.isFinite(config.retryBackoffMs) ? { retryBackoffMs: config.retryBackoffMs } : {}),
       ...(Number.isFinite(config.maxPromptAttempts) ? { maxPromptAttempts: config.maxPromptAttempts } : {}),
       prompt,
+      promptKey,
       cwd,
       model: modelId,
       reasoningEffort: selectedReasoningEffort(options),

@@ -286,6 +286,9 @@ export async function cleanupAcpTurn(agent, turnRegistry, { force = false } = {}
   if (!turn) return;
   const concluded = Boolean(turn.settled && !turn.hasPendingOutput() && !turn.endError);
   if (!force && !concluded) return;
+  if (force && !turn.settled && typeof turn.abort === "function") {
+    try { turn.abort("cancelled"); } catch {}
+  }
   if (typeof turn.cleanup === "function") await turn.cleanup();
   turnRegistry.delete(sessionId, turn);
 }

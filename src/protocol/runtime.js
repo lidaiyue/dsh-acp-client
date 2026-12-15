@@ -62,7 +62,7 @@ export const DEFAULT_PERMISSION_TIMEOUT_MS = 0;
 const MAX_WRITE_BUFFER = 16 * 1024 * 1024;
 const INIT_TIMEOUT_MS = 20_000;
 const CANCEL_WAIT_MS = 2_000;
-const CANCEL_ACK_GRACE_MS = 300;
+const CANCEL_ACK_GRACE_MS = 2_500;
 
 const TERMINAL_TOOL_STATUS = new Set(["completed", "failed", "cancelled", "rejected"]);
 
@@ -283,6 +283,7 @@ export class AcpSessionRuntime {
     this._replayDone = null;
     this._inflightPromptId = null;
     this._awaitingCancelAck = null;
+    this._cancelAckWake = null;
     this._v2TurnActive = false;
     this._v2Idle = undefined;
     this._updateHandler = null;
@@ -293,6 +294,7 @@ export class AcpSessionRuntime {
     this.idleToolGraceMs = Number.isFinite(config.idleToolGraceMs) ? Math.max(0, Number(config.idleToolGraceMs)) : 1_500;
     this.idleQuietMs = Number.isFinite(config.idleQuietMs) ? Math.max(0, Number(config.idleQuietMs)) : 200;
     this.idleToolFallbackMs = Number.isFinite(config.idleToolFallbackMs) ? Math.max(0, Number(config.idleToolFallbackMs)) : 15_000;
+    this.cancelAckGraceMs = Number.isFinite(config.cancelAckGraceMs) ? Math.max(0, Number(config.cancelAckGraceMs)) : CANCEL_ACK_GRACE_MS;
     this.permissionTimeoutMs = Number.isFinite(config.permissionTimeoutMs)
       ? Math.max(0, Number(config.permissionTimeoutMs))
       : DEFAULT_PERMISSION_TIMEOUT_MS;
@@ -316,9 +318,13 @@ export class AcpSessionRuntime {
     if (!acpPromptHasContent(prompt)) {
       throw new WorkspaceError("text-required", "prompt text or image is required");
     }
+    const signal = hooks.signal;
     if (this.busy) {
       const started = Date.now();
       while (this.busy && Date.now() - started < CANCEL_WAIT_MS) {
+        if (signal !== undefined && signal.aborted) {
+          throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+        }
         await sleep(50);
       }
       if (this.busy) throw new WorkspaceError("busy", "a turn is already in progress");
@@ -334,7 +340,6 @@ export class AcpSessionRuntime {
     }
 
     const onEvent = typeof hooks.onEvent === "function" ? hooks.onEvent : () => {};
-    const signal = hooks.signal;
     const onAbort = () => this.#cancelWaiters("cancelled");
 
     if (signal !== undefined) {
@@ -348,7 +353,7 @@ export class AcpSessionRuntime {
 
     try {
       this.lastActivityAt = Date.now();
-      await this.#ensureSession(workspace, { resume: true, persist: true });
+      await this.#ensureSession(workspace, { resume: true, persist: true, signal });
       const model = trimmed(hooks.model);
       if (model !== "") await this.setModel(model);
       const effort = trimmed(hooks.reasoningEffort);
@@ -634,11 +639,48 @@ export class AcpSessionRuntime {
     if (trimmed(fallbackValue) !== "") this.currentThoughtLevel = trimmed(fallbackValue);
   }
 
-  async #ensureSession(workspace, { resume = false, persist = false } = {}) {
+  #clearCancelAck() {
+    this._awaitingCancelAck = null;
+    if (this._cancelAckWake !== null) {
+      const fn = this._cancelAckWake;
+      this._cancelAckWake = null;
+      try { fn(); } catch {}
+    }
+  }
+
+  async #ensureSession(workspace, { resume = false, persist = false, signal } = {}) {
     if (this.child !== null && !this.exited && this._awaitingCancelAck !== null) {
-      const started = Date.now();
-      while (this._awaitingCancelAck !== null && !this.exited && Date.now() - started < CANCEL_ACK_GRACE_MS) {
-        await sleep(20);
+      if (signal && signal.aborted) {
+        throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+      }
+      if (this.cancelAckGraceMs > 0) {
+        await new Promise((resolve) => {
+          let timer;
+          let onAbort;
+          const done = () => {
+            if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+            if (onAbort && signal) {
+              try { signal.removeEventListener("abort", onAbort); } catch {}
+              onAbort = undefined;
+            }
+            if (this._cancelAckWake === done) this._cancelAckWake = null;
+            resolve();
+          };
+          this._cancelAckWake = done;
+          if (signal) {
+            onAbort = () => done();
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          if (this._awaitingCancelAck === null || this.exited) {
+            done();
+            return;
+          }
+          timer = setTimeout(done, this.cancelAckGraceMs);
+          if (typeof timer.unref === "function") timer.unref();
+        });
+      }
+      if (signal && signal.aborted) {
+        throw Object.assign(new Error("cancelled"), { code: "cancelled" });
       }
       if (this._awaitingCancelAck !== null && !this.exited) this.#killChild();
     }
@@ -1075,7 +1117,7 @@ export class AcpSessionRuntime {
         stopReason = await v2Idle.promise;
       }
       this._v2TurnActive = false;
-      this._awaitingCancelAck = null;
+      this.#clearCancelAck();
       return stopReason;
     } finally {
       clearIdleTimers();
@@ -1143,6 +1185,7 @@ export class AcpSessionRuntime {
       this.#rejectPermissions();
       const exited = Object.assign(new Error(reason), { code: "exited" });
       this.#rejectPending(exited);
+      this.#clearCancelAck();
       if (this._v2Idle && !this._v2Idle.settled) this._v2Idle.reject(exited);
       this.sessionId = null;
       this.childSessions.clear();
@@ -1179,8 +1222,8 @@ export class AcpSessionRuntime {
         }
       }
     }
-    if (isRoot && this._awaitingCancelAck === "v2" && update && update.sessionUpdate === "state_update" && update.state === "idle") {
-      this._awaitingCancelAck = null;
+    if (isRoot && this._awaitingCancelAck !== null && (this._awaitingCancelAck === "v2" || this.generation === 2) && update && update.sessionUpdate === "state_update" && update.state === "idle") {
+      this.#clearCancelAck();
     }
     if (isRoot) this.#applyCatalogUpdate(update);
     try {
@@ -1199,7 +1242,11 @@ export class AcpSessionRuntime {
 
     if (Object.hasOwn(message, "id") && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) {
       if (this._awaitingCancelAck !== null && message.id === this._awaitingCancelAck) {
-        this._awaitingCancelAck = null;
+        if (this.generation === 2 && !Object.hasOwn(message, "error")) {
+          this._awaitingCancelAck = "v2";
+        } else {
+          this.#clearCancelAck();
+        }
       }
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -1514,7 +1561,7 @@ export class AcpSessionRuntime {
     this.modelSwitchMethod = null;
     this.configOptionSupported = null;
     this._inflightPromptId = null;
-    this._awaitingCancelAck = null;
+    this.#clearCancelAck();
     this._v2TurnActive = false;
     if (this._replayDone !== null) {
       this._replayDone.resolve();

@@ -75,11 +75,48 @@ function mergeAdjacentText(blocks) {
 
 export function isHarnessSnapshot(message) {
   if (!message || typeof message !== "object") return false;
-  const kind = message.source && typeof message.source === "object" ? message.source.kind : undefined;
-  if (kind === "runtime-context" || kind === "system-prompt" || kind === "user-question-reply") return true;
-  if (kind !== undefined) return false;
+  const source = message.source;
+  if (source && typeof source === "object") {
+    const kind = source.kind;
+    if (kind === "user" || kind === "retry" || kind === "agent-message") return false;
+    if (typeof kind === "string" && kind !== "") return true;
+  }
   const t = messageText(message.content).trim();
   return t !== "" && /^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder\s*>$/i.test(t);
+}
+
+function contentSignature(content) {
+  const blocks = blocksFromContent(content);
+  if (blocks.length === 0) return "";
+  return blocks.map((b) => {
+    if (b.type === "text") return `t:${b.text}`;
+    if (b.type === "image") {
+      const id = b.attachment && b.attachment.attachmentId !== undefined && b.attachment.attachmentId !== null
+        ? String(b.attachment.attachmentId)
+        : "";
+      return `i:${id}:${b.offloaded === true ? 1 : 0}`;
+    }
+    return "";
+  }).filter(Boolean).join("\x1f");
+}
+
+export function userTurnKey(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const parts = [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (!m || typeof m !== "object") continue;
+    if (m.role === "system" || m.role === "developer") continue;
+    if (m.role === "assistant" || m.role === "tool") break;
+    if (m.role === "user" && !isHarnessSnapshot(m)) {
+      const sig = contentSignature(m.content);
+      if (sig === "") continue;
+      const id = typeof m.id === "string" && m.id !== "" ? m.id : "";
+      parts.push(id !== "" ? `${i}:${id}` : `${i}::${sig}`);
+    }
+  }
+  if (parts.length === 0) return "";
+  return parts.reverse().join("\x1e");
 }
 
 export function userTurnContent(messages) {
