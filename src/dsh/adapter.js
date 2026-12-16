@@ -234,6 +234,7 @@ export async function* streamTurn(options, deps = {}) {
       cwd,
       model: modelId,
       reasoningEffort: selectedReasoningEffort(options),
+      ...(catalog !== undefined ? { modelCatalog: catalog } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {})
     });
     registry.set(sessionId, turn);

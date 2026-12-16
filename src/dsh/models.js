@@ -434,6 +434,28 @@ export function formatCatalogFailure(err, { name, command } = {}) {
   return redact(trimmed(explained) || `${label} catalog refresh failed`);
 }
 
+export function isUnknownModelError(err) {
+  const text = err && typeof err === "object" && err.message ? String(err.message) : String(err ?? "");
+  return /\bunknown\s+model(?:\s+id)?\b/i.test(text);
+}
+
+export function explainUnknownModelError(err, { label = "ACP", modelId = "", catalog } = {}) {
+  if (!isUnknownModelError(err)) return undefined;
+  const who = trimmed(label) || "ACP";
+  const raw = trimmed(err && typeof err === "object" && err.message ? err.message : String(err ?? ""));
+  const explicit = trimmed(modelId);
+  const fromRaw = (raw.match(/unknown\s+model(?:\s+id)?\s*[:：]\s*([^\s,;]+)/i) || [])[1] || "";
+  const id = explicit || fromRaw;
+  const model = id !== "" ? `「${id}」` : "";
+  const failure = catalog && typeof catalog.failure === "function" ? trimmed(catalog.failure()) : "";
+  const reason = failure !== "" ? `最近一次模型目录刷新失败：${failure}。` : "";
+  return redact(
+    `${who} 无法识别模型${model}（provider 返回 ${raw}）。${reason}`
+    + "通常是模型列表过期或模型已下线，也可能是网络/代理异常导致 provider 拉不到模型配置；"
+    + "请检查网络/代理后刷新模型列表，或切换其他模型重试。"
+  );
+}
+
 export function logCatalogFailure(logger, provider, message) {
   const line = `[dsh-acp-client] ${trimmed(provider) || "acp"} catalog refresh failed: ${trimmed(message) || "catalog refresh failed"}`;
   try { if (logger && typeof logger.warn === "function") { logger.warn(line); return line; } } catch {}

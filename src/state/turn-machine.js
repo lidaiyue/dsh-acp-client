@@ -24,6 +24,7 @@ import {
   elicitationValuesFromAnswers
 } from "../protocol/permission.js";
 import { WorkspaceError, explainAgentError } from "../protocol/runtime.js";
+import { explainUnknownModelError, isUnknownModelError } from "../dsh/models.js";
 import { SessionLoadError } from "../protocol/session-store.js";
 import { ToolCallStore, isToolReady } from "./tool-store.js";
 import { SubagentRouter } from "./subagent-router.js";
@@ -241,7 +242,7 @@ export function errorCodeOf(err) {
 }
 
 export class TurnMachine {
-  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow }) {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow, modelCatalog }) {
     this.host = host;
     this.sessionId = sessionId;
     this.agent = agent;
@@ -338,6 +339,7 @@ export class TurnMachine {
         : undefined
     };
 
+    this.modelCatalog = modelCatalog && typeof modelCatalog === "object" ? modelCatalog : undefined;
     this.promptInput = prompt;
     this.promptCwd = cwd;
     this.promptHooks = {
@@ -1141,6 +1143,9 @@ export class TurnMachine {
       }
     }
     if (err !== undefined && this.endError === undefined) this.endError = err;
+    if (isUnknownModelError(this.endError) && this.modelCatalog && typeof this.modelCatalog.refresh === "function") {
+      try { Promise.resolve(this.modelCatalog.refresh({ force: true })).catch(() => {}); } catch {}
+    }
     this.#clearAllWeakSubagentTimers();
     this.#clearRetryTimer();
     const cancelled = isCancelledError(this.endError, this.turnSignal);
@@ -1657,7 +1662,12 @@ export async function* drainTurnStep(turn, signal, label) {
     return;
   }
   if (turn.endError) {
-    yield finishError(errorMessageOf(turn.endError, turn.host.command, turn.host.loginName || label), errorCodeOf(turn.endError));
+    const modelMessage = explainUnknownModelError(turn.endError, {
+      label,
+      modelId: turn.liveMetrics && turn.liveMetrics.model,
+      catalog: turn.modelCatalog
+    });
+    yield finishError(modelMessage || errorMessageOf(turn.endError, turn.host.command, turn.host.loginName || label), errorCodeOf(turn.endError));
     return;
   }
   const upstream = turn.upstreamNotice || upstreamFailureNotice(turn.tailText);

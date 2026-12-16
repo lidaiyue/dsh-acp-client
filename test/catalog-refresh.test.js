@@ -133,3 +133,60 @@ test("bindPresetModelWatch selects cached model synchronously and updates when f
   ]);
   stop();
 });
+
+test("explainUnknownModelError turns provider Unknown model ID into an actionable network/stale hint", async () => {
+  const { explainUnknownModelError, isUnknownModelError } = await import("../src/dsh/models.js");
+  const err = new Error("-32602: Unknown model ID: gemini-4-neon");
+  assert.equal(isUnknownModelError(err), true);
+  const plain = explainUnknownModelError(err, { label: "Antigravity", modelId: "gemini-4-neon" });
+  assert.match(plain, /Antigravity 无法识别模型「gemini-4-neon」/);
+  assert.match(plain, /Unknown model ID: gemini-4-neon/);
+  assert.match(plain, /网络\/代理/);
+  assert.match(plain, /刷新模型列表.*切换其他模型/);
+  assert.equal(explainUnknownModelError(new Error("boom")), undefined);
+
+  const withFailure = explainUnknownModelError(err, {
+    label: "Antigravity",
+    modelId: "gemini-4-neon",
+    catalog: { failure: () => "Post loadCodeAssist: EOF" }
+  });
+  assert.match(withFailure, /最近一次模型目录刷新失败：Post loadCodeAssist: EOF/);
+});
+
+test("streamTurn surfaces provider Unknown model ID as an actionable hint and refreshes the catalog", async () => {
+  const { tmpdir } = await import("node:os");
+  const { streamTurn } = await import("../src/dsh/adapter.js");
+  const { TurnRegistry } = await import("../src/dsh/tool-executor.js");
+  let refreshes = 0;
+  const catalog = {
+    list: () => [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }],
+    failure: () => "Post loadCodeAssist: EOF",
+    refresh: () => { refreshes += 1; return Promise.resolve(); }
+  };
+  const host = {
+    sessionId: "s-model",
+    command: "agy",
+    loginName: "Antigravity",
+    async prompt() { throw new Error("-32602: Unknown model ID: gemini-4-neon"); }
+  };
+  const agent = { id: "s-model", session: { id: "s-model", header: { cwd: tmpdir(), agentPreset: "agy" } } };
+  const chunks = [];
+  for await (const c of streamTurn(
+    { provider: "agy", sessionId: "s-model", config: { model: "gemini-4-neon" }, messages: [{ role: "user", content: "go" }] },
+    {
+      director: { hostFor: () => host },
+      ctx: { agents: { get: () => agent } },
+      turnRegistry: new TurnRegistry(),
+      catalogs: new Map([["agy", catalog]]),
+      config: { retryBackoffMs: 0 }
+    }
+  )) {
+    chunks.push(c);
+  }
+  const failure = chunks.at(-1).reason.failure;
+  assert.equal(chunks.at(-1).reason.kind, "error");
+  assert.match(failure.message, /无法识别模型「gemini-4-neon」/);
+  assert.match(failure.message, /最近一次模型目录刷新失败：Post loadCodeAssist: EOF/);
+  assert.match(failure.message, /网络\/代理/);
+  assert.equal(refreshes, 1);
+});

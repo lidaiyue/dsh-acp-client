@@ -18,7 +18,7 @@
         id: codebuddy
         name: CodeBuddy
         description: ''
-        order: 5
+        order: 6
         plugins: []
     - id: preset-claude
       name: '@deepseek-ai/dsh-agent-preset'
@@ -26,7 +26,7 @@
         id: claude
         name: Claude
         description: ''
-        order: 6
+        order: 7
         plugins: []
     - id: preset-codex
       name: '@deepseek-ai/dsh-agent-preset'
@@ -34,7 +34,7 @@
         id: codex
         name: Codex
         description: ''
-        order: 7
+        order: 8
         plugins: []
     - id: preset-grok
       name: '@deepseek-ai/dsh-agent-preset'
@@ -42,7 +42,7 @@
         id: grok
         name: Grok
         description: ''
-        order: 8
+        order: 9
         plugins: []
     - id: preset-agy
       name: '@deepseek-ai/dsh-agent-preset'
@@ -50,7 +50,7 @@
         id: agy
         name: Antigravity
         description: ''
-        order: 9
+        order: 10
         plugins: []
     - id: preset-kimi
       name: '@deepseek-ai/dsh-agent-preset'
@@ -58,7 +58,7 @@
         id: kimi
         name: Kimi Code
         description: ''
-        order: 10
+        order: 11
         plugins: []
     - id: preset-glm
       name: '@deepseek-ai/dsh-agent-preset'
@@ -66,7 +66,7 @@
         id: glm
         name: GLM
         description: ''
-        order: 11
+        order: 12
         plugins: []
     - id: preset-minimax
       name: '@deepseek-ai/dsh-agent-preset'
@@ -74,7 +74,7 @@
         id: minimax
         name: MiniMax Code
         description: ''
-        order: 12
+        order: 13
         plugins: []
     - id: preset-qianwen
       name: '@deepseek-ai/dsh-agent-preset'
@@ -82,5 +82,5 @@
         id: qianwen
         name: Qwen Code
         description: ''
-        order: 13
+        order: 14
         plugins: []
