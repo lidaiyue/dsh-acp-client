@@ -51,6 +51,7 @@ import {
   parseModelCatalog,
   parseThoughtLevel
 } from "../dsh/models.js";
+import { parseAvailableCommands } from "../dsh/commands.js";
 import { extractPromptUsage, readRequestUsage, readUsageUpdate, settleUsage } from "../dsh/usage.js";
 import { acpPromptHasContent, asAcpPromptInput, promptPreview } from "../dsh/prompt.js";
 
@@ -63,6 +64,10 @@ const MAX_WRITE_BUFFER = 16 * 1024 * 1024;
 const INIT_TIMEOUT_MS = 20_000;
 const CANCEL_WAIT_MS = 2_000;
 const CANCEL_ACK_GRACE_MS = 2_500;
+const CODEBUDDY_POST_CANCEL_SETTLE_MS = 650;
+const POST_CANCEL_RETRY_WINDOW_MS = 10_000;
+const POST_CANCEL_RETRY_DELAYS_MS = Object.freeze([400, 700, 1000]);
+const ACTIVITY_EVENT_TYPES = new Set(["text", "thought", "tool", "subagent", "plan", "notice", "permission", "elicitation"]);
 
 const TERMINAL_TOOL_STATUS = new Set(["completed", "failed", "cancelled", "rejected"]);
 
@@ -284,6 +289,8 @@ export class AcpSessionRuntime {
     this._inflightPromptId = null;
     this._awaitingCancelAck = null;
     this._cancelAckWake = null;
+    this._lastCancelAt = 0;
+    this._lastCancelAckAt = 0;
     this._v2TurnActive = false;
     this._v2Idle = undefined;
     this._updateHandler = null;
@@ -295,22 +302,55 @@ export class AcpSessionRuntime {
     this.idleQuietMs = Number.isFinite(config.idleQuietMs) ? Math.max(0, Number(config.idleQuietMs)) : 200;
     this.idleToolFallbackMs = Number.isFinite(config.idleToolFallbackMs) ? Math.max(0, Number(config.idleToolFallbackMs)) : 15_000;
     this.cancelAckGraceMs = Number.isFinite(config.cancelAckGraceMs) ? Math.max(0, Number(config.cancelAckGraceMs)) : CANCEL_ACK_GRACE_MS;
+    this.postCancelSettleMs = Number.isFinite(config.postCancelSettleMs)
+      ? Math.max(0, Number(config.postCancelSettleMs))
+      : (this.agentId === "codebuddy" ? CODEBUDDY_POST_CANCEL_SETTLE_MS : 0);
+    this.postCancelRetryDelaysMs = Array.isArray(config.postCancelRetryDelaysMs)
+      ? config.postCancelRetryDelaysMs.filter((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)
+      : POST_CANCEL_RETRY_DELAYS_MS;
     this.permissionTimeoutMs = Number.isFinite(config.permissionTimeoutMs)
       ? Math.max(0, Number(config.permissionTimeoutMs))
       : DEFAULT_PERMISSION_TIMEOUT_MS;
 
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
     this.onContextWindow = typeof hooks.onContextWindow === "function" ? hooks.onContextWindow : undefined;
+    this.onAvailableCommands = typeof hooks.onAvailableCommands === "function" ? hooks.onAvailableCommands : undefined;
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
+    this.availableCommands = null;
+    this._commandsWaiters = [];
   }
 
   #isRootSession(sessionId) {
     return !sessionId || !this.sessionId || sessionId === this.sessionId;
   }
 
-  async openSession(cwd) {
+  #resolveCommandWaiters() {
+    if (this._commandsWaiters.length === 0) return;
+    const list = this._commandsWaiters.splice(0);
+    for (const wake of list) {
+      try { wake(); } catch {}
+    }
+  }
+
+  async openSession(cwd, { waitForCommandsMs = 0 } = {}) {
     const workspace = await assertWorkspace(cwd);
-    return this.#ensureSession(workspace, { resume: false, persist: false });
+    const result = await this.#ensureSession(workspace, { resume: false, persist: false });
+    const grace = Number.isFinite(waitForCommandsMs) ? Math.max(0, Number(waitForCommandsMs)) : 0;
+    if (grace > 0 && this.availableCommands === null && !this.exited) {
+      await new Promise((resolve) => {
+        let timer;
+        const done = () => {
+          if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+          const idx = this._commandsWaiters.indexOf(done);
+          if (idx >= 0) this._commandsWaiters.splice(idx, 1);
+          resolve();
+        };
+        this._commandsWaiters.push(done);
+        timer = setTimeout(done, grace);
+        if (typeof timer.unref === "function") timer.unref();
+      });
+    }
+    return result;
   }
 
   async prompt(input, cwd, hooks = {}) {
@@ -360,7 +400,49 @@ export class AcpSessionRuntime {
       if (effort !== "") await this.setThoughtLevel(effort);
 
       onEvent({ type: "user", sessionId: this.sessionId, text: promptPreview(prompt) });
-      const stopReason = await this.#runTurn(prompt, onEvent, signal);
+      const wasPostCancelPrompt = this._lastCancelAt > 0 && Date.now() - this._lastCancelAt < POST_CANCEL_RETRY_WINDOW_MS;
+      if (this.postCancelSettleMs > 0 && this._lastCancelAt > 0) {
+        const anchor = Math.max(this._lastCancelAt, this._lastCancelAckAt || 0);
+        const remaining = this.postCancelSettleMs - (Date.now() - anchor);
+        if (remaining > 0) await this.#waitInterruptible(remaining, signal);
+      }
+      let stopReason = "end_turn";
+      let cancelRetry = 0;
+      let lastEmittedActivity = false;
+      while (true) {
+        let emittedActivity = false;
+        const wrappedOnEvent = (ev) => {
+          if (ev && ACTIVITY_EVENT_TYPES.has(ev.type)) emittedActivity = true;
+          onEvent(ev);
+        };
+        stopReason = await this.#runTurn(prompt, wrappedOnEvent, signal);
+        lastEmittedActivity = emittedActivity;
+        const stopLower = trimmed(stopReason).toLowerCase();
+        const spuriousCancel = (stopLower === "cancelled" || stopLower === "canceled")
+          && !(signal && signal.aborted)
+          && !emittedActivity
+          && wasPostCancelPrompt
+          && cancelRetry < this.postCancelRetryDelaysMs.length;
+        if (!spuriousCancel) break;
+        const delay = this.postCancelRetryDelaysMs[cancelRetry++];
+        if (delay > 0) await this.#waitInterruptible(delay, signal);
+      }
+      const settledStop = trimmed(stopReason).toLowerCase();
+      if (
+        (settledStop === "cancelled" || settledStop === "canceled")
+        && this.agentId === "codebuddy"
+        && !(signal && signal.aborted)
+        && lastEmittedActivity
+        && wasPostCancelPrompt
+      ) {
+        // CodeBuddy ACP can stamp a stale `stopReason: "cancelled"` on the
+        // follow-up prompt after `session/cancel` even after completing the reply.
+        stopReason = "end_turn";
+      }
+      if (trimmed(stopReason).toLowerCase() !== "cancelled" && trimmed(stopReason).toLowerCase() !== "canceled") {
+        this._lastCancelAt = 0;
+        this._lastCancelAckAt = 0;
+      }
       this.lastError = null;
       this.lastActivityAt = Date.now();
       onEvent({ type: "done", sessionId: this.sessionId, stopReason });
@@ -640,12 +722,43 @@ export class AcpSessionRuntime {
   }
 
   #clearCancelAck() {
+    if (this._awaitingCancelAck !== null && this._lastCancelAt > 0) {
+      this._lastCancelAckAt = Date.now();
+    }
     this._awaitingCancelAck = null;
     if (this._cancelAckWake !== null) {
       const fn = this._cancelAckWake;
       this._cancelAckWake = null;
       try { fn(); } catch {}
     }
+  }
+
+  async #waitInterruptible(ms, signal) {
+    if (ms <= 0) return;
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+    }
+    await new Promise((resolve, reject) => {
+      let timer;
+      let onAbort;
+      const cleanup = () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        if (onAbort && signal) {
+          try { signal.removeEventListener("abort", onAbort); } catch {}
+          onAbort = undefined;
+        }
+      };
+      onAbort = () => {
+        cleanup();
+        reject(Object.assign(new Error("cancelled"), { code: "cancelled" }));
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, ms);
+      if (typeof timer.unref === "function") timer.unref();
+    });
   }
 
   async #ensureSession(workspace, { resume = false, persist = false, signal } = {}) {
@@ -731,6 +844,7 @@ export class AcpSessionRuntime {
           cwd: workspace,
           mcpServers: this.mcpServers
         }, INIT_TIMEOUT_MS);
+        this.cwd = workspace;
         const staged = this.pendingUpdates.take(reqId, saved.acpSessionId);
         for (const p of staged) this.#dispatchSessionUpdate(p, { fromStaging: true });
         if (this.replaying && REPLAY_GRACE_MS > 0) {
@@ -746,12 +860,12 @@ export class AcpSessionRuntime {
         }
         this.replaying = false;
         if (this._replayDone === replayDone) this._replayDone = null;
-        this.cwd = workspace;
         this.usageBaseline = null;
         this.permissionOutcomes.clear();
         const result = isObject(loaded) ? loaded : { sessionId: saved.acpSessionId };
         if (!result.sessionId) result.sessionId = saved.acpSessionId;
         this.sessionResult = result;
+        this.#applyAvailableCommands(result);
         const parsed = parseModelCatalog(result);
         if (parsed.currentId) this.currentModelId = parsed.currentId;
         this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(result));
@@ -790,12 +904,13 @@ export class AcpSessionRuntime {
       throw new Error("agent did not return a sessionId");
     }
     this.sessionId = sessionId;
+    this.cwd = workspace;
     const staged = this.pendingUpdates.take(createReqId, sessionId);
     for (const p of staged) this.#dispatchSessionUpdate(p, { fromStaging: true });
-    this.cwd = workspace;
     this.usageBaseline = null;
     this.permissionOutcomes.clear();
     this.sessionResult = created;
+    this.#applyAvailableCommands(created);
     const parsed = parseModelCatalog(created);
     if (parsed.currentId) this.currentModelId = parsed.currentId;
     this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(created));
@@ -1186,6 +1301,7 @@ export class AcpSessionRuntime {
       const exited = Object.assign(new Error(reason), { code: "exited" });
       this.#rejectPending(exited);
       this.#clearCancelAck();
+      this.#resolveCommandWaiters();
       if (this._v2Idle && !this._v2Idle.settled) this._v2Idle.reject(exited);
       this.sessionId = null;
       this.childSessions.clear();
@@ -1225,7 +1341,10 @@ export class AcpSessionRuntime {
     if (isRoot && this._awaitingCancelAck !== null && (this._awaitingCancelAck === "v2" || this.generation === 2) && update && update.sessionUpdate === "state_update" && update.state === "idle") {
       this.#clearCancelAck();
     }
-    if (isRoot) this.#applyCatalogUpdate(update);
+    if (isRoot) {
+      this.#applyCatalogUpdate(update);
+      this.#applyAvailableCommands(update);
+    }
     try {
       if (typeof this._updateHandler === "function") this._updateHandler(params);
     } finally {
@@ -1459,6 +1578,7 @@ export class AcpSessionRuntime {
       this._inflightPromptId = null;
       this._v2TurnActive = false;
       if (hasActiveTurn && this.sessionId) {
+        this._lastCancelAt = Date.now();
         try {
           this.#notify("session/cancel", { sessionId: this.sessionId });
         } catch {}
@@ -1537,6 +1657,23 @@ export class AcpSessionRuntime {
     }
   }
 
+  #applyAvailableCommands(payload) {
+    const parsed = parseAvailableCommands(payload);
+    if (!parsed) return false;
+    this.availableCommands = parsed.commands;
+    this.#resolveCommandWaiters();
+    if (this.onAvailableCommands) {
+      try {
+        this.onAvailableCommands(parsed.commands, {
+          sessionId: this.dshSessionId,
+          agentId: this.agentId,
+          cwd: this.cwd || ""
+        });
+      } catch {}
+    }
+    return true;
+  }
+
   #applyCatalogUpdate(update) {
     const parsed = catalogFromUpdate(update);
     if (!parsed) return;
@@ -1550,6 +1687,8 @@ export class AcpSessionRuntime {
     this.child = null;
     this.sessionId = null;
     this.sessionResult = null;
+    this.availableCommands = null;
+    this.#resolveCommandWaiters();
     this.childSessions.clear();
     this.terminals.clear();
     this.pendingUpdates.clear();
@@ -1561,6 +1700,8 @@ export class AcpSessionRuntime {
     this.modelSwitchMethod = null;
     this.configOptionSupported = null;
     this._inflightPromptId = null;
+    this._lastCancelAt = 0;
+    this._lastCancelAckAt = 0;
     this.#clearCancelAck();
     this._v2TurnActive = false;
     if (this._replayDone !== null) {

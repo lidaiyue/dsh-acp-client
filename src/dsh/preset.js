@@ -10,6 +10,7 @@ export const OUT_OF_SCOPE_CODE = "session/model-unavailable";
 export const AGENT_PRESET_SETTINGS_NS = "agent-preset-registry";
 const GUARDED = Symbol.for("dsh-acp-client.model-select-guard");
 const PRESET_GUARDED = Symbol.for("dsh-acp-client.preset-default-guard");
+const COMPACTION_GUARDED = Symbol.for("dsh-acp-client.compaction-guard");
 
 function providerMap(config = {}) {
   return Object.fromEntries(listAgents(config).map((a) => [a.id, a.provider]));
@@ -396,5 +397,51 @@ export function guardDefaultPresetResolution(agentPresets, { onFallback, config 
     try { if (origResolve) agentPresets.resolve = origResolve; } catch {}
     try { if (origMount) agentPresets.mount = origMount; } catch {}
     try { delete agentPresets[PRESET_GUARDED]; } catch {}
+  };
+}
+
+
+/**
+ * DSH 0.3 loads an automatic compaction engine for every preset. ACP sessions
+ * own their context inside the ACP agent, and our adapter intentionally refuses
+ * `purpose: "compaction"` requests (it forwards only real user turns). Without
+ * this guard, DSH 0.3 pressure compaction calls the adapter and blocks model
+ * switches with MODEL_SWITCH_COMPACTION_FAILED (and logs a failure every step).
+ * Skip compaction for ACP agents at the engine boundary instead of by lying
+ * about their context window.
+ */
+export function guardAcpCompaction(ctx, config = {}) {
+  const engine = serviceOf(ctx, "compaction");
+  if (!engine || typeof engine !== "object" || engine[COMPACTION_GUARDED]) return () => {};
+  const agentPresets = serviceOf(ctx, "agentPresets");
+  const isAcpAgent = (agent) => {
+    if (!agent || typeof agent !== "object") return false;
+    return isAcpPreset(presetOf(agent, agentPresets), config);
+  };
+  const patches = [];
+  for (const name of ["compactIfNeeded", "compactPressure", "compactNow"]) {
+    let original;
+    try { original = engine[name]; } catch { continue; }
+    if (typeof original !== "function") continue;
+    const hadOwn = Object.prototype.hasOwnProperty.call(engine, name);
+    const wrapped = function (agent, ...rest) {
+      if (isAcpAgent(agent)) return Promise.resolve(null);
+      return original.apply(this, [agent, ...rest]);
+    };
+    try {
+      engine[name] = wrapped;
+      patches.push({ name, original, hadOwn });
+    } catch {}
+  }
+  if (patches.length === 0) return () => {};
+  try { engine[COMPACTION_GUARDED] = true; } catch {}
+  return () => {
+    for (const patch of patches) {
+      try {
+        if (patch.hadOwn) engine[patch.name] = patch.original;
+        else delete engine[patch.name];
+      } catch {}
+    }
+    try { delete engine[COMPACTION_GUARDED]; } catch {}
   };
 }

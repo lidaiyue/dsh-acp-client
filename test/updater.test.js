@@ -14,11 +14,15 @@ import {
   readNpmRegistry
 } from "../src/dsh/updater.js";
 import {
+  MODELS_REFRESH_PATH,
   createLiveStatsRoute,
+  createModelsRefreshRoute,
   createUpdatesApplyRoute,
   createUpdatesCheckRoute,
   createUpdatesRoute
 } from "../src/dsh/routes.js";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -495,4 +499,146 @@ test("HTTP routes enforce loopback trust, JSON validation and wire live-stats & 
   );
   assert.equal(rAll.statusCode, 200);
   assert.deepEqual(applyCalls, ["codebuddy"]);
+});
+
+test("POST /plugins/dsh-acp-client/models/refresh force-refreshes single/all catalogs, emits llm/models-updated, and UI exposes refresh buttons", async () => {
+  const emitted = [];
+  const disposed = [];
+  const refreshOpts = [];
+  const ctx = {
+    emit: (ev, provider) => emitted.push({ ev, provider })
+  };
+  const director = {
+    disposeIdleForAgent: (id) => { disposed.push(id); return { disposed: 1, skippedBusy: 0 }; }
+  };
+  const catalogs = new Map([
+    ["codebuddy", {
+      refresh: async (opts) => {
+        refreshOpts.push({ id: "codebuddy", opts });
+        return { models: [{ id: "m1" }, { id: "m2" }], currentId: "m1", updatedAt: 1234 };
+      },
+      failure: () => undefined
+    }],
+    ["claude", {
+      refresh: async (opts) => {
+        refreshOpts.push({ id: "claude", opts });
+        throw new Error("not logged in");
+      },
+      failure: () => "Claude 未登录"
+    }]
+  ]);
+
+  const route = createModelsRefreshRoute(ctx, { director, catalogs, config: {} });
+
+  // Method & target validation
+  const rGet = makeMockRes();
+  await route(makeMockReq({ method: "GET", headers: { "sec-fetch-site": "same-origin" } }), rGet);
+  assert.equal(rGet.statusCode, 405);
+
+  const rBad = makeMockRes();
+  await route(makeMockReq({ method: "POST", headers: { origin: "http://127.0.0.1:3080" }, chunks: ['{"agentId":"unknown-agent"}'] }), rBad);
+  assert.equal(rBad.statusCode, 400);
+
+  // Single agent force refresh
+  const rOne = makeMockRes();
+  await route(makeMockReq({ method: "POST", headers: { origin: "http://127.0.0.1:3080" }, chunks: ['{"agentId":"codebuddy"}'] }), rOne);
+  assert.equal(rOne.statusCode, 200);
+  const oneBody = rOne.json();
+  assert.equal(oneBody.ok, true);
+  assert.equal(oneBody.results[0].agentId, "codebuddy");
+  assert.equal(oneBody.results[0].modelCount, 2);
+  assert.deepEqual(disposed, ["codebuddy"]);
+  assert.deepEqual(refreshOpts[0], { id: "codebuddy", opts: { force: true } });
+  assert.deepEqual(emitted, [{ ev: "llm/models-updated", provider: "codebuddy" }]);
+
+  // Multi-agent refresh isolates per-agent failure
+  const rMulti = makeMockRes();
+  await route(makeMockReq({ method: "POST", headers: { origin: "http://127.0.0.1:3080" }, chunks: ['{"agentIds":["codebuddy","claude"]}'] }), rMulti);
+  assert.equal(rMulti.statusCode, 200);
+  const multiBody = rMulti.json();
+  assert.equal(multiBody.ok, true);
+  assert.equal(multiBody.results.find((r) => r.agentId === "codebuddy").ok, true);
+  assert.equal(multiBody.results.find((r) => r.agentId === "claude").ok, false);
+  assert.equal(multiBody.results.find((r) => r.agentId === "claude").error, "Claude 未登录");
+
+  // Verify web client AcpUpdatesPanel renders header + per-agent refresh buttons and posts to MODELS_REFRESH_PATH
+  const fetchCalls = [];
+  let loaded = null;
+  let capturedPanel = null;
+  const fakeReact = {
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() })
+  };
+  const sandbox = {
+    window: { __ModuleLoader__: { load(spec) { loaded = spec.factory((id) => (id === "react" ? fakeReact : null)); } } },
+    console, Date, Map, Set, WeakMap, Proxy, Reflect, Promise, URL, encodeURIComponent, decodeURIComponent, setTimeout, clearTimeout,
+    fetch: async (url, init) => {
+      fetchCalls.push({ url: String(url), method: init && init.method, body: init && init.body });
+      if (String(url).includes("/updates")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            checkedAt: 1000,
+            availableCount: 0,
+            items: [
+              { id: "dsh-acp-client", kind: "plugin", agentId: null, name: "dsh-acp-client", installed: true, status: "up-to-date" },
+              { id: "codebuddy", kind: "agent", agentId: "codebuddy", name: "CodeBuddy", installed: true, status: "up-to-date" },
+              { id: "claude", kind: "companion", agentId: "claude", name: "Claude Code CLI", installed: true, status: "up-to-date" }
+            ]
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ ok: true, results: [{ agentId: "codebuddy", ok: true, modelCount: 5, message: "CodeBuddy 模型已刷新（5 个模型）" }] }) };
+    }
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/client.js", import.meta.url), "utf8"), sandbox);
+  assert.equal(loaded.MODELS_REFRESH_PATH, MODELS_REFRESH_PATH);
+  loaded.apply({
+    inject(deps, cb) {
+      if (deps.includes("slots")) {
+        cb({
+          slots: {
+            inject(_slot, fn) { return fn(); },
+            register(meta, Comp) {
+              if (meta.name === "settings.section" && meta.id === "acp-updates") capturedPanel = Comp;
+              return () => {};
+            }
+          }
+        });
+      }
+    }
+  });
+  assert.ok(capturedPanel, "AcpUpdatesPanel must be registered");
+  // Trigger initial report load through panel helper by calling fetch directly via header button
+  const collectButtons = (node, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (node.type === "button") out.push(node);
+    for (const c of node.children || []) collectButtons(c, out);
+    return out;
+  };
+  // First render triggers check button, click "检查更新" to hydrate updateState.items
+  const tree1 = capturedPanel({});
+  const buttons1 = collectButtons(tree1);
+  const checkBtn = buttons1.find((b) => b.children.includes("检查更新"));
+  assert.ok(checkBtn);
+  checkBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Second render now has plugin + agent + companion rows
+  const tree2 = capturedPanel({});
+  const buttons2 = collectButtons(tree2);
+  const refreshButtons = buttons2.filter((b) => b.children.includes("刷新模型"));
+  // 1 in header + 1 on CodeBuddy agent row (0 on plugin, 0 on companion)
+  assert.equal(refreshButtons.length, 2, "must render header refresh button plus one per installed agent row (not plugin or companion)");
+
+  // Click per-agent refresh button and confirm POST to MODELS_REFRESH_PATH
+  refreshButtons[1].props.onClick();
+  await new Promise((r) => setTimeout(r, 10));
+  const modelReq = fetchCalls.find((c) => c.url === MODELS_REFRESH_PATH);
+  assert.ok(modelReq, "clicking refresh models button must call MODELS_REFRESH_PATH");
+  assert.equal(modelReq.method, "POST");
+  assert.deepEqual(JSON.parse(modelReq.body), { agentId: "codebuddy" });
 });

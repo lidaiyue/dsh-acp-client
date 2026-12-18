@@ -7,6 +7,7 @@ import { agentByPreset, BUILTIN_AGENTS, resolveLaunch } from "../src/dsh/agents.
 import { buildUpdateTargets } from "../src/dsh/updater.js";
 import {
   AGENT_PRESET_SETTINGS_NS,
+  guardAcpCompaction,
   guardDefaultPresetResolution,
   pickFallbackPreset,
   reconcileDefaultPreset
@@ -310,4 +311,36 @@ test("disabling the entire dsh-acp-client plugin still cleans up stale ACP selec
   for (const dispose of effects) dispose();
   await new Promise((r) => setTimeout(r, 220));
   assert.equal(agentPresets.defaultId, "standard");
+});
+
+
+test("DSH 0.3 compaction guard skips ACP agents while preserving standard compaction", async () => {
+  const calls = [];
+  class FakeCompaction {
+    async compactIfNeeded(agent) { calls.push(["if-needed", agent.id]); return { shadowedSeqs: [1] }; }
+    async compactPressure(agent) { calls.push(["pressure", agent.id]); return { shadowedSeqs: [2] }; }
+    async compactNow(agent) { calls.push(["now", agent.id]); return { shadowedSeqs: [3] }; }
+  }
+  const engine = new FakeCompaction();
+  const agentPresets = {
+    composedPreset(ctx) { return ctx.preset; },
+    presetForSession() { return null; }
+  };
+  const ctx = { compaction: engine, agentPresets };
+  const dispose = guardAcpCompaction(ctx, {});
+  const acpAgent = { id: "acp-1", session: { header: { agentPreset: "codebuddy" } }, ctx: { preset: "codebuddy" } };
+  const standardAgent = { id: "std-1", session: { header: { agentPreset: "standard" } }, ctx: { preset: "standard" } };
+
+  assert.equal(await engine.compactIfNeeded(acpAgent, "pressure", new AbortController().signal), null);
+  assert.equal(await engine.compactPressure(acpAgent, {}, new AbortController().signal, true), null);
+  assert.equal(await engine.compactNow(acpAgent, new AbortController().signal), null);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await engine.compactIfNeeded(standardAgent, "pressure", new AbortController().signal), { shadowedSeqs: [1] });
+  assert.deepEqual(await engine.compactPressure(standardAgent, {}, new AbortController().signal, true), { shadowedSeqs: [2] });
+  assert.deepEqual(await engine.compactNow(standardAgent, new AbortController().signal), { shadowedSeqs: [3] });
+  assert.deepEqual(calls, [["if-needed", "std-1"], ["pressure", "std-1"], ["now", "std-1"]]);
+
+  dispose();
+  assert.deepEqual(await engine.compactIfNeeded(acpAgent), { shadowedSeqs: [1] });
+  assert.deepEqual(calls.at(-1), ["if-needed", "acp-1"]);
 });

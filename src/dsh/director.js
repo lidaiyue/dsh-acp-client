@@ -5,6 +5,7 @@
 import { AcpSessionRuntime } from "../protocol/runtime.js";
 import { SubagentRouter } from "../state/subagent-router.js";
 import { CODEBUDDY_ID, processKey, resolveLaunch, sessionPrefix } from "./agents.js";
+import { DEFAULT_COMMANDS_GRACE_MS } from "./commands.js";
 import { refreshCwd } from "./models.js";
 import { isObject, trimmed } from "../util.js";
 
@@ -19,6 +20,7 @@ export class AcpDirector {
     this.routers = new Map();
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
     this.onContextWindow = typeof hooks.onContextWindow === "function" ? hooks.onContextWindow : undefined;
+    this.onAvailableCommands = typeof hooks.onAvailableCommands === "function" ? hooks.onAvailableCommands : undefined;
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
     this.reportedContextWindow = undefined;
     this.contextWindows = new Map();
@@ -40,6 +42,7 @@ export class AcpDirector {
       this.launchHooks = hooks;
       if (typeof hooks.onCatalog === "function") this.onCatalog = hooks.onCatalog;
       if (typeof hooks.onContextWindow === "function") this.onContextWindow = hooks.onContextWindow;
+      if (typeof hooks.onAvailableCommands === "function") this.onAvailableCommands = hooks.onAvailableCommands;
     }
     const rawTtl = this.launchHooks.idleTtlMs !== undefined ? this.launchHooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
@@ -115,6 +118,15 @@ export class AcpDirector {
       host = new AcpSessionRuntime(this.launchOf(id), {
         onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
         onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
+        onAvailableCommands: (commands, info) => {
+          if (this.onAvailableCommands) {
+            this.onAvailableCommands(commands, {
+              sessionId: (info && info.sessionId) || (sessionId === undefined || sessionId === null ? "" : String(sessionId)),
+              agentId: id,
+              cwd: (info && info.cwd) || host.cwd || ""
+            });
+          }
+        },
         onTermination: (err) => {
           const router = this.routers.get(key);
           if (router) {
@@ -143,16 +155,75 @@ export class AcpDirector {
     return null;
   }
 
-  async fetchCatalog(cwd, agentId) {
+  liveCommands(sessionId, agentId, cwd = "") {
     const id = trimmed(agentId) || CODEBUDDY_ID;
-    const existing = this.liveSessionResult(id);
-    if (existing !== null) return existing;
+    const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId).trim();
+    if (sid !== "") {
+      const exact = this.hosts.get(processKey(sid, id));
+      if (exact && exact.child !== null && !exact.exited && Array.isArray(exact.availableCommands)) {
+        return exact.availableCommands;
+      }
+    }
+    const targetCwd = trimmed(cwd).replace(/[\\/]+$/, "");
+    for (const host of this.hosts.values()) {
+      if (!host || host.agentId !== id || host.child === null || host.exited || !Array.isArray(host.availableCommands)) continue;
+      if (targetCwd === "" || trimmed(host.cwd).replace(/[\\/]+$/, "") === targetCwd) {
+        return host.availableCommands;
+      }
+    }
+    return null;
+  }
+
+  async fetchCommands(cwd, agentId, { graceMs = DEFAULT_COMMANDS_GRACE_MS } = {}) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const workspace = refreshCwd(cwd);
+    const live = this.liveCommands("", id, workspace);
+    if (live !== null) return live;
     const host = new AcpSessionRuntime(this.launchOf(id), {
       onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
-      onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId)
+      onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
+      onAvailableCommands: (commands, info) => {
+        if (this.onAvailableCommands) {
+          this.onAvailableCommands(commands, {
+            sessionId: "",
+            agentId: id,
+            cwd: (info && info.cwd) || workspace
+          });
+        }
+      },
+      agentId: id
     });
     try {
-      return await host.openSession(refreshCwd(cwd));
+      await host.openSession(workspace, { waitForCommandsMs: graceMs });
+      return Array.isArray(host.availableCommands) ? host.availableCommands : [];
+    } finally {
+      try { host.dispose(); } catch {}
+    }
+  }
+
+  async fetchCatalog(cwd, agentId, { fresh = false } = {}) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    if (!fresh) {
+      const existing = this.liveSessionResult(id);
+      if (existing !== null) return existing;
+    }
+    const workspace = refreshCwd(cwd);
+    const host = new AcpSessionRuntime(this.launchOf(id), {
+      onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
+      onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
+      onAvailableCommands: (commands, info) => {
+        if (this.onAvailableCommands) {
+          this.onAvailableCommands(commands, {
+            sessionId: "",
+            agentId: id,
+            cwd: (info && info.cwd) || workspace
+          });
+        }
+      },
+      agentId: id
+    });
+    try {
+      return await host.openSession(workspace);
     } finally {
       try { host.dispose(); } catch {}
     }

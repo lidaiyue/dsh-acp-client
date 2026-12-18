@@ -258,3 +258,184 @@ test("SubagentMirror writes explanatory fallback note when upstream emits zero c
   assert.match(assistantMsgs[0].data.message.content[0].text, /主对话/);
   await handle.close();
 });
+
+test("SubagentMirror supports DSH 0.3 sessionData.create + sessions.prepare/enter/announce/flush and V4 tool lifecycle", async () => {
+  const order = [];
+  const parentEvents = [];
+  const parentSession = {
+    id: "root-dsh-03",
+    header: { cwd: "/tmp/ws", delegationDepth: 0 },
+    append(type, data) {
+      order.push(`parent:${type}`);
+      parentEvents.push({ type, data });
+      return { seq: parentEvents.length - 1 };
+    }
+  };
+
+  let dataFlushes = 0;
+  let dataClosed = false;
+  let detached = false;
+  let storeFlushes = 0;
+  let announced = false;
+  const liveMap = new Map();
+  const childEvents = [];
+
+  const sessionData = {
+    async create(id, meta) {
+      order.push(`sessionData.create:${id}`);
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        header: { version: 4, id, createdAt: 1700000000000, isSeeded: false, ...meta },
+        async flush() {
+          dataFlushes += 1;
+          order.push("data.flush");
+        },
+        async close() {
+          dataClosed = true;
+          order.push("data.close");
+        }
+      };
+    }
+  };
+
+  const sessions = {
+    prepare(data, opts) {
+      assert.equal(opts.mode, "create");
+      order.push("sessions.prepare");
+      return {
+        id: data.header.id,
+        header: data.header,
+        append(type, payload, surfaceOpts) {
+          assert.equal(announced, true, "cannot append before sessions.announce completes");
+          const ev = { seq: childEvents.length, type, data: payload, ...(surfaceOpts ? { surfaceOpts } : {}) };
+          childEvents.push(ev);
+          order.push(`child:${type}`);
+          return ev;
+        }
+      };
+    },
+    enter(session) {
+      order.push("sessions.enter");
+      liveMap.set(session.id, session);
+      return () => {
+        detached = true;
+        liveMap.delete(session.id);
+        order.push("detach");
+      };
+    },
+    announce(session) {
+      order.push("sessions.announce");
+      announced = true;
+      assert.equal(liveMap.get(session.id), session);
+    },
+    async flush(session) {
+      assert.equal(liveMap.get(session.id), session);
+      storeFlushes += 1;
+      order.push("sessions.flush");
+      return true;
+    },
+    get(id) {
+      return liveMap.get(id);
+    }
+  };
+
+  const warnings = [];
+  const handle = startMirroredSubagent({
+    sessions,
+    sessionData,
+    logger: { warn: (m) => warnings.push(m) },
+    parentSession,
+    cwd: "/tmp/ws",
+    name: "agent-1",
+    label: "Inspect repo",
+    prompt: "Check package.json"
+  });
+
+  assert.ok(handle);
+  assert.ok(handle.childId, "childId must be available synchronously before async init finishes");
+
+  // Buffer activity while sessionData.create is still pending
+  handle.appendThought("Reading file");
+  handle.recordTool(
+    { id: "tc-1", name: "read", arguments: '{"file_path":"/tmp/ws/package.json"}' },
+    { content: [{ type: "text", text: '{"name":"demo"}' }], isError: false },
+    true
+  );
+  // Also start a tool call that never settles before endTurn (must be auto-closed for V4 validity)
+  handle.recordTool({ id: "tc-open", name: "bash", arguments: '{"command":"sleep 10"}' }, undefined, false);
+  handle.appendAssistantChunk("Done inspecting");
+  handle.endTurn({ text: "Done inspecting" });
+
+  await handle.flush();
+
+  assert.equal(warnings.length, 0);
+  assert.equal(dataFlushes, 1, "data.flush() must run once before enter() and never again after");
+  assert.equal(storeFlushes, 1, "handle.flush() must call sessions.flush()");
+  assert.equal(detached, false, "handle.flush() must keep child live in store");
+  assert.equal(dataClosed, false, "handle.flush() must keep write handle open");
+  assert.equal(liveMap.get(handle.childId), handle.session);
+
+  // Verify exact DSH 0.3 initialization ordering
+  const idxCreate = order.indexOf(`sessionData.create:${handle.childId}`);
+  const idxPrepare = order.indexOf("sessions.prepare");
+  const idxDataFlush = order.indexOf("data.flush");
+  const idxEnter = order.indexOf("sessions.enter");
+  const idxAnnounce = order.indexOf("sessions.announce");
+  const idxDesc = order.indexOf("child:subagent/descriptor");
+  const idxCat = order.indexOf("parent:subagent/catalog");
+  const idxTurnStart = order.indexOf("child:turn/start");
+  assert.ok(idxCreate < idxPrepare && idxPrepare < idxDataFlush && idxDataFlush < idxEnter && idxEnter < idxAnnounce);
+  assert.ok(idxAnnounce < idxDesc && idxDesc < idxCat && idxCat < idxTurnStart);
+
+  // Verify V4 tool lifecycle: every tool/call is preceded by assistant/message tool-call block and resolved before step/end
+  const toolCalls = childEvents.filter((e) => e.type === "tool/call");
+  const toolResults = childEvents.filter((e) => e.type === "tool/result");
+  const advertisedIds = childEvents
+    .filter((e) => e.type === "assistant/message")
+    .flatMap((e) => (e.data.message.content || []).filter((b) => b.type === "tool-call").map((b) => b.id));
+  assert.deepEqual(advertisedIds, ["tc-1", "tc-open"]);
+  assert.equal(toolCalls.length, 2);
+  assert.equal(toolResults.length, 2);
+  assert.deepEqual(toolResults[0].surfaceOpts.sourceEventSeqs, [toolCalls[0].seq]);
+  assert.deepEqual(toolResults[1].surfaceOpts.sourceEventSeqs, [toolCalls[1].seq]);
+  assert.equal(toolResults[1].data.message.isError, true);
+
+  // Verify parent catalog fact
+  assert.equal(parentEvents.length, 1);
+  assert.equal(parentEvents[0].type, "subagent/catalog");
+  assert.equal(parentEvents[0].data.childId, handle.childId);
+  assert.equal(parentEvents[0].data.version, 1);
+  assert.equal(parentEvents[0].data.mode, "one-shot");
+
+  // Close must flush, detach from store, and close data handle
+  await handle.close();
+  assert.equal(detached, true);
+  assert.equal(dataClosed, true);
+  assert.ok(storeFlushes >= 2);
+});
+
+test("SubagentMirror cleans up data handle and logs warning if DSH 0.3 prepare throws", async () => {
+  let closed = false;
+  const warnings = [];
+  const handle = startMirroredSubagent({
+    sessions: {
+      prepare() { throw new Error("boom prepare"); },
+      enter() { return () => {}; },
+      announce() {}
+    },
+    sessionData: {
+      async create(id, meta) {
+        return { header: { id, ...meta }, async flush() {}, async close() { closed = true; } };
+      }
+    },
+    logger: { warn: (m) => warnings.push(m) },
+    name: "agent-1",
+    label: "Fail test",
+    prompt: "Run"
+  });
+  assert.ok(handle);
+  await handle.flush();
+  assert.equal(closed, true, "must release data handle on prepare error");
+  assert.ok(warnings.some((w) => /boom prepare/.test(w)));
+  await handle.close();
+});

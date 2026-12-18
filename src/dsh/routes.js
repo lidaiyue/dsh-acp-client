@@ -2,10 +2,13 @@
  * Loopback-fenced HTTP route exposing configured ACP agent metadata to the web client.
  */
 
-import { isObject, redact, trimmed } from "../util.js";
-import { listAgents } from "./agents.js";
+import { isObject, redact, serviceOf, trimmed } from "../util.js";
+import { agentById, listAgents } from "./agents.js";
+import { presetOf, workspaceOf } from "./preset.js";
 
 export const AGENTS_PATH = "/plugins/dsh-acp-client/agents";
+export const COMMANDS_PATH = "/plugins/dsh-acp-client/commands";
+export const MODELS_REFRESH_PATH = "/plugins/dsh-acp-client/models/refresh";
 export const LIVE_STATS_PATH = "/plugins/dsh-acp-client/live-stats";
 export const UPDATES_PATH = "/plugins/dsh-acp-client/updates";
 export const UPDATES_CHECK_PATH = "/plugins/dsh-acp-client/updates/check";
@@ -186,6 +189,122 @@ export function createLiveStatsRoute(ctx, turnRegistry) {
   };
 }
 
+export function createCommandsRoute(ctx, { director, commandStore, config = {} } = {}) {
+  return async function handleCommandsRoute(req, res) {
+    if (req.method !== "GET") {
+      json(res, 405, { ok: false, reason: "method" });
+      return;
+    }
+    if (!checkTrust(req, res, ctx)) return;
+    try {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      const sessionId = trimmed(url.searchParams.get("sessionId"));
+      const queryAgentId = trimmed(url.searchParams.get("agentId"));
+      const queryCwd = trimmed(url.searchParams.get("cwd"));
+      const refreshParam = trimmed(url.searchParams.get("refresh"));
+      const forceParam = trimmed(url.searchParams.get("force"));
+      const waitRefresh = refreshParam === "1" || refreshParam === "true" || forceParam === "1" || forceParam === "true";
+      const forceRefresh = forceParam === "1" || forceParam === "true";
+
+      let liveAgent;
+      if (sessionId !== "") {
+        const agentsSvc = serviceOf(ctx, "agents");
+        if (agentsSvc && typeof agentsSvc.get === "function") {
+          try { liveAgent = agentsSvc.get(sessionId); } catch {}
+        }
+      }
+      const livePreset = liveAgent ? trimmed(presetOf(liveAgent, serviceOf(ctx, "agentPresets"))) : "";
+      const liveCwd = liveAgent ? workspaceOf(liveAgent) : "";
+
+      const resolvedId = (queryAgentId !== "" && agentById(queryAgentId, config))
+        ? queryAgentId
+        : livePreset;
+      const agentDef = agentById(resolvedId, config);
+      if (!agentDef) {
+        json(res, 200, { ok: true, agentId: "", agentName: "", commands: [], source: "none", updatedAt: 0 });
+        return;
+      }
+
+      const cwd = liveCwd || queryCwd;
+
+      if (!forceRefresh && director && typeof director.liveCommands === "function") {
+        const live = director.liveCommands(sessionId, agentDef.id, cwd);
+        if (Array.isArray(live)) {
+          if (commandStore && typeof commandStore.record === "function") {
+            commandStore.record({ sessionId, agentId: agentDef.id, cwd, commands: live });
+          }
+          json(res, 200, {
+            ok: true,
+            agentId: agentDef.id,
+            agentName: agentDef.name,
+            commands: live,
+            source: "live",
+            updatedAt: Date.now()
+          });
+          return;
+        }
+      }
+
+      if (!commandStore || typeof commandStore.get !== "function") {
+        json(res, 200, { ok: true, agentId: agentDef.id, agentName: agentDef.name, commands: [], source: "none", updatedAt: 0 });
+        return;
+      }
+
+      const cached = commandStore.get({ sessionId, agentId: agentDef.id, cwd });
+      if (!forceRefresh && cached.commands !== null && !cached.stale) {
+        json(res, 200, {
+          ok: true,
+          agentId: agentDef.id,
+          agentName: agentDef.name,
+          commands: cached.commands,
+          source: cached.source,
+          updatedAt: cached.updatedAt
+        });
+        return;
+      }
+
+      if (!waitRefresh && cached.commands !== null) {
+        if (typeof commandStore.scheduleRefresh === "function") {
+          commandStore.scheduleRefresh({ agentId: agentDef.id, cwd });
+        }
+        json(res, 200, {
+          ok: true,
+          agentId: agentDef.id,
+          agentName: agentDef.name,
+          commands: cached.commands,
+          source: cached.source,
+          updatedAt: cached.updatedAt
+        });
+        return;
+      }
+
+      if (typeof commandStore.refresh === "function") {
+        const refreshed = await commandStore.refresh({ agentId: agentDef.id, cwd, force: forceRefresh });
+        json(res, 200, {
+          ok: true,
+          agentId: agentDef.id,
+          agentName: agentDef.name,
+          commands: Array.isArray(refreshed && refreshed.commands) ? refreshed.commands : [],
+          source: (refreshed && refreshed.source) || "none",
+          updatedAt: (refreshed && refreshed.updatedAt) || 0
+        });
+        return;
+      }
+
+      json(res, 200, {
+        ok: true,
+        agentId: agentDef.id,
+        agentName: agentDef.name,
+        commands: cached.commands || [],
+        source: cached.source,
+        updatedAt: cached.updatedAt
+      });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  };
+}
+
 export function createUpdatesRoute(ctx, updater) {
   return async function handleUpdatesRoute(req, res) {
     if (req.method !== "GET") {
@@ -262,6 +381,112 @@ export function createUpdatesApplyRoute(ctx, updater) {
       }
       const result = await updater.applyUpdate(targetId);
       json(res, 200, { ok: result.ok, results: [result], report: result.report });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  };
+}
+
+export function createModelsRefreshRoute(ctx, { director, catalogs, config = {} } = {}) {
+  const catalogFor = (agentId) => {
+    if (!catalogs) return undefined;
+    return typeof catalogs.get === "function" ? catalogs.get(agentId) : catalogs[agentId];
+  };
+
+  const refreshOne = async (agent) => {
+    const catalog = catalogFor(agent.id);
+    if (!catalog || typeof catalog.refresh !== "function") {
+      return {
+        agentId: agent.id,
+        name: agent.name,
+        ok: false,
+        modelCount: 0,
+        error: `${agent.name} 模型目录未初始化`,
+        message: `${agent.name} 模型目录未初始化`
+      };
+    }
+    try {
+      if (director && typeof director.disposeIdleForAgent === "function") {
+        director.disposeIdleForAgent(agent.id);
+      }
+    } catch {}
+    try {
+      const snap = await catalog.refresh({ force: true });
+      const models = Array.isArray(snap && snap.models) ? snap.models : [];
+      try {
+        if (ctx && typeof ctx.emit === "function") ctx.emit("llm/models-updated", agent.provider);
+      } catch {}
+      return {
+        agentId: agent.id,
+        name: agent.name,
+        ok: true,
+        modelCount: models.length,
+        currentModelId: trimmed(snap && snap.currentId) || "",
+        updatedAt: Number.isFinite(snap && snap.updatedAt) ? snap.updatedAt : Date.now(),
+        message: `${agent.name} 模型已刷新（${models.length} 个模型）`
+      };
+    } catch (err) {
+      const detail = (typeof catalog.failure === "function" && trimmed(catalog.failure()))
+        || redact(err && err.message ? err.message : String(err));
+      return {
+        agentId: agent.id,
+        name: agent.name,
+        ok: false,
+        modelCount: 0,
+        error: detail,
+        message: detail
+      };
+    }
+  };
+
+  return async function handleModelsRefreshRoute(req, res) {
+    if (req.method !== "POST") {
+      json(res, 405, { ok: false, reason: "method" });
+      return;
+    }
+    if (!checkTrust(req, res, ctx)) return;
+    try {
+      const body = await readJsonBody(req);
+      let targets = [];
+      if (body.all === true) {
+        targets = listAgents(config);
+      } else if (Array.isArray(body.agentIds)) {
+        if (body.agentIds.length === 0) {
+          json(res, 400, { ok: false, reason: "missing-target", error: "agentIds must not be empty" });
+          return;
+        }
+        const seen = new Set();
+        for (const raw of body.agentIds) {
+          const id = trimmed(raw);
+          if (id === "" || seen.has(id)) continue;
+          const def = agentById(id, config);
+          if (!def) {
+            json(res, 400, { ok: false, reason: "invalid_target", error: `Unknown ACP agent: ${id}` });
+            return;
+          }
+          seen.add(id);
+          targets.push(def);
+        }
+      } else {
+        const agentId = trimmed(body.agentId);
+        if (agentId === "") {
+          json(res, 400, { ok: false, reason: "missing-target", error: "agentId, agentIds, or all:true is required" });
+          return;
+        }
+        const def = agentById(agentId, config);
+        if (!def) {
+          json(res, 400, { ok: false, reason: "invalid_target", error: `Unknown ACP agent: ${agentId}` });
+          return;
+        }
+        targets = [def];
+      }
+
+      const results = await Promise.all(targets.map(refreshOne));
+      const anyOk = results.some((r) => r.ok === true);
+      json(res, 200, {
+        ok: targets.length === 1 ? Boolean(results[0] && results[0].ok) : anyOk,
+        results
+      });
     } catch (err) {
       sendRouteError(res, err);
     }

@@ -9,11 +9,13 @@
 import { AcpDirector } from "./dsh/director.js";
 import { AcpLlmAdapter } from "./dsh/adapter.js";
 import { BUILTIN_AGENTS, listAgents } from "./dsh/agents.js";
+import { AcpCommandStore, createCommandCacheStore } from "./dsh/commands.js";
 import { ModelCatalog, createCatalogCacheStore, formatCatalogFailure, logCatalogFailure, refreshCwd } from "./dsh/models.js";
 import {
   AGENT_PRESET_SETTINGS_NS,
   bindPresetModelWatch,
   filterSessionCatalog,
+  guardAcpCompaction,
   guardAgentModelSelect,
   guardDefaultPresetResolution,
   isAcpPreset,
@@ -25,12 +27,16 @@ import {
 } from "./dsh/preset.js";
 import {
   AGENTS_PATH,
+  COMMANDS_PATH,
   LIVE_STATS_PATH,
+  MODELS_REFRESH_PATH,
   UPDATES_APPLY_PATH,
   UPDATES_CHECK_PATH,
   UPDATES_PATH,
   createAgentsRoute,
+  createCommandsRoute,
   createLiveStatsRoute,
+  createModelsRefreshRoute,
   createUpdatesApplyRoute,
   createUpdatesCheckRoute,
   createUpdatesRoute
@@ -45,6 +51,7 @@ import {
   markRootRegistryAgent
 } from "./dsh/tool-executor.js";
 import { createSessionStore } from "./protocol/session-store.js";
+import { isHarnessSnapshot } from "./dsh/prompt.js";
 import { serviceOf, trimmed } from "./util.js";
 
 export const name = "dsh-acp-client";
@@ -92,17 +99,28 @@ function acquireRuntime(ctx, config) {
       if (turn && typeof turn === "object") turn.ctx = ctx;
     }
     if (!runtime.boundAgents) runtime.boundAgents = new WeakSet();
+    if (!runtime.commandStore) {
+      runtime.commandStore = new AcpCommandStore({
+        cache: createCommandCacheStore(),
+        loader: (cwd, agentId, opts) => runtime.director.fetchCommands(cwd, agentId, opts)
+      });
+    }
     runtime.owners += 1;
     return { host, runtime };
   }
   if (runtime) {
     if (runtime.detachTimer != null) { clearTimeout(runtime.detachTimer); runtime.detachTimer = null; }
     if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
+    try { runtime.commandStore?.dispose(); } catch {}
     try { runtime.turnRegistry?.clear(); } catch {}
     try { runtime.director?.dispose(); } catch {}
   }
   const director = new AcpDirector(config, { sessionStore: createSessionStore() });
   const turnRegistry = new TurnRegistry();
+  const commandStore = new AcpCommandStore({
+    cache: createCommandCacheStore(),
+    loader: (cwd, agentId, opts) => director.fetchCommands(cwd, agentId, opts)
+  });
   const updater = new AcpUpdater({ config, director });
   const boundAgents = new WeakSet();
   const onExit = () => { try { director.dispose(); } catch {} };
@@ -111,6 +129,7 @@ function acquireRuntime(ctx, config) {
     builtinKey: BUILTIN_RUNTIME_KEY,
     director,
     turnRegistry,
+    commandStore,
     updater,
     boundAgents,
     owners: 1,
@@ -130,6 +149,7 @@ function releaseRuntime(host, runtime, graceMs = RELOAD_GRACE_MS) {
     if (runtime.owners > 0) return;
     if (host && host[RUNTIME_KEY] === runtime) { try { delete host[RUNTIME_KEY]; } catch {} }
     if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
+    try { runtime.commandStore?.dispose(); } catch {}
     try { runtime.turnRegistry.clear(); } catch {}
     try { runtime.director.dispose(); } catch {}
   };
@@ -227,8 +247,22 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
         } catch {}
         try {
           eventCtx.on("session/event", (session, event) => {
-            if (session === agent.session && event && event.type === "turn/end") {
+            if (session !== agent.session || !event) return;
+            if (event.type === "turn/end") {
               void cleanupAcpTurn(agent, turnRegistry, { force: true });
+              return;
+            }
+            if (
+              event.type === "agent/inbox/spliced"
+              && event.data
+              && event.data.target === "next-step"
+              && Array.isArray(event.data.inserted)
+              && event.data.inserted.some((m) => m && m.role === "user" && !isHarnessSnapshot(m))
+            ) {
+              const active = turnRegistry.get(agent.id);
+              if (active && typeof active.requestSteerPreempt === "function") {
+                active.requestSteerPreempt();
+              }
             }
           });
         } catch {}
@@ -265,7 +299,7 @@ function publishModelScope(ctx, catalogs, config) {
 
 export function apply(ctx, config = {}) {
   const { host: runtimeHost, runtime } = acquireRuntime(ctx, config);
-  const { director, turnRegistry, updater, boundAgents } = runtime;
+  const { director, turnRegistry, commandStore, updater, boundAgents } = runtime;
   const catalogCache = createCatalogCacheStore();
   const catalogs = new Map();
   if (updater) {
@@ -281,7 +315,7 @@ export function apply(ctx, config = {}) {
       cwd: refreshCwd(),
       cache: catalogCache,
       cacheKey: agent.id,
-      loader: (cwd) => director.fetchCatalog(cwd, agent.id),
+      loader: (cwd, opts) => director.fetchCatalog(cwd, agent.id, { fresh: Boolean(opts && opts.force) }),
       formatError: (err) => formatCatalogFailure(err, {
         name: agent.name,
         command: (Array.isArray(agent.pathBinaries) && agent.pathBinaries[0]) || agent.name
@@ -301,6 +335,16 @@ export function apply(ctx, config = {}) {
     const cat = catalogs.get(agentId);
     if (cat && trimmed(modelId) !== "") cat.noteContextWindow(modelId, size);
   };
+  director.onAvailableCommands = (commands, info = {}) => {
+    if (commandStore && typeof commandStore.record === "function") {
+      commandStore.record({
+        sessionId: info.sessionId || "",
+        agentId: info.agentId || "",
+        cwd: info.cwd || "",
+        commands
+      });
+    }
+  };
 
   const selections = new Map();
 
@@ -309,6 +353,10 @@ export function apply(ctx, config = {}) {
     try { void catalogCache.flush(); } catch {}
     releaseRuntime(runtimeHost, runtime, reloadGraceMs);
   }, "dsh-acp-client: dispose runtime");
+
+  ctx.inject(["compaction"], (child) => {
+    child.effect(() => guardAcpCompaction(child, config), "dsh-acp-client: compaction guard");
+  });
 
   ctx.inject(["llm"], (child) => {
     child.effect(() => {
@@ -326,6 +374,16 @@ export function apply(ctx, config = {}) {
           kind: "exact",
           path: AGENTS_PATH,
           handler: createAgentsRoute(ctx, config)
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: COMMANDS_PATH,
+          handler: createCommandsRoute(ctx, { director, commandStore, config })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: MODELS_REFRESH_PATH,
+          handler: createModelsRefreshRoute(ctx, { director, catalogs, config })
         }),
         webCtx.webServer.register({
           kind: "exact",
@@ -468,6 +526,7 @@ export function apply(ctx, config = {}) {
           if (typeof stop === "function") { try { stop(); } catch {} }
           selections.delete(id);
           turnRegistry.release(id);
+          commandStore.releaseSession(id);
           director.release(id);
         }
       });

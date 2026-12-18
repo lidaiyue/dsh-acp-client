@@ -783,3 +783,37 @@ test("BackgroundJobs avoids retaining completed foreground tool outputs and boun
     assert.equal(meta.output, "", "completed foreground tools must not retain output buffers");
   }
 });
+
+
+test("ensureAcpJobController attaches immediately when jobs is already on the agent ctx", () => {
+  let attached = 0;
+  const agent = {
+    id: "dsh-immediate",
+    ctx: {
+      jobs: { attachController: (name) => { attached += 1; assert.equal(name, "dsh-acp-client"); return () => {}; } }
+    }
+  };
+  assert.equal(ensureAcpJobController(agent), true);
+  assert.equal(attached, 1);
+  // Idempotent per agent.
+  assert.equal(ensureAcpJobController(agent), false);
+  assert.equal(attached, 1);
+});
+
+test("ensureAcpJobController falls back to inject when jobs is not immediately readable", () => {
+  let attached = 0;
+  let injected = 0;
+  const agent = {
+    id: "dsh-deferred",
+    ctx: {
+      inject(deps, cb) {
+        injected += 1;
+        assert.deepEqual(deps, ["jobs"]);
+        cb({ jobs: { attachController: () => { attached += 1; return () => {}; } } });
+      }
+    }
+  };
+  assert.equal(ensureAcpJobController(agent), true);
+  assert.equal(injected, 1);
+  assert.equal(attached, 1);
+});

@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isObject, tailOutput, textOf, trimmed } from "../util.js";
+import { parseAvailableCommands } from "../dsh/commands.js";
 import { readUsageUpdate } from "../dsh/usage.js";
 
 const require = createRequire(import.meta.url);
@@ -447,6 +448,11 @@ export function eventFromParsed(viewed) {
       sessionUpdate: kind,
       raw: update
     };
+  }
+  if (kind === "available_commands_update") {
+    // Prefer viewed.raw because ACP v2's vecSkipError drops v1 AvailableCommand items lacking a `type` discriminator.
+    const parsed = parseAvailableCommands(viewed.raw) ?? parseAvailableCommands(update);
+    return parsed === null ? null : { type: "available_commands", commands: parsed.commands };
   }
   if (kind === "replay_complete") {
     return { type: "replay_complete" };

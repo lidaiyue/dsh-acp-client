@@ -55,6 +55,7 @@ import {
   CONTINUATION_RETRY_PROMPT,
   MAX_NOTICE_CHARS,
   NO_WORKSPACE_MESSAGE,
+  isHarnessSnapshot,
   isRetryableUpstreamNotice,
   startsWithNoticeStart,
   upstreamFailureFromError,
@@ -79,6 +80,17 @@ const PREFILL_TTFT_ESTIMATE_MS = 1_500;
 export const CODEBUDDY_STEP1_USAGE_GRACE_MS = 300;
 export const FULL_ACCESS_PRESET = "danger-full-access";
 
+function usageSignature(usage) {
+  if (!usage || typeof usage !== "object") return "";
+  const keys = ["inputTokens", "outputTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"];
+  const parts = [];
+  for (const k of keys) {
+    const v = usage[k];
+    if (typeof v === "number" && Number.isFinite(v)) parts.push(`${k}:${v}`);
+  }
+  return parts.length > 0 ? parts.join(",") : "";
+}
+
 export function failureOf(message, code = "PROVIDER") {
   return { message: String(message), code: String(code) };
 }
@@ -93,6 +105,11 @@ export function finishError(message, code = "PROVIDER") {
 }
 export function finishAborted(message = "cancelled", code = "ABORTED") {
   return { type: "finish", reason: { kind: "aborted", failure: failureOf(message, code) } };
+}
+
+export function hasPendingHumanSteer(agent) {
+  const list = agent && agent.inbox && Array.isArray(agent.inbox.nextStep) ? agent.inbox.nextStep : [];
+  return list.some((m) => m && typeof m === "object" && m.role === "user" && !isHarnessSnapshot(m));
 }
 
 function isFullAccessSession(ctx, agent) {
@@ -308,12 +325,14 @@ export class TurnMachine {
     this.upstreamNotice = undefined;
 
     this.settled = false;
+    this.steerPreempted = false;
     this.endError = undefined;
     this.usage = undefined;
     this.usageSingleRequest = false;
     this.context = undefined;
     this.stepUsages = [];
     this.stepUsagesEmitted = 0;
+    this.recentStepUsageSignatures = [];
     this.unbilledDecodeMs = 0;
     this.turnPromptSentAt = undefined;
     this.seedAttempted = false;
@@ -374,12 +393,16 @@ export class TurnMachine {
     const agent = this.agent;
     const agentCtx = agent && agent.ctx;
     const sessions = serviceOf(this.ctx, "sessions") || serviceOf(agentCtx, "sessions");
+    const sessionData = serviceOf(this.ctx, "sessionData") || serviceOf(agentCtx, "sessionData");
     const sessionPersistence = serviceOf(this.ctx, "sessionPersistence") || serviceOf(agentCtx, "sessionPersistence");
+    const logger = serviceOf(this.ctx, "logger") || serviceOf(agentCtx, "logger");
     const parentSession = agent && agent.session;
     const resolvedCwd = trimmed(cwd) || (parentSession && parentSession.header && parentSession.header.cwd) || this.promptCwd || "";
     return startMirroredSubagent({
       sessions,
+      sessionData,
       sessionPersistence,
+      logger,
       parentSession,
       parentAgent: agent,
       cwd: resolvedCwd,
@@ -425,6 +448,7 @@ export class TurnMachine {
   #enqueueItem(item) {
     this.streamQueue.push(item);
     this.#bump();
+    this.#wakeStepUsage();
   }
 
   #noteTailText(text) {
@@ -750,8 +774,15 @@ export class TurnMachine {
     }
     if (event.type === "step_usage") {
       if (event.usage) {
-        this.stepUsages.push(event.usage);
-        this.#wakeStepUsage();
+        const sig = usageSignature(event.usage);
+        const duplicate = sig !== "" && (
+          this.recentStepUsageSignatures.includes(sig)
+          || this.stepUsages.some((sample) => usageSignature(sample) === sig)
+        );
+        if (!duplicate) {
+          this.stepUsages.push(event.usage);
+          this.#wakeStepUsage();
+        }
       }
       return;
     }
@@ -1174,6 +1205,7 @@ export class TurnMachine {
   async waitForStepUsage(timeoutMs) {
     if (
       this.stepUsages.length > 0
+      || this.streamQueue.length > 0
       || this.settled
       || this.turnSignal.aborted
       || (this.signal && this.signal.aborted)
@@ -1273,6 +1305,13 @@ export class TurnMachine {
     };
   }
 
+  requestSteerPreempt() {
+    if (this.settled || this.steerPreempted || (this.signal && this.signal.aborted)) return false;
+    this.steerPreempted = true;
+    this.abort("superseded");
+    return true;
+  }
+
   abort(reason = "cancelled") {
     this.#clearRetryTimer();
     if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
@@ -1347,9 +1386,16 @@ export class TurnMachine {
 function* emitStepUsage(turn, state) {
   if (!turn.stepUsages || turn.stepUsages.length === 0) return false;
   const count = turn.stepUsages.length;
-  let usage = count === 1
-    ? turn.stepUsages.shift()
-    : combineUsage(turn.stepUsages.splice(0, count));
+  const rawSamples = turn.stepUsages.splice(0, count);
+  for (const sample of rawSamples) {
+    const sig = usageSignature(sample);
+    if (sig === "" || !Array.isArray(turn.recentStepUsageSignatures)) continue;
+    if (!turn.recentStepUsageSignatures.includes(sig)) {
+      turn.recentStepUsageSignatures.push(sig);
+      while (turn.recentStepUsageSignatures.length > 16) turn.recentStepUsageSignatures.shift();
+    }
+  }
+  let usage = rawSamples.length === 1 ? rawSamples[0] : combineUsage(rawSamples);
   if (!usage) return false;
   const rawDecodeMs = stepDecodeWindowMs(state);
   const estDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
@@ -1502,8 +1548,8 @@ function* emitPlainText(state, text, turn) {
 
 async function* flushHandoffUsage(turn, state) {
   if (
-    turn.stepUsagesEmitted === 0
-    && (!turn.stepUsages || turn.stepUsages.length === 0)
+    (!turn.stepUsages || turn.stepUsages.length === 0)
+    && (!turn.streamQueue || turn.streamQueue.length === 0)
     && !turn.usageEmitted
     && turn.stepUsageGraceMs > 0
     && !turn.settled
@@ -1511,6 +1557,10 @@ async function* flushHandoffUsage(turn, state) {
   ) {
     await turn.waitForStepUsage(turn.stepUsageGraceMs);
   }
+  // Sibling tool/text frames that arrived while waiting for the debounced usage
+  // belong to the same provider response; let drainTurnStep continue with them
+  // instead of finalizing this step prematurely.
+  if (turn.streamQueue && turn.streamQueue.length > 0) return;
   yield* emitHandoffUsage(turn, state);
   if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
 }
@@ -1530,7 +1580,10 @@ export async function* drainTurnStep(turn, signal, label) {
   let emittedTodoWrite = false;
 
   while (true) {
-    if ((signal && signal.aborted) || (turn.settled && isCancelledError(turn.endError, signal))) break;
+    if (!(signal && signal.aborted) && !turn.steerPreempted && hasPendingHumanSteer(turn.agent)) {
+      if (typeof turn.requestSteerPreempt === "function") turn.requestSteerPreempt();
+    }
+    if ((signal && signal.aborted) || turn.steerPreempted || (turn.settled && isCancelledError(turn.endError, signal))) break;
 
     if (turn.streamQueue.length === 0) {
       if (state.openTools.size > 0 && !turn.settled) {
@@ -1544,6 +1597,7 @@ export async function* drainTurnStep(turn, signal, label) {
         if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
         if (turn.streamQueue.length > 0) continue;
         yield* flushHandoffUsage(turn, state);
+        if (turn.streamQueue.length > 0) continue;
         yield finishToolCalls();
         return;
       }
@@ -1635,6 +1689,33 @@ export async function* drainTurnStep(turn, signal, label) {
         yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
       }
     }
+  }
+
+  if (turn.steerPreempted && !(signal && signal.aborted)) {
+    if (state.openTools.size > 0) {
+      for (const open of state.openTools.values()) {
+        yield { type: "tool-call-delta", index: open.index, id: open.id, argumentsDelta: "{}" };
+        yield { type: "block-end", index: open.index, block: { type: "tool-call", id: open.id, name: open.name, arguments: "{}" } };
+      }
+      state.openTools.clear();
+      emittedTools += 1;
+    }
+    yield* closeBlock(state, "all", turn);
+    if (emittedTools > 0) {
+      yield* flushHandoffUsage(turn, state);
+      yield finishToolCalls();
+      return;
+    }
+    await turn.cleanup();
+    if (!turn.usageEmitted) {
+      const stepEmitted = yield* emitStepUsage(turn, state);
+      if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
+        yield* emitStaleContextSeed(turn);
+      }
+    }
+    if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
+    yield finishStop();
+    return;
   }
 
   await turn.cleanup();

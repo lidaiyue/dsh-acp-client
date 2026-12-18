@@ -186,7 +186,7 @@ test("camel and snake cache aliases fold the same way", () => {
   }), expected);
 });
 
-test("codebuddy and codex samples stay disjoint and combineUsage keeps latest request", () => {
+test("codebuddy and codex samples stay disjoint and combineUsage sums all queued requests", () => {
   const codebuddy = { inputTokens: 221, outputTokens: 380, totalTokens: 26073, cacheReadTokens: 25472 };
   assert.deepEqual(readAcpUsage(codebuddy), codebuddy);
   const codebuddyOpen = readRequestUsage({
@@ -216,7 +216,12 @@ test("codebuddy and codex samples stay disjoint and combineUsage keeps latest re
 
   const req1 = { inputTokens: 500, outputTokens: 140, totalTokens: 25640, cacheReadTokens: 25000 };
   const req2 = { inputTokens: 311, outputTokens: 32, totalTokens: 26071, cacheReadTokens: 25728 };
-  assert.deepEqual(combineUsage([req1, req2]), req2);
+  assert.deepEqual(combineUsage([req1, req2]), {
+    inputTokens: 811,
+    outputTokens: 172,
+    totalTokens: 51711,
+    cacheReadTokens: 50728
+  });
 });
 
 test("antigravity single-step usage passes through, multi-step rollup fits context occupancy", () => {
@@ -508,5 +513,102 @@ test("runtime tracks Grok live _meta.totalTokens and emits single-request prompt
   } finally {
     host.dispose();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("queued per-step usage samples are emitted combined instead of dropping earlier ones", async () => {
+  const opened = openTurn();
+  try {
+    const first = { inputTokens: 100, outputTokens: 10, totalTokens: 110 };
+    const second = { inputTokens: 200, outputTokens: 20, totalTokens: 220 };
+    opened.turn.onEvent({ type: "step_usage", usage: first });
+    opened.turn.onEvent({ type: "step_usage", usage: second });
+    opened.turn.onEvent(toolEvent("c-combine"));
+    const chunks = await collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
+    assert.deepEqual(usagesOf(chunks), [{
+      inputTokens: 300,
+      outputTokens: 30,
+      totalTokens: 330
+    }]);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("duplicate step_usage updates are ignored instead of being attributed to a later step", async () => {
+  const opened = openTurn();
+  try {
+    const first = { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 };
+    opened.turn.onEvent({ type: "step_usage", usage: first });
+    opened.turn.onEvent({ type: "step_usage", usage: first });
+    opened.turn.onEvent(toolEvent("c-dup-1"));
+    const step1 = await collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
+    assert.deepEqual(usagesOf(step1), [first]);
+
+    opened.turn.onEvent({ type: "step_usage", usage: first });
+    const second = { inputTokens: 1500, outputTokens: 50, totalTokens: 1550 };
+    opened.turn.onEvent({ type: "step_usage", usage: second });
+    opened.turn.onEvent(toolEvent("c-dup-2"));
+    const step2 = await collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
+    assert.deepEqual(usagesOf(step2), [second]);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("usage grace applies to every tool step, not only the first step", async () => {
+  let resolvePrompt;
+  const host = {
+    agentId: "codebuddy",
+    sessionId: "acp-root",
+    prompt: () => new Promise((resolve) => { resolvePrompt = resolve; })
+  };
+  const turn = new TurnMachine({
+    host,
+    sessionId: "cb-grace-later",
+    agent: { id: "cb-grace-later", ctx: {}, session: { id: "cb-grace-later", header: { cwd: "/tmp" } } },
+    ctx: {},
+    label: "CodeBuddy",
+    prompt: "go",
+    cwd: "/tmp",
+    stepUsageGraceMs: 180
+  });
+  try {
+    const step1Usage = { inputTokens: 100, outputTokens: 10, totalTokens: 110 };
+    turn.onEvent({ type: "step_usage", usage: step1Usage });
+    turn.onEvent({ type: "tool", toolCallId: "g-1", name: "read", status: "completed", rawInput: { file_path: "/tmp/a" } });
+    const step1 = await collect(drainTurnStep(turn, undefined, "CodeBuddy"));
+    assert.deepEqual(usagesOf(step1), [step1Usage]);
+
+    turn.onEvent({ type: "tool", toolCallId: "g-2", name: "read", status: "completed", rawInput: { file_path: "/tmp/b" } });
+    const pending = collect(drainTurnStep(turn, undefined, "CodeBuddy"));
+    setTimeout(() => {
+      turn.onEvent({ type: "step_usage", usage: { inputTokens: 200, outputTokens: 20, totalTokens: 220 } });
+    }, 50);
+    const step2 = await pending;
+    assert.deepEqual(usagesOf(step2), [{ inputTokens: 200, outputTokens: 20, totalTokens: 220 }]);
+  } finally {
+    try { resolvePrompt({ stopReason: "end_turn" }); } catch {}
+    turn.abort("cancelled");
+    await turn.cleanup();
+  }
+});
+
+test("sibling tool frames arriving during usage grace stay in the same DSH step", async () => {
+  const opened = openTurn();
+  try {
+    opened.turn.stepUsageGraceMs = 180;
+    opened.turn.onEvent({ type: "tool", toolCallId: "sib-1", name: "edit", status: "completed", rawInput: { file_path: "/tmp/a" } });
+    const pending = collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
+    setTimeout(() => {
+      opened.turn.onEvent({ type: "tool", toolCallId: "sib-2", name: "edit", status: "completed", rawInput: { file_path: "/tmp/b" } });
+    }, 80);
+    const chunks = await pending;
+    const toolBlocks = chunks.filter((c) => c.type === "block-end" && c.block && c.block.type === "tool-call").map((c) => c.block.id);
+    assert.deepEqual(toolBlocks.sort(), ["sib-1", "sib-2"]);
+    assert.equal(chunks.filter((c) => c.type === "finish" && c.reason.kind === "tool-calls").length, 1);
+  } finally {
+    await opened.close();
   }
 });

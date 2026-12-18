@@ -647,15 +647,15 @@ export class ModelCatalog {
     if (this.disposed) return this.snapshot();
     if (this.refreshing) return this.refreshing;
     if (!force && !this.stale()) return this.snapshot();
-    this.refreshing = this.#refreshOnce().finally(() => { this.refreshing = null; });
+    this.refreshing = this.#refreshOnce(force).finally(() => { this.refreshing = null; });
     return this.refreshing;
   }
 
-  async #refreshOnce() {
+  async #refreshOnce(force = false) {
     this.lastAttemptAt = Date.now();
     if (!this.loader) return this.snapshot();
     try {
-      const result = await this.loader(this.cwd);
+      const result = await this.loader(this.cwd, { force: Boolean(force) });
       if (this.disposed) return this.snapshot();
       this.apply(parseModelCatalog(result));
       if (this.models.length === 0) {

@@ -427,6 +427,12 @@ test("web client registers composer live stats, settings updates & header badge 
   });
   assert.deepEqual({ ...mod.shouldShowLiveStats("default", null, null) }, { showSpeed: false, showContext: false });
 
+  assert.equal(mod.langFromCtx({ locale: { getSnapshot: () => ({ active: "en" }) } }), "en");
+  assert.equal(mod.langFromCtx({ locale: { getSnapshot: () => ({ active: "en-US" }) } }), "en");
+  assert.equal(mod.langFromCtx({ locale: { getSnapshot: () => ({ active: "zh" }) } }), "zh");
+  assert.equal(mod.langFromCtx({ locale: { getSnapshot: () => ({ id: "en" }) } }), "en");
+  assert.equal(mod.langFromCtx({}), "zh");
+
   const registered = [];
   const effects = [];
   const slots = {
@@ -535,7 +541,7 @@ test("Cordis plugin apply() mounts llm, webServer, and agents cleanly without to
   };
   apply(ctx, { reloadGraceMs: 0 });
   assert.ok(provided.acpModelScope);
-  assert.deepEqual(injected.sort(), ["agentPresets", "agents", "llm", "webServer"]);
+  assert.deepEqual(injected.sort(), ["agentPresets", "agents", "compaction", "llm", "webServer"]);
   assert.ok(!injected.includes("subagents"), "must not register fake startActivation provider");
   for (const dispose of effects) dispose();
 });

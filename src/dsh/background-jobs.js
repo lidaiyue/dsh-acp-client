@@ -46,15 +46,20 @@ export function ensureAcpJobController(agent) {
   const agentCtx = agent.ctx;
   if (!agentCtx || typeof agentCtx !== "object") return false;
   BOUND_JOB_CONTROLLERS.add(agent);
+  let attached = false;
   const attach = (jobs) => {
-    if (jobs && typeof jobs.attachController === "function") {
-      try { jobs.attachController("dsh-acp-client"); } catch {}
-    }
+    if (attached || !jobs || typeof jobs.attachController !== "function") return;
+    try {
+      jobs.attachController("dsh-acp-client");
+      attached = true;
+    } catch {}
   };
-  if (typeof agentCtx.inject === "function") {
+  // DSH 0.3 resolves the serving controller through the caller's scope. Attach
+  // synchronously when the service is already injected, and keep the inject
+  // fallback for a late-activating jobs service or an older Context facade.
+  attach(serviceOf(agentCtx, "jobs"));
+  if (!attached && typeof agentCtx.inject === "function") {
     try { agentCtx.inject(["jobs"], (scoped) => attach(scoped && scoped.jobs)); } catch {}
-  } else {
-    attach(serviceOf(agentCtx, "jobs"));
   }
   return true;
 }

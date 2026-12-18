@@ -20,6 +20,8 @@ window.__ModuleLoader__.load({
 
     const PLUGIN = "dsh-acp-client";
     const AGENTS_PATH = "/plugins/dsh-acp-client/agents";
+    const COMMANDS_PATH = "/plugins/dsh-acp-client/commands";
+    const MODELS_REFRESH_PATH = "/plugins/dsh-acp-client/models/refresh";
     const LIVE_STATS_PATH = "/plugins/dsh-acp-client/live-stats";
     const UPDATES_PATH = "/plugins/dsh-acp-client/updates";
     const UPDATES_CHECK_PATH = "/plugins/dsh-acp-client/updates/check";
@@ -27,6 +29,8 @@ window.__ModuleLoader__.load({
 
     const LIVE_POLL_MS = 600;
     const PASSIVE_CHECK_DELAY_MS = 3000;
+    const COMMAND_CLIENT_CACHE_TTL_MS = 15000;
+    const COMMAND_FALLBACK_RETRY_MS = 3000;
 
     const DEFAULT_ACP_PROVIDERS = {
       codebuddy: "codebuddy",
@@ -40,7 +44,20 @@ window.__ModuleLoader__.load({
       qianwen: "qianwen"
     };
 
+    const DEFAULT_ACP_AGENT_NAMES = {
+      codebuddy: "CodeBuddy",
+      claude: "Claude",
+      codex: "Codex",
+      grok: "Grok",
+      agy: "Antigravity",
+      kimi: "Kimi Code",
+      glm: "GLM",
+      minimax: "MiniMax Code",
+      qianwen: "Qwen Code"
+    };
+
     let acpProviders = Object.assign({}, DEFAULT_ACP_PROVIDERS);
+    let acpAgentNames = Object.assign({}, DEFAULT_ACP_AGENT_NAMES);
     const agentListListeners = new Set();
 
     const COPY = {
@@ -73,7 +90,15 @@ window.__ModuleLoader__.load({
         liveContextEst: "ACP 实时上下文占用（{used} / {size}）",
         pluginGroup: "插件本体",
         agentsGroup: "ACP Agent 与 CLI",
-        close: "关闭"
+        close: "关闭",
+        acpCommandsAllSection: "{name} 指令与技能",
+        acpCommandsSection: "{name} 指令",
+        acpSkillsSection: "{name} 技能",
+        refreshAllModels: "刷新模型",
+        refreshRowModels: "刷新模型",
+        refreshingModels: "刷新中…",
+        refreshModelsSummary: "已刷新 {ok}/{total} 个 Agent 的模型列表",
+        refreshModelsFailed: "刷新模型失败"
       },
       en: {
         updatesNav: "ACP Updates",
@@ -104,7 +129,15 @@ window.__ModuleLoader__.load({
         liveContextEst: "Live ACP context usage ({used} / {size})",
         pluginGroup: "Plugin",
         agentsGroup: "ACP Agents & CLIs",
-        close: "Close"
+        close: "Close",
+        acpCommandsAllSection: "{name} Commands & Skills",
+        acpCommandsSection: "{name} Commands",
+        acpSkillsSection: "{name} Skills",
+        refreshAllModels: "Refresh Models",
+        refreshRowModels: "Refresh Models",
+        refreshingModels: "Refreshing…",
+        refreshModelsSummary: "Refreshed models for {ok}/{total} agents",
+        refreshModelsFailed: "Failed to refresh models"
       }
     };
 
@@ -135,9 +168,11 @@ window.__ModuleLoader__.load({
       try {
         const loc = serviceOf(ctx, "locale");
         const snap = loc && typeof loc.getSnapshot === "function" ? loc.getSnapshot() : undefined;
-        const id = snap && (snap.id || snap.locale || snap.language);
-        if (typeof id === "string" && id.indexOf("en") === 0) return "en";
-        if (typeof id === "string" && id.indexOf("zh") === 0) return "zh";
+        // DSH 0.3 LocaleSnapshot names the active language `active`; older builds used id/locale/language.
+        const id = snap && (snap.active || snap.id || snap.locale || snap.language);
+        const value = typeof id === "string" ? id.toLowerCase() : "";
+        if (value === "en" || value.startsWith("en-") || value.startsWith("en_")) return "en";
+        if (value === "zh" || value.startsWith("zh-") || value.startsWith("zh_")) return "zh";
       } catch {}
       return "zh";
     }
@@ -213,6 +248,7 @@ window.__ModuleLoader__.load({
       ".dsh-acp-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
       ".dsh-acp-row:last-child { border-bottom: none; }",
       ".dsh-acp-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }",
+      ".dsh-acp-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }",
       ".dsh-acp-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }",
       ".dsh-acp-row-name { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }",
       ".dsh-acp-tag {",
@@ -255,6 +291,9 @@ window.__ModuleLoader__.load({
       items: [],
       updatingIds: new Set(),
       resultsById: {},
+      refreshingModelIds: new Set(),
+      modelResultsByAgentId: {},
+      modelRefreshSummary: "",
       lastMessage: "",
       requiresRestart: false,
       error: ""
@@ -360,6 +399,60 @@ window.__ModuleLoader__.load({
       }
     }
 
+    async function refreshAgentModels(agentIdOrAll) {
+      if (typeof fetch !== "function") return null;
+      const isAll = agentIdOrAll === true;
+      const agentIds = isAll
+        ? Array.from(new Set(
+            updateState.items
+              .filter((i) => i && i.kind === "agent" && typeof i.agentId === "string" && i.agentId !== "" && i.installed !== false)
+              .map((i) => i.agentId)
+          ))
+        : [String(agentIdOrAll || "").trim()].filter(Boolean);
+      const pendingKeys = agentIds.length > 0 ? agentIds : (isAll ? ["__all__"] : []);
+      if (pendingKeys.length === 0) return null;
+
+      for (const id of pendingKeys) updateState.refreshingModelIds.add(id);
+      updateState.error = "";
+      if (isAll) updateState.modelRefreshSummary = "";
+      notifyUpdates();
+
+      try {
+        const body = isAll
+          ? (agentIds.length > 0 ? { agentIds } : { all: true })
+          : { agentId: agentIds[0] };
+        const res = await fetch(MODELS_REFRESH_PATH, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(body),
+          cache: "no-store"
+        });
+        const data = res ? await res.json().catch(() => null) : null;
+        if (!res || !data) throw new Error(tr("refreshModelsFailed"));
+        if (Array.isArray(data.results)) {
+          let okCount = 0;
+          for (const r of data.results) {
+            if (r && typeof r.agentId === "string" && r.agentId !== "") {
+              updateState.modelResultsByAgentId[r.agentId] = r;
+              if (r.ok === true) okCount += 1;
+            }
+          }
+          if (isAll && data.results.length > 0) {
+            updateState.modelRefreshSummary = tr("refreshModelsSummary", { ok: okCount, total: data.results.length });
+          }
+        } else if (data.error) {
+          updateState.error = data.error;
+        }
+        return data;
+      } catch (err) {
+        updateState.error = err && err.message ? err.message : tr("refreshModelsFailed");
+        return null;
+      } finally {
+        for (const id of pendingKeys) updateState.refreshingModelIds.delete(id);
+        notifyUpdates();
+      }
+    }
+
     function useUpdatesStore() {
       const [, bump] = React.useState(0);
       React.useEffect(() => {
@@ -426,16 +519,22 @@ window.__ModuleLoader__.load({
         .then((payload) => {
           if (!payload || payload.ok !== true || !Array.isArray(payload.agents) || payload.agents.length === 0) return;
           const next = {};
+          const nextNames = Object.assign({}, DEFAULT_ACP_AGENT_NAMES);
           for (let i = 0; i < payload.agents.length; i++) {
             const item = payload.agents[i];
             if (item && typeof item.id === "string" && item.id.trim() !== "") {
-              next[item.id.trim()] = typeof item.provider === "string" && item.provider.trim() !== ""
+              const id = item.id.trim();
+              next[id] = typeof item.provider === "string" && item.provider.trim() !== ""
                 ? item.provider.trim()
-                : item.id.trim();
+                : id;
+              if (typeof item.name === "string" && item.name.trim() !== "") {
+                nextNames[id] = item.name.trim();
+              }
             }
           }
           if (Object.keys(next).length === 0) return;
           acpProviders = next;
+          acpAgentNames = nextNames;
           for (const listener of agentListListeners) {
             try { listener(); } catch {}
           }
@@ -491,6 +590,327 @@ window.__ModuleLoader__.load({
         if (face && typeof face.subscribe === "function") return face.subscribe(() => listener());
       } catch {}
       return () => {};
+    }
+
+    function cwdOfSession(sessions, sessionId) {
+      try {
+        const snap = sessions && sessions.list && typeof sessions.list.getSnapshot === "function"
+          ? sessions.list.getSnapshot()
+          : undefined;
+        const entry = snap && snap.byId ? snap.byId[sessionId] : undefined;
+        if (entry && typeof entry.cwd === "string" && entry.cwd.trim() !== "") return entry.cwd.trim();
+      } catch {}
+      try {
+        const binding = sessions && typeof sessions.binding === "function" ? sessions.binding(sessionId) : undefined;
+        const face = binding && binding.session && binding.session.projections && typeof binding.session.projections.faceOf === "function"
+          ? binding.session.projections.faceOf("workingDirectory")
+          : undefined;
+        const val = face && typeof face.getSnapshot === "function" ? face.getSnapshot() : undefined;
+        if (typeof val === "string" && val.trim() !== "") return val.trim();
+      } catch {}
+      return "";
+    }
+
+    function isSubagentSession(sessions, sessionId) {
+      try {
+        return Boolean(sessions && typeof sessions.subagentAddress === "function" && sessions.subagentAddress(sessionId) !== undefined);
+      } catch {
+        return false;
+      }
+    }
+
+    function scoreCommandNameMatch(name, query) {
+      const target = String(name || "").toLowerCase();
+      const q = String(query || "").trim().toLowerCase();
+      if (q === "") return 0;
+      if (target === q) return 0;
+      if (target.startsWith(q)) return 1;
+      const segs = target.split(/[-_:./]+/);
+      for (let i = 1; i < segs.length; i++) {
+        if (segs[i].startsWith(q)) return 2;
+      }
+      if (target.indexOf(q) >= 0) return 3;
+      let qi = 0;
+      for (let i = 0; i < target.length && qi < q.length; i++) {
+        if (target[i] === q[qi]) qi += 1;
+      }
+      return qi === q.length ? 4 : -1;
+    }
+
+    function filterAcpCommands(commands, query, position) {
+      const list = Array.isArray(commands) ? commands : [];
+      const pos = position === "inline" ? "inline" : "leading";
+      const visible = [];
+      for (let i = 0; i < list.length; i++) {
+        const cmd = list[i];
+        if (!cmd || typeof cmd.name !== "string" || cmd.name.trim() === "") continue;
+        const hasHint = Boolean(cmd.input && typeof cmd.input.hint === "string" && cmd.input.hint.trim() !== "");
+        if (pos === "inline" && hasHint && cmd.kind !== "skill") continue;
+        visible.push(cmd);
+      }
+      const q = typeof query === "string" ? query.trim() : "";
+      if (q === "") return visible;
+      const ranked = [];
+      for (let i = 0; i < visible.length; i++) {
+        const score = scoreCommandNameMatch(visible[i].name, q);
+        if (score >= 0) ranked.push({ cmd: visible[i], score, idx: i });
+      }
+      ranked.sort((a, b) => (a.score - b.score) || (a.idx - b.idx));
+      return ranked.map((r) => r.cmd);
+    }
+
+    function formatAcpCommandCandidates(commands, agentName, query, position) {
+      const filtered = filterAcpCommands(commands, query, position);
+      if (filtered.length === 0) return [];
+      const labelName = (typeof agentName === "string" && agentName.trim() !== "") ? agentName.trim() : "ACP";
+      const hasSkill = filtered.some((c) => c.kind === "skill");
+      const hasCommand = filtered.some((c) => c.kind !== "skill");
+      const q = typeof query === "string" ? query.trim() : "";
+      const splitSections = hasSkill && hasCommand && q === "";
+      const ordered = splitSections
+        ? filtered.filter((c) => c.kind !== "skill").concat(filtered.filter((c) => c.kind === "skill"))
+        : filtered;
+
+      const allTitle = tr("acpCommandsAllSection", { name: labelName });
+      const cmdTitle = tr("acpCommandsSection", { name: labelName });
+      const skillTitle = tr("acpSkillsSection", { name: labelName });
+
+      return ordered.map((cmd) => {
+        const hint = cmd.input && typeof cmd.input.hint === "string" ? cmd.input.hint.trim() : "";
+        const desc = typeof cmd.description === "string" && cmd.description.trim() !== ""
+          ? cmd.description.trim()
+          : hint;
+        const section = splitSections
+          ? (cmd.kind === "skill" ? skillTitle : cmdTitle)
+          : (hasSkill && !hasCommand ? skillTitle : allTitle);
+        const row = { name: cmd.name, section };
+        if (desc !== "") row.description = desc;
+        return row;
+      });
+    }
+
+    function sameNameList(a, b) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
+    function bindAcpSlashCommands(ctx) {
+      const inputTriggers = serviceOf(ctx, "inputTriggers");
+      const sessions = serviceOf(ctx, "sessions");
+      if (!inputTriggers || typeof inputTriggers.registerSource !== "function" || !sessions) return undefined;
+
+      const entries = new Map(); // sessionId -> { preset, cwd, promise, settled, fetchedAt, abort }
+      const lexiconListeners = new Map(); // sessionId -> Set<fn>
+      const presetUnsubs = new Map(); // sessionId -> () => void
+      let disposed = false;
+
+      const notifyLexicon = (sessionId) => {
+        const set = lexiconListeners.get(sessionId);
+        if (!set) return;
+        for (const fn of Array.from(set)) {
+          try { fn(); } catch {}
+        }
+      };
+
+      const invalidateSession = (sessionId) => {
+        const prev = entries.get(sessionId);
+        if (prev) {
+          entries.delete(sessionId);
+          try { if (prev.abort) prev.abort.abort(); } catch {}
+        }
+        notifyLexicon(sessionId);
+      };
+
+      const clearAll = () => {
+        for (const sid of Array.from(entries.keys())) invalidateSession(sid);
+      };
+
+      const watchSessionPreset = (sessionId) => {
+        if (presetUnsubs.has(sessionId)) return;
+        const stop = subscribeSessionPreset(sessions, sessionId, () => {
+          const prev = entries.get(sessionId);
+          const nextPreset = presetOfSession(sessions, sessionId);
+          if (!prev || prev.preset !== nextPreset) {
+            invalidateSession(sessionId);
+            if (isAcpProviderId(nextPreset)) {
+              void fetchCommands(sessionId, { refresh: true }).catch(() => {});
+            }
+          }
+        });
+        if (typeof stop === "function") presetUnsubs.set(sessionId, stop);
+      };
+
+      const fetchCommands = (sessionId, { refresh = false } = {}) => {
+        if (disposed || typeof fetch !== "function" || isSubagentSession(sessions, sessionId)) {
+          return Promise.resolve({ commands: [], agentName: "" });
+        }
+        watchSessionPreset(sessionId);
+        const preset = presetOfSession(sessions, sessionId);
+        if (!isAcpProviderId(preset)) {
+          return Promise.resolve({ commands: [], agentName: "" });
+        }
+        const cwd = cwdOfSession(sessions, sessionId);
+        const now = Date.now();
+        const existing = entries.get(sessionId);
+        if (existing && existing.preset === preset && existing.cwd === cwd) {
+          if (!existing.settled) return existing.promise;
+          if (!refresh && now - existing.fetchedAt < COMMAND_CLIENT_CACHE_TTL_MS) {
+            return existing.promise;
+          }
+        }
+        if (existing && existing.abort) {
+          try { existing.abort.abort(); } catch {}
+        }
+
+        const prevNames = existing && existing.settled && Array.isArray(existing.settled.commands)
+          ? existing.settled.commands.map((c) => c.name)
+          : null;
+        const abort = typeof AbortController === "function" ? new AbortController() : null;
+        const params = "sessionId=" + encodeURIComponent(String(sessionId))
+          + "&agentId=" + encodeURIComponent(preset)
+          + (cwd !== "" ? "&cwd=" + encodeURIComponent(cwd) : "")
+          + (refresh ? "&refresh=1" : "");
+
+        const entry = {
+          preset,
+          cwd,
+          promise: null,
+          settled: existing && existing.preset === preset ? existing.settled : null,
+          fetchedAt: 0,
+          abort
+        };
+
+        const promise = fetch(COMMANDS_PATH + "?" + params, {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          ...(abort ? { signal: abort.signal } : {})
+        })
+          .then((res) => (res && res.ok ? res.json().catch(() => null) : null))
+          .then((payload) => {
+            if (disposed || entries.get(sessionId) !== entry) {
+              return { commands: [], agentName: acpAgentNames[preset] || preset };
+            }
+            const commands = payload && payload.ok === true && Array.isArray(payload.commands) ? payload.commands : [];
+            const agentName = (payload && typeof payload.agentName === "string" && payload.agentName.trim() !== "")
+              ? payload.agentName.trim()
+              : (acpAgentNames[preset] || preset);
+            const source = payload && typeof payload.source === "string" ? payload.source : "none";
+            entry.settled = { commands, agentName, source };
+            entry.fetchedAt = source === "fallback"
+              ? Date.now() - COMMAND_CLIENT_CACHE_TTL_MS + COMMAND_FALLBACK_RETRY_MS
+              : Date.now();
+            const nextNames = commands.map((c) => c.name);
+            if (!sameNameList(prevNames || [], nextNames)) {
+              notifyLexicon(sessionId);
+            }
+            return entry.settled;
+          })
+          .catch(() => {
+            if (entries.get(sessionId) === entry) entries.delete(sessionId);
+            return entry.settled || { commands: [], agentName: acpAgentNames[preset] || preset };
+          });
+
+        entry.promise = promise;
+        entries.set(sessionId, entry);
+        return promise;
+      };
+
+      const source = {
+        trigger: "/",
+        name: "acp-commands",
+        order: 1,
+        async candidates(session, req) {
+          if (!session || typeof session.sessionId !== "string" || session.sessionId === "") return [];
+          const result = await fetchCommands(session.sessionId, { refresh: false });
+          if (req && req.signal && req.signal.aborted) return [];
+          return formatAcpCommandCandidates(
+            result.commands,
+            result.agentName,
+            req && req.query,
+            req && req.position
+          );
+        },
+        warm(session) {
+          if (!session || typeof session.sessionId !== "string" || session.sessionId === "") return;
+          void fetchCommands(session.sessionId, { refresh: true }).catch(() => {});
+        },
+        lexicon(session) {
+          if (!session || typeof session.sessionId !== "string") return undefined;
+          const entry = entries.get(session.sessionId);
+          if (!entry || !entry.settled || !Array.isArray(entry.settled.commands)) return undefined;
+          const preset = presetOfSession(sessions, session.sessionId);
+          if (!isAcpProviderId(preset) || entry.preset !== preset) return undefined;
+          return entry.settled.commands.map((c) => c.name);
+        },
+        subscribeLexicon(session, listener) {
+          if (!session || typeof session.sessionId !== "string" || typeof listener !== "function") return () => {};
+          const sid = session.sessionId;
+          watchSessionPreset(sid);
+          let set = lexiconListeners.get(sid);
+          if (!set) {
+            set = new Set();
+            lexiconListeners.set(sid, set);
+          }
+          set.add(listener);
+          return () => {
+            set.delete(listener);
+            if (set.size === 0) {
+              lexiconListeners.delete(sid);
+              const stopPreset = presetUnsubs.get(sid);
+              if (typeof stopPreset === "function") {
+                try { stopPreset(); } catch {}
+                presetUnsubs.delete(sid);
+              }
+            }
+          };
+        },
+        onPick(pick) {
+          const name = pick && pick.candidate && typeof pick.candidate.name === "string"
+            ? pick.candidate.name.trim()
+            : "";
+          if (name === "") return undefined;
+          return { text: "/" + name + " " };
+        }
+      };
+
+      const unregister = inputTriggers.registerSource(source);
+      const onAgents = () => clearAll();
+      agentListListeners.add(onAgents);
+
+      let offPresetSelected;
+      const remote = serviceOf(ctx, "remote");
+      if (remote && typeof remote.$on === "function") {
+        try {
+          offPresetSelected = remote.$on("agent-preset/selected", (sid) => {
+            if (typeof sid === "string" && sid !== "") {
+              invalidateSession(sid);
+              void fetchCommands(sid, { refresh: true }).catch(() => {});
+            }
+          });
+        } catch {}
+      }
+
+      let offConnReset;
+      if (ctx && typeof ctx.on === "function") {
+        try { offConnReset = ctx.on("connection/reset", clearAll); } catch {}
+      }
+
+      return () => {
+        disposed = true;
+        agentListListeners.delete(onAgents);
+        try { if (typeof offPresetSelected === "function") offPresetSelected(); } catch {}
+        try { if (typeof offConnReset === "function") offConnReset(); } catch {}
+        for (const stop of presetUnsubs.values()) {
+          try { if (typeof stop === "function") stop(); } catch {}
+        }
+        presetUnsubs.clear();
+        clearAll();
+        lexiconListeners.clear();
+        try { if (typeof unregister === "function") unregister(); } catch {}
+      };
     }
 
     function bindScopedModelDirectories(ctx) {
@@ -900,6 +1320,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       const busyAny = state.status === "loading" || state.updatingIds.size > 0;
+      const refreshingAnyModels = state.refreshingModelIds.size > 0;
       const pluginItems = state.items.filter((i) => i && i.kind === "plugin");
       const agentItems = state.items.filter((i) => i && i.kind !== "plugin");
 
@@ -907,6 +1328,9 @@ window.__ModuleLoader__.load({
         const tag = statusTagProps(item);
         const updating = state.updatingIds.has(item.id);
         const rowResult = state.resultsById[item.id];
+        const canRefreshModels = item.kind === "agent" && typeof item.agentId === "string" && item.agentId !== "" && item.installed !== false;
+        const refreshingModels = canRefreshModels && (state.refreshingModelIds.has(item.agentId) || state.refreshingModelIds.has("__all__"));
+        const modelResult = canRefreshModels ? state.modelResultsByAgentId[item.agentId] : null;
         const verParts = [];
         if (item.currentVersion) verParts.push(tr("currentVer") + " " + item.currentVersion);
         if (item.latestVersion) verParts.push(tr("latestVer") + " " + item.latestVersion);
@@ -939,20 +1363,48 @@ window.__ModuleLoader__.load({
             rowResult && rowResult.message
               ? React.createElement("div", { className: "dsh-acp-row-note" }, rowResult.message)
               : null,
+            modelResult && modelResult.message
+              ? React.createElement(
+                  "div",
+                  {
+                    className: "dsh-acp-row-note",
+                    style: modelResult.ok ? { color: "#16a34a" } : { color: "var(--dsw-alias-state-error-primary, #d93025)" }
+                  },
+                  modelResult.message
+                )
+              : null,
             rowResult && !rowResult.ok && rowResult.output
               ? React.createElement("pre", { className: "dsh-acp-output" }, rowResult.output)
               : null
           ),
-          canClick
+          (canRefreshModels || canClick)
             ? React.createElement(
-                "button",
-                {
-                  type: "button",
-                  className: item.updateAvailable ? "dsh-acp-btn dsh-acp-btn-primary dsh-acp-btn-sm" : "dsh-acp-btn dsh-acp-btn-sm",
-                  disabled: updating,
-                  onClick: () => { void applyTargetUpdate(item.id); }
-                },
-                btnLabel
+                "div",
+                { className: "dsh-acp-row-actions" },
+                canRefreshModels
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-acp-btn dsh-acp-btn-sm",
+                        disabled: updating || refreshingModels,
+                        onClick: () => { void refreshAgentModels(item.agentId); }
+                      },
+                      refreshingModels ? tr("refreshingModels") : tr("refreshRowModels")
+                    )
+                  : null,
+                canClick
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: item.updateAvailable ? "dsh-acp-btn dsh-acp-btn-primary dsh-acp-btn-sm" : "dsh-acp-btn dsh-acp-btn-sm",
+                        disabled: updating || refreshingModels,
+                        onClick: () => { void applyTargetUpdate(item.id); }
+                      },
+                      btnLabel
+                    )
+                  : null
               )
             : null
         );
@@ -979,6 +1431,16 @@ window.__ModuleLoader__.load({
               {
                 type: "button",
                 className: "dsh-acp-btn",
+                disabled: busyAny || refreshingAnyModels,
+                onClick: () => { void refreshAgentModels(true); }
+              },
+              refreshingAnyModels ? tr("refreshingModels") : tr("refreshAllModels")
+            ),
+            React.createElement(
+              "button",
+              {
+                type: "button",
+                className: "dsh-acp-btn",
                 disabled: busyAny,
                 onClick: () => { void fetchUpdates(true); }
               },
@@ -1000,6 +1462,9 @@ window.__ModuleLoader__.load({
         ),
         state.requiresRestart
           ? React.createElement("div", { className: "dsh-acp-banner dsh-acp-banner-warn" }, tr("restartHint"))
+          : null,
+        state.modelRefreshSummary
+          ? React.createElement("div", { className: "dsh-acp-banner" }, state.modelRefreshSummary)
           : null,
         state.error
           ? React.createElement("div", { className: "dsh-acp-banner dsh-acp-banner-error" }, state.error)
@@ -1269,6 +1734,18 @@ window.__ModuleLoader__.load({
         console.error("dsh-acp-client: model scope", err);
       }
       try {
+        if (ctx && typeof ctx.inject === "function") {
+          ctx.inject(["inputTriggers", "sessions"], (child) => {
+            if (child && typeof child.effect === "function") child.effect(() => bindAcpSlashCommands(child), "dsh-acp-client: slash commands");
+            else bindAcpSlashCommands(child);
+          });
+        } else {
+          bindAcpSlashCommands(ctx);
+        }
+      } catch (err) {
+        console.error("dsh-acp-client: slash commands", err);
+      }
+      try {
         if (ctx && typeof ctx.effect === "function") ctx.effect(() => bindFileLinkClicks(ctx), "dsh-acp-client: file links");
         else bindFileLinkClicks(ctx);
       } catch (err) {
@@ -1292,15 +1769,21 @@ window.__ModuleLoader__.load({
     exports.name = "dsh-acp-client-web";
     exports.DEFAULT_ACP_PROVIDERS = DEFAULT_ACP_PROVIDERS;
     exports.AGENTS_PATH = AGENTS_PATH;
+    exports.COMMANDS_PATH = COMMANDS_PATH;
+    exports.MODELS_REFRESH_PATH = MODELS_REFRESH_PATH;
     exports.LIVE_STATS_PATH = LIVE_STATS_PATH;
     exports.UPDATES_PATH = UPDATES_PATH;
     exports.UPDATES_CHECK_PATH = UPDATES_CHECK_PATH;
     exports.UPDATES_APPLY_PATH = UPDATES_APPLY_PATH;
     exports.bindScopedModelDirectories = bindScopedModelDirectories;
+    exports.bindAcpSlashCommands = bindAcpSlashCommands;
+    exports.filterAcpCommands = filterAcpCommands;
+    exports.formatAcpCommandCandidates = formatAcpCommandCandidates;
     exports.parseFileUri = parseFileUri;
     exports.formatTps = formatTps;
     exports.formatCompactTokens = formatCompactTokens;
     exports.shouldShowLiveStats = shouldShowLiveStats;
+    exports.langFromCtx = langFromCtx;
     return module.exports;
   }
 });

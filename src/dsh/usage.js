@@ -118,13 +118,34 @@ export function readRequestUsage(raw) {
 
 export function combineUsage(samples) {
   if (!Array.isArray(samples) || samples.length === 0) return null;
-  const last = samples[samples.length - 1];
-  const merged = { inputTokens: last.inputTokens, outputTokens: last.outputTokens };
-  if (last.totalTokens !== undefined) merged.totalTokens = last.totalTokens;
-  if (last.cacheReadTokens !== undefined) merged.cacheReadTokens = last.cacheReadTokens;
-  if (last.cacheWriteTokens !== undefined) merged.cacheWriteTokens = last.cacheWriteTokens;
-  if (last.reasoningTokens !== undefined) merged.reasoningTokens = last.reasoningTokens;
-  return merged;
+  const list = samples.filter((s) => s && isFiniteNonNeg(s.inputTokens) && isFiniteNonNeg(s.outputTokens));
+  if (list.length === 0) return null;
+  if (list.length === 1) {
+    const only = list[0];
+    const out = { inputTokens: toTokens(only.inputTokens), outputTokens: toTokens(only.outputTokens) };
+    if (isFiniteNonNeg(only.totalTokens)) out.totalTokens = toTokens(only.totalTokens);
+    if (isFiniteNonNeg(only.cacheReadTokens)) out.cacheReadTokens = toTokens(only.cacheReadTokens);
+    if (isFiniteNonNeg(only.cacheWriteTokens)) out.cacheWriteTokens = toTokens(only.cacheWriteTokens);
+    if (isFiniteNonNeg(only.reasoningTokens)) out.reasoningTokens = toTokens(only.reasoningTokens);
+    return out;
+  }
+  const sum = (key) => list.reduce((acc, s) => acc + (isFiniteNonNeg(s[key]) ? toTokens(s[key]) : 0), 0);
+  const inputTokens = sum("inputTokens");
+  const outputTokens = sum("outputTokens");
+  const cacheReadTokens = sum("cacheReadTokens");
+  const cacheWriteTokens = sum("cacheWriteTokens");
+  const out = {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens
+  };
+  if (list.some((s) => isFiniteNonNeg(s.cacheReadTokens))) out.cacheReadTokens = cacheReadTokens;
+  if (list.some((s) => isFiniteNonNeg(s.cacheWriteTokens))) out.cacheWriteTokens = cacheWriteTokens;
+  if (list.every((s) => isFiniteNonNeg(s.reasoningTokens))) {
+    const reasoningTokens = sum("reasoningTokens");
+    if (reasoningTokens <= outputTokens) out.reasoningTokens = reasoningTokens;
+  }
+  return out;
 }
 
 function isMonotonic(prev, cur) {

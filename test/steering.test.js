@@ -562,3 +562,105 @@ test("User abort during cancel-ack wait exits immediately and cleanupAcpTurn(for
     host.dispose();
   }
 });
+
+test("CodeBuddy post-cancel settle retries spurious empty cancelled and normalizes stale cancelled after completed reply", async () => {
+  // Fake CodeBuddy ACP subprocess:
+  // - Prompt 1 streams thinking and replies stopReason:"cancelled" immediately on session/cancel.
+  // - Prompt 2 (attempt 1) immediately replies stopReason:"cancelled" with zero text (simulating CodeBuddy's internal cancel race).
+  // - Prompt 2 (attempt 2) emits the real steered answer AND still stamps stale stopReason:"cancelled".
+  // - Prompt 3 runs normally and returns stopReason:"end_turn".
+  const script = `
+    let buf = "";
+    let promptNum = 0;
+    let inflightId = null;
+    const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let idx;
+      while ((idx = buf.indexOf("\\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cb-race-sess" } });
+        } else if (msg.method === "session/prompt") {
+          promptNum += 1;
+          const text = (msg.params.prompt || []).map((b) => b.text || "").join("");
+          if (promptNum === 1) {
+            inflightId = msg.id;
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "cb-race-sess", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PARTIAL_1" } } } });
+          } else if (promptNum === 2) {
+            // Spurious immediate cancelled with zero activity
+            send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled", _meta: { "codebuddy.ai/outcome": "CANCELLED" } } });
+          } else if (promptNum === 3) {
+            // Completes reply but stamps stale stopReason:"cancelled"
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "cb-race-sess", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "STEER_DONE:" + text } } } });
+            send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled", _meta: { "codebuddy.ai/outcome": "CANCELLED" } } });
+          } else {
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "cb-race-sess", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NEXT:" + text } } } });
+            send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          }
+        } else if (msg.method === "session/cancel") {
+          if (inflightId !== null) {
+            const id = inflightId;
+            inflightId = null;
+            send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+          }
+        }
+      }
+    });
+  `;
+
+  const host = new AcpSessionRuntime({
+    ...nodeScript(script),
+    agentId: "codebuddy",
+    postCancelSettleMs: 20,
+    postCancelRetryDelaysMs: [20, 40]
+  });
+  const agent = makeFakeAgent("dsh-cb-steer-race", "codebuddy");
+  agent.inbox = { nextStep: [] };
+  const turnRegistry = new TurnRegistry();
+  const deps = { director: { hostFor: () => host }, ctx: { agents: { get: () => agent } }, turnRegistry };
+  const turnAbort = new AbortController();
+  const u1 = { role: "user", id: "u1", content: [{ type: "text", text: "long essay" }], source: { kind: "user" } };
+  const u2 = { role: "user", id: "u2", content: [{ type: "text", text: "pivot now" }], source: { kind: "user" } };
+
+  try {
+    // Mid-stream steer preemption while prompt 1 is streaming text (no tool calls)
+    const step1 = [];
+    for await (const c of streamTurn({ provider: "codebuddy", sessionId: agent.id, signal: turnAbort.signal, messages: [u1] }, deps)) {
+      step1.push(c);
+      if (c.type === "text-delta") {
+        agent.inbox.nextStep.push(u2);
+        const active = turnRegistry.get(agent.id);
+        if (active) active.requestSteerPreempt();
+      }
+    }
+    assert.equal(step1.at(-1).reason.kind, "stop", "mid-stream steer preemption must yield finishStop so DSH immediately claims inbox.nextStep");
+    assert.equal(collectText(step1), "PARTIAL_1");
+
+    // Step 2: DSH claims u2 from inbox.nextStep and invokes streamTurn on the same turnAbort.signal
+    agent.inbox.nextStep.length = 0;
+    const msgs2 = [u1, { role: "assistant", id: "a1", content: [{ type: "text", text: "PARTIAL_1" }] }, u2];
+    const step2 = [];
+    for await (const c of streamTurn({ provider: "codebuddy", sessionId: agent.id, signal: turnAbort.signal, messages: msgs2 }, deps)) {
+      step2.push(c);
+    }
+    assert.equal(step2.at(-1).reason.kind, "stop", "spurious empty cancel must retry and stale post-cancel stopReason must normalize to stop");
+    assert.equal(collectText(step2), "STEER_DONE:pivot now");
+
+    // Step 3: Next ordinary turn still works cleanly
+    const u3 = { role: "user", id: "u3", content: [{ type: "text", text: "follow up" }], source: { kind: "user" } };
+    const step3 = [];
+    for await (const c of streamTurn({ provider: "codebuddy", sessionId: agent.id, signal: new AbortController().signal, messages: [...msgs2, { role: "assistant", id: "a2", content: [{ type: "text", text: "STEER_DONE:pivot now" }] }, u3] }, deps)) {
+      step3.push(c);
+    }
+    assert.equal(step3.at(-1).reason.kind, "stop");
+    assert.equal(collectText(step3), "NEXT:follow up");
+  } finally {
+    host.dispose();
+  }
+});
