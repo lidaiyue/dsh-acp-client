@@ -40,10 +40,6 @@ dsh plugin --profile web add dsh-acp-client
 
 # Update to latest
 dsh plugin --profile web add dsh-acp-client@latest
-
-# Or install from GitHub / local path
-dsh plugin --profile web add github:lidaiyue/dsh-acp-client
-dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 ```
 
 Restart `dsh web` (if installed via CLI) and hard-refresh. Pick an agent from the **Agent** preset selector on a new session.

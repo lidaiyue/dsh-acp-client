@@ -40,10 +40,6 @@ dsh plugin --profile web add dsh-acp-client
 
 # 更新到最新版本
 dsh plugin --profile web add dsh-acp-client@latest
-
-# 或从 GitHub / 本地路径安装
-dsh plugin --profile web add github:lidaiyue/dsh-acp-client
-dsh plugin --profile web add /absolute/path/to/dsh-acp-client
 ```
 
 命令行安装后重启 `dsh web` 并硬刷新页面，新建会话时在 **Agent / 智能体** 预设中选择即可。
