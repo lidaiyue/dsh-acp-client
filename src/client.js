@@ -102,6 +102,7 @@ window.__ModuleLoader__.load({
         headerTitle: "可更新的 ACP 组件",
         allUpdatedMsg: "所有可检查的 ACP 组件均已是最新。",
         liveSpeedEst: "首轮估算速度（ACP 结算后自动切换为官方统计）",
+        liveSpeedRollup: "ACP 实时估算速度（整轮汇总模式下替代末步失真速度）",
         liveContextEst: "ACP 实时上下文占用（{used} / {size}）",
         pluginGroup: "插件本体",
         agentsGroup: "ACP Agent 与 CLI",
@@ -185,6 +186,7 @@ window.__ModuleLoader__.load({
         headerTitle: "ACP Updates Available",
         allUpdatedMsg: "All checkable ACP components are up to date.",
         liveSpeedEst: "Estimated first-turn speed (switches to official stats once settled)",
+        liveSpeedRollup: "Estimated ACP decode speed (used instead of skewed rollup speed)",
         liveContextEst: "Live ACP context usage ({used} / {size})",
         pluginGroup: "Plugin",
         agentsGroup: "ACP Agents & CLIs",
@@ -303,6 +305,9 @@ window.__ModuleLoader__.load({
 
     const CSS = [
       ".dsh-acp-pill-group { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }",
+      ".dsh-acp-pill-group[data-acp-tps-inlined=\"true\"] .dsh-acp-stat-pill[data-acp-tps-pill=\"true\"] { display: none; }",
+      "[data-composer-dock]:has([data-acp-live-stats=\"true\"][data-acp-has-context=\"true\"]) button[aria-label*=\"上下文已用\"],",
+      "[data-composer-dock]:has([data-acp-live-stats=\"true\"][data-acp-has-context=\"true\"]) button[aria-label*=\"of context used\"] { display: none; }",
       ".dsh-acp-stat-pill {",
       "  display: inline-flex; align-items: center; gap: 5px; box-sizing: border-box;",
       "  padding: 1px 8px; border: none; border-radius: var(--dsw-radius-sm, 6px);",
@@ -706,8 +711,20 @@ window.__ModuleLoader__.load({
       return (m >= 100 ? String(Math.round(m)) : String(Math.round(m * 10) / 10)) + "M";
     }
 
+    const ROLLUP_USAGE_PRESETS = new Set(["agy", "grok"]);
+
+    function isRollupUsagePreset(preset) {
+      return typeof preset === "string" && ROLLUP_USAGE_PRESETS.has(preset);
+    }
+
     function shouldShowLiveStats(preset, sessionStats, contextPressure) {
       if (!isAcpProviderId(preset)) return { showSpeed: false, showContext: false };
+      // Turn-rollup providers (agy, grok) report whole-turn totals on the final
+      // step only, so DSH's native tok/s and context ring inflate after settlement;
+      // keep the plugin's live ACP estimates visible alongside exact cumulative totals.
+      if (isRollupUsagePreset(preset)) {
+        return { showSpeed: true, showContext: true };
+      }
       const hasOfficialSpeed = Boolean(
         sessionStats && typeof sessionStats.decodeMs === "number" && sessionStats.decodeMs > 0
       );
@@ -1489,6 +1506,11 @@ window.__ModuleLoader__.load({
 
       const [stats, setStats] = React.useState(null);
       const prevSessionRef = React.useRef(sessionId);
+      const rootRef = React.useRef(null);
+      const isRollup = isRollupUsagePreset(preset);
+      const showTpsPill = Boolean(activeNeed && stats && gate.showSpeed && typeof stats.tps === "number" && Number.isFinite(stats.tps) && stats.tps > 0);
+      const showCtxPill = Boolean(activeNeed && stats && gate.showContext && typeof stats.contextPercent === "number" && Number.isFinite(stats.contextPercent));
+      const inlineTpsText = isRollup && showTpsPill ? ("~" + formatTps(stats.tps) + " tok/s") : "";
 
       React.useEffect(() => {
         if (prevSessionRef.current !== sessionId) {
@@ -1577,10 +1599,75 @@ window.__ModuleLoader__.load({
         };
       }, [activeNeed, sessionId, running]);
 
-      if (!activeNeed || !stats) return null;
+      React.useEffect(() => {
+        const root = rootRef.current;
+        if (!root || !inlineTpsText || typeof document === "undefined" || typeof document.createTreeWalker !== "function") {
+          if (root) root.removeAttribute("data-acp-tps-inlined");
+          return undefined;
+        }
+        const dock = typeof root.closest === "function" ? root.closest("[data-composer-dock]") : null;
+        if (!dock) {
+          root.removeAttribute("data-acp-tps-inlined");
+          return undefined;
+        }
+        const activity = dock.querySelector("[data-composer-stat=\"activity\"]");
+        if (!activity) {
+          root.removeAttribute("data-acp-tps-inlined");
+          return undefined;
+        }
+        let targetNode = null;
+        let savedOriginal = "";
+        let observer = null;
+        const findTpsTextNode = () => {
+          const walker = document.createTreeWalker(activity, 4 /* NodeFilter.SHOW_TEXT */);
+          let last = null;
+          let cur;
+          while ((cur = walker.nextNode())) {
+            if (typeof cur.nodeValue === "string" && /tok\/s/i.test(cur.nodeValue)) {
+              last = cur;
+            }
+          }
+          return last;
+        };
+        const applyPatch = () => {
+          const node = findTpsTextNode();
+          if (!node) {
+            root.removeAttribute("data-acp-tps-inlined");
+            return;
+          }
+          if (node !== targetNode) {
+            if (targetNode && savedOriginal && targetNode.nodeValue !== savedOriginal) {
+              try { targetNode.nodeValue = savedOriginal; } catch {}
+            }
+            targetNode = node;
+            savedOriginal = node.nodeValue || "";
+          } else if (node.nodeValue !== inlineTpsText) {
+            savedOriginal = node.nodeValue || "";
+          }
+          if (node.nodeValue !== inlineTpsText) {
+            node.nodeValue = inlineTpsText;
+          }
+          root.setAttribute("data-acp-tps-inlined", "true");
+        };
+        applyPatch();
+        if (typeof MutationObserver === "function") {
+          observer = new MutationObserver(() => {
+            applyPatch();
+          });
+          observer.observe(activity, { childList: true, subtree: true, characterData: true });
+        }
+        return () => {
+          if (observer) {
+            try { observer.disconnect(); } catch {}
+          }
+          if (targetNode && savedOriginal && targetNode.nodeValue === inlineTpsText) {
+            try { targetNode.nodeValue = savedOriginal; } catch {}
+          }
+          root.removeAttribute("data-acp-tps-inlined");
+        };
+      }, [inlineTpsText, sessionStats && sessionStats.steps, isRollup, activeNeed]);
 
-      const showTpsPill = gate.showSpeed && typeof stats.tps === "number" && Number.isFinite(stats.tps) && stats.tps > 0;
-      const showCtxPill = gate.showContext && typeof stats.contextPercent === "number" && Number.isFinite(stats.contextPercent);
+      if (!activeNeed || !stats) return null;
       if (!showTpsPill && !showCtxPill) return null;
 
       const radius = 5.5;
@@ -1589,13 +1676,19 @@ window.__ModuleLoader__.load({
 
       return React.createElement(
         "span",
-        { className: "dsh-acp-pill-group", "data-acp-live-stats": "true" },
+        {
+          ref: rootRef,
+          className: "dsh-acp-pill-group",
+          "data-acp-live-stats": "true",
+          "data-acp-has-context": showCtxPill ? "true" : undefined
+        },
         showTpsPill
           ? React.createElement(
               "span",
               {
                 className: "dsh-acp-stat-pill",
-                title: tr("liveSpeedEst")
+                "data-acp-tps-pill": "true",
+                title: isRollup ? tr("liveSpeedRollup") : tr("liveSpeedEst")
               },
               React.createElement(GaugeIcon, null),
               React.createElement("span", null, "~" + formatTps(stats.tps) + " tok/s")

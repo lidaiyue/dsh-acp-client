@@ -425,6 +425,14 @@ test("web client registers composer live stats, settings updates & header badge 
     showSpeed: false,
     showContext: false
   });
+  assert.deepEqual({ ...mod.shouldShowLiveStats("agy", { decodeMs: 500 }, { projectedTokens: 816045, contextWindow: 1048576 }) }, {
+    showSpeed: true,
+    showContext: true
+  });
+  assert.deepEqual({ ...mod.shouldShowLiveStats("grok", { decodeMs: 500 }, { projectedTokens: 200000, contextWindow: 256000 }) }, {
+    showSpeed: true,
+    showContext: true
+  });
   assert.deepEqual({ ...mod.shouldShowLiveStats("default", null, null) }, { showSpeed: false, showContext: false });
 
   assert.equal(mod.langFromCtx({ locale: { getSnapshot: () => ({ active: "en" }) } }), "en");
