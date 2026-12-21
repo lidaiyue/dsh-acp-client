@@ -15,12 +15,8 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
-import { stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
 
-import { deferred, isAbs, isObject, redact, sleep, textOf, trimmed } from "../util.js";
+import { deferred, isObject, redact, sleep, textOf, trimmed } from "../util.js";
 import { FrameDecoder, MAX_FRAME_BYTES, StderrRing } from "./framing.js";
 import { createUpdateNormalizer, negotiateInitialize } from "./dialect.js";
 import { PendingSessionUpdates, applyTerminalUpdate } from "./terminal-staging.js";
@@ -32,15 +28,17 @@ import {
   parseSessionUpdate
 } from "./schema.js";
 import {
+  REJECT_ALWAYS,
+  REJECT_ONCE,
   answerForm,
   cancelledOutcome,
   formOf,
   isCancelledError,
+  normalizeDecisionKind,
   normalizeQuestion,
   optionForDecision,
   permissionEvent,
   permissionView,
-  pickAllowOptionId,
   selectedOutcome
 } from "./permission.js";
 import { REPLAY_GRACE_MS, SessionLoadError, isReplayConversationUpdate } from "./session-store.js";
@@ -54,183 +52,43 @@ import {
 import { parseAvailableCommands } from "../dsh/commands.js";
 import { extractPromptUsage, readRequestUsage, readUsageUpdate, settleUsage } from "../dsh/usage.js";
 import { acpPromptHasContent, asAcpPromptInput, promptPreview } from "../dsh/prompt.js";
+import {
+  ACTIVE_TURN_UPDATES,
+  ACTIVITY_EVENT_TYPES,
+  CANCEL_ACK_GRACE_MS,
+  CANCEL_WAIT_MS,
+  CODEBUDDY_POST_CANCEL_SETTLE_MS,
+  DEFAULT_ARGS,
+  DEFAULT_COMMAND,
+  DEFAULT_PERMISSION_TIMEOUT_MS,
+  INIT_TIMEOUT_MS,
+  MAX_CHILD_SESSIONS,
+  MAX_PERMISSION_OUTCOMES,
+  MAX_TERMINALS,
+  MAX_WRITE_BUFFER,
+  POST_CANCEL_RETRY_DELAYS_MS,
+  POST_CANCEL_RETRY_WINDOW_MS,
+  TERMINAL_SUBAGENT_STATUS,
+  TERMINAL_TOOL_STATUS,
+  WorkspaceError,
+  agentEnv,
+  assertWorkspace,
+  explainAgentError,
+  formatProcessExit,
+  initializeParams,
+  isMethodNotFound,
+  mintConnectionId,
+  resolveRuntimeConfig,
+  unwrapUpdateParams
+} from "./runtime-helpers.js";
 
-export const CLIENT_INFO = Object.freeze({ name: "dsh-acp-client", version: "0.4.0" });
-export const DEFAULT_COMMAND = "codebuddy";
-export const DEFAULT_ARGS = Object.freeze(["--acp"]);
-export const DEFAULT_PERMISSION_TIMEOUT_MS = 0;
-
-const MAX_WRITE_BUFFER = 16 * 1024 * 1024;
-const INIT_TIMEOUT_MS = 20_000;
-const CANCEL_WAIT_MS = 2_000;
-const CANCEL_ACK_GRACE_MS = 2_500;
-const CODEBUDDY_POST_CANCEL_SETTLE_MS = 650;
-const POST_CANCEL_RETRY_WINDOW_MS = 10_000;
-const POST_CANCEL_RETRY_DELAYS_MS = Object.freeze([400, 700, 1000]);
-const ACTIVITY_EVENT_TYPES = new Set(["text", "thought", "tool", "subagent", "plan", "notice", "permission", "elicitation"]);
-
-const TERMINAL_TOOL_STATUS = new Set(["completed", "failed", "cancelled", "rejected"]);
-
-const ENV_PASSTHROUGH = [
-  /^PATH$/i,
-  /^HOME$/i,
-  /^USER$/i,
-  /^LOGNAME$/i,
-  /^SHELL$/i,
-  /^PWD$/i,
-  /^TERM.*$/i,
-  /^COLORTERM$/i,
-  /^LANG$/i,
-  /^LC_[A-Z]+$/i,
-  /^TZ$/i,
-  /^TMPDIR$/i,
-  /^TEMP$/i,
-  /^TMP$/i,
-  /^XDG_[A-Z_]+$/i,
-  /^EDITOR$/i,
-  /^VISUAL$/i,
-  /^SSH_AUTH_SOCK$/i,
-  /^NODE_EXTRA_CA_CERTS$/i,
-  /^HTTPS?_PROXY$/i,
-  /^ALL_PROXY$/i,
-  /^NO_PROXY$/i,
-  /^SystemRoot$/i,
-  /^SystemDrive$/i,
-  /^COMSPEC$/i,
-  /^PATHEXT$/i,
-  /^USERPROFILE$/i,
-  /^APPDATA$/i,
-  /^LOCALAPPDATA$/i,
-  /^PROGRAMDATA$/i,
-  /^PROGRAMFILES(?:\(X86\))?$/i,
-  /^HOMEDRIVE$/i,
-  /^HOMEPATH$/i,
-  /^(?:ANTHROPIC|OPENAI|GEMINI|GOOGLE|XAI|GROK|CLAUDE|CODEBUDDY|CODEX|ANTIGRAVITY|VERTEX)_/i
-];
-
-export function agentEnv(source, extra) {
-  const env = {};
-  for (const [key, value] of Object.entries(source || {})) {
-    if (value === undefined) continue;
-    if (ENV_PASSTHROUGH.some((re) => re.test(key))) env[key] = value;
-  }
-  if (isObject(extra)) {
-    for (const [key, value] of Object.entries(extra)) {
-      if (value !== undefined) env[key] = value;
-    }
-  }
-  return env;
-}
-
-export class WorkspaceError extends Error {
-  constructor(code, message) {
-    super(message || code);
-    this.name = "WorkspaceError";
-    this.code = code;
-  }
-}
-
-export function explainAgentError(err, command = DEFAULT_COMMAND, loginName = "ACP") {
-  const text = err && typeof err === "object" && err.message ? String(err.message) : String(err ?? "");
-  const code = err && typeof err === "object" && err.code ? String(err.code) : "";
-  const who = trimmed(loginName) || "ACP";
-  if (code === "ENOENT" || /无法启动/.test(text)) {
-    return `无法启动 ${command}，请确认已安装并在 PATH 中。请先在终端使用官方 CLI 登录 ${who}。`;
-  }
-  if (/auth|login|unauthoriz|unauthenticated|sign[- ]?in|not logged|未登录|凭证|credential/i.test(text)) {
-    return `${who} 未能通过认证。请先在终端使用官方 CLI 登录后再试（不会从桌面端读取登录态）。`;
-  }
-  return text;
-}
-
-export function resolveRuntimeConfig(config = {}) {
-  const command = trimmed(config.command) || DEFAULT_COMMAND;
-  const args = Array.isArray(config.args) && config.args.every((item) => typeof item === "string")
-    ? config.args.slice()
-    : DEFAULT_ARGS.slice();
-  let env;
-  if (isObject(config.env)) {
-    env = {};
-    for (const [k, v] of Object.entries(config.env)) {
-      if (typeof k === "string" && typeof v === "string") env[k] = v;
-    }
-  }
-  return { command, args, env };
-}
-
-export function initializeParams(agentId = "") {
-  const elicitation = { form: {} };
-  const clientCapabilities = {
-    fs: { readTextFile: false, writeTextFile: false },
-    terminal: false,
-    session: { notices: {}, compaction: {} },
-    subagents: {},
-    elicitation
-  };
-  if (trimmed(agentId) === "codebuddy") {
-    clientCapabilities._meta = {
-      "codebuddy.ai": {
-        terminalOutput: true,
-        terminalOutputChunk: true,
-        question: true
-      }
-    };
-  }
-  return {
-    protocolVersion: 2,
-    info: CLIENT_INFO,
-    capabilities: { elicitation },
-    clientCapabilities,
-    clientInfo: CLIENT_INFO
-  };
-}
-
-export function formatProcessExit({ code = null, signal = null, spawnFailure = "", stderr = "" } = {}) {
-  if (trimmed(stderr) !== "") return stderr;
-  if (trimmed(spawnFailure) !== "") return spawnFailure;
-  if (typeof signal === "string" && signal !== "") return `agent exited after signal ${signal}`;
-  if (code !== null && code !== undefined) return `agent exited with code ${code}`;
-  return "agent exited";
-}
-
-export function isMethodNotFound(err) {
-  const text = err && err.message ? String(err.message) : String(err ?? "");
-  return /-32601\b/.test(text) || /method not found/i.test(text);
-}
-
-export async function assertWorkspace(cwd) {
-  if (trimmed(cwd) === "") {
-    throw new WorkspaceError("cwd-required", "workspace path is required");
-  }
-  const dir = cwd.trim();
-  if (!isAbs(dir) && !isAbsolute(dir)) {
-    throw new WorkspaceError("cwd-not-absolute", "workspace path must be an absolute directory");
-  }
-  let info;
-  try { info = await stat(dir); } catch {
-    throw new WorkspaceError("cwd-missing", "workspace directory does not exist");
-  }
-  if (!info.isDirectory()) {
-    throw new WorkspaceError("cwd-not-directory", "workspace path is not a directory");
-  }
-  return dir;
-}
-
-function unwrapUpdateParams(params) {
-  if (!isObject(params)) return { sessionId: "", update: {} };
-  const sessionId = trimmed(params.sessionId);
-  if (isObject(params.update)) return { sessionId, update: params.update };
-  const update = { ...params };
-  delete update.sessionId;
-  return { sessionId, update };
-}
-
-let nextConnSeq = 1;
-function mintConnectionId(dshSessionId, agentId) {
-  const s = trimmed(dshSessionId) || "session";
-  const a = trimmed(agentId) || "agent";
-  return `${s}::${a}::${nextConnSeq++}-${randomBytes(3).toString("hex")}`;
-}
+export {
+  DEFAULT_PERMISSION_TIMEOUT_MS,
+  WorkspaceError,
+  agentEnv,
+  explainAgentError,
+  initializeParams
+};
 
 export class AcpSessionRuntime {
   constructor(config = {}, hooks = {}) {
@@ -246,6 +104,9 @@ export class AcpSessionRuntime {
     this.child = null;
     this.writer = null;
     this.exited = true;
+    this.disposed = false;
+    this._spawnGen = 0;
+    this._interactionSeq = 0;
     this.stderr = new StderrRing(redact);
     this._spawnFailure = "";
 
@@ -260,8 +121,6 @@ export class AcpSessionRuntime {
     this.pendingUpdates = new PendingSessionUpdates();
     this.replayCompleted = new Set();
     this.mcpServers = Array.isArray(config.mcpServers) ? config.mcpServers.slice() : [];
-    this.debugTrace = config.debugTrace === true || hooks.debugTrace === true;
-    this._traceDirReady = false;
     this.onTermination = typeof hooks.onTermination === "function" ? hooks.onTermination : undefined;
 
     this.currentModelId = "";
@@ -275,8 +134,10 @@ export class AcpSessionRuntime {
     this.nextId = 1;
     this.pending = new Map();
     this.permissions = new Map();
+    this.settlingPermissions = new Set();
     this.permissionOutcomes = new Map();
     this.elicitations = new Map();
+    this._clearExitFallback = null;
 
     this.busy = false;
     this.lastActivityAt = Date.now();
@@ -299,7 +160,7 @@ export class AcpSessionRuntime {
     this.backgroundJobs = null;
 
     this.idleToolGraceMs = Number.isFinite(config.idleToolGraceMs) ? Math.max(0, Number(config.idleToolGraceMs)) : 1_500;
-    this.idleQuietMs = Number.isFinite(config.idleQuietMs) ? Math.max(0, Number(config.idleQuietMs)) : 200;
+    this.idleQuietMs = Number.isFinite(config.idleQuietMs) ? Math.max(0, Number(config.idleQuietMs)) : 50;
     this.idleToolFallbackMs = Number.isFinite(config.idleToolFallbackMs) ? Math.max(0, Number(config.idleToolFallbackMs)) : 15_000;
     this.cancelAckGraceMs = Number.isFinite(config.cancelAckGraceMs) ? Math.max(0, Number(config.cancelAckGraceMs)) : CANCEL_ACK_GRACE_MS;
     this.postCancelSettleMs = Number.isFinite(config.postCancelSettleMs)
@@ -333,7 +194,9 @@ export class AcpSessionRuntime {
   }
 
   async openSession(cwd, { waitForCommandsMs = 0 } = {}) {
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const workspace = await assertWorkspace(cwd);
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const result = await this.#ensureSession(workspace, { resume: false, persist: false });
     const grace = Number.isFinite(waitForCommandsMs) ? Math.max(0, Number(waitForCommandsMs)) : 0;
     if (grace > 0 && this.availableCommands === null && !this.exited) {
@@ -354,6 +217,7 @@ export class AcpSessionRuntime {
   }
 
   async prompt(input, cwd, hooks = {}) {
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const prompt = asAcpPromptInput(input);
     if (!acpPromptHasContent(prompt)) {
       throw new WorkspaceError("text-required", "prompt text or image is required");
@@ -362,13 +226,16 @@ export class AcpSessionRuntime {
     if (this.busy) {
       const started = Date.now();
       while (this.busy && Date.now() - started < CANCEL_WAIT_MS) {
+        if (this.disposed) throw new WorkspaceError("disposed", "disposed");
         if (signal !== undefined && signal.aborted) {
           throw Object.assign(new Error("cancelled"), { code: "cancelled" });
         }
         await sleep(50);
       }
+      if (this.disposed) throw new WorkspaceError("disposed", "disposed");
       if (this.busy) throw new WorkspaceError("busy", "a turn is already in progress");
     }
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     this.busy = true;
 
     let workspace;
@@ -458,6 +325,7 @@ export class AcpSessionRuntime {
       onEvent({ type: "error", sessionId: this.sessionId, message });
       throw err;
     } finally {
+      this.lastActivityAt = Date.now();
       if (signal !== undefined) signal.removeEventListener("abort", onAbort);
       this.busy = false;
     }
@@ -487,8 +355,10 @@ export class AcpSessionRuntime {
       if (prev !== undefined) return { ...prev, late: true };
       throw new WorkspaceError("permission-missing", "no pending permission request");
     }
+    const kind = normalizeDecisionKind(decision);
     if (entry.view && entry.view.questionProtocol === "codebuddy-ext") {
-      const isCancel = decision === "cancel" || decision === "cancelled" || !isObject(answers) || Object.keys(answers).length === 0;
+      const isCancel = kind === REJECT_ONCE || kind === REJECT_ALWAYS || kind === "cancelled"
+        || !isObject(answers) || Object.keys(answers).length === 0;
       if (isCancel) {
         entry.settle({ outcome: "cancelled" });
         return { outcome: "cancelled" };
@@ -497,42 +367,60 @@ export class AcpSessionRuntime {
       return { outcome: "submitted", answers };
     }
     if (entry.view && entry.view.questionProtocol === "codebuddy") {
+      const isDeny = kind === REJECT_ONCE || kind === REJECT_ALWAYS || kind === "cancelled";
+      const chosen = isDeny ? undefined : optionForDecision(entry.view.options, decision, optionId);
+      const wireDeny = isDeny || chosen === undefined;
+      const result = wireDeny ? cancelledOutcome() : selectedOutcome(chosen);
+      if (!wireDeny && isObject(answers)) result.answers = answers;
+      // Claim and clear timer BEFORE awaiting resolveInterruption so timeout/duplicate resolve cannot race.
+      if (this.permissions.get(key) !== entry) {
+        const prev = this.permissionOutcomes.get(key);
+        if (prev !== undefined) return { ...prev, late: true };
+        throw new WorkspaceError("permission-missing", "no pending permission request");
+      }
+      this.permissions.delete(key);
+      entry.settling = true;
+      entry.cancelled = false;
+      this.settlingPermissions.add(entry);
+      if (entry.timer !== undefined) { clearTimeout(entry.timer); entry.timer = undefined; }
       const cbSessionId = entry.view.sessionId || this.sessionId || "";
       const cbToolCallId = entry.view.toolCallId || "";
-      const isCancel = decision === "cancel" || decision === "cancelled";
-      if (cbSessionId !== "" && cbToolCallId !== "") {
-        const params = isCancel
-          ? { sessionId: cbSessionId, toolCallId: cbToolCallId, decision: "deny" }
-          : {
-              sessionId: cbSessionId,
-              toolCallId: cbToolCallId,
-              decision: "allow",
-              ...(isObject(answers) ? { answers } : {})
-            };
-        try {
-          await this.#request("_codebuddy.ai/resolveInterruption", params, 5_000);
-        } catch {}
+      try {
+        if (cbSessionId !== "" && cbToolCallId !== "") {
+          const params = wireDeny
+            ? { sessionId: cbSessionId, toolCallId: cbToolCallId, decision: "deny" }
+            : {
+                sessionId: cbSessionId,
+                toolCallId: cbToolCallId,
+                decision: "allow",
+                ...(isObject(answers) ? { answers } : {})
+              };
+          try {
+            await this.#request("_codebuddy.ai/resolveInterruption", params, 5_000);
+          } catch {}
+        }
+      } finally {
+        this.settlingPermissions.delete(entry);
       }
-      if (isCancel) {
-        entry.settle(cancelledOutcome());
+      if (entry.cancelled || this.disposed || this.exited) {
+        entry.finish(cancelledOutcome(), "cancelled");
         return { outcome: "cancelled" };
       }
-      const chosen = optionForDecision(entry.view.options, decision, optionId)
-        || pickAllowOptionId(entry.view.options);
-      if (chosen === undefined) {
-        entry.settle(cancelledOutcome());
-        return { outcome: "cancelled" };
-      }
-      const result = selectedOutcome(chosen);
-      if (isObject(answers)) result.answers = answers;
-      entry.settle(result);
+      entry.finish(result);
+      if (wireDeny) return { outcome: "cancelled" };
       return { outcome: "selected", optionId: chosen, answers: result.answers };
     }
-    if (decision === "cancel" || decision === "cancelled") {
+    if (kind === "cancelled") {
       entry.settle(cancelledOutcome());
       return { outcome: "cancelled" };
     }
-    const chosen = optionForDecision(entry.view.options, decision, optionId);
+    const allowJsonOption = Boolean(
+      entry.view
+      && entry.view.questionProtocol === "claude"
+      && Array.isArray(entry.view.questions)
+      && entry.view.questions.length > 0
+    );
+    const chosen = optionForDecision(entry.view.options, decision, optionId, { allowJsonOption });
     if (chosen === undefined) throw new WorkspaceError("permission-option", "unknown permission option");
     const result = selectedOutcome(chosen);
     if (isObject(answers)) result.answers = answers;
@@ -613,19 +501,50 @@ export class AcpSessionRuntime {
     }
   }
 
-  #traceWire(direction, payload) {
-    if (!this.debugTrace) return;
-    try {
-      const dir = join(homedir(), ".dsh", "dsh-acp-client");
-      if (!this._traceDirReady) {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        this._traceDirReady = true;
-      }
-      const safeId = (this.dshSessionId || "default").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80);
-      const file = join(dir, `trace-${safeId}.jsonl`);
-      const line = JSON.stringify({ ts: Date.now(), dir: direction, agent: this.agentId, payload }) + "\n";
-      appendFileSync(file, line, { encoding: "utf8", mode: 0o600 });
-    } catch {}
+  #recordPermissionOutcome(id, outcome) {
+    if (this.permissionOutcomes.has(id)) this.permissionOutcomes.delete(id);
+    this.permissionOutcomes.set(id, outcome);
+    while (this.permissionOutcomes.size > MAX_PERMISSION_OUTCOMES) {
+      const oldest = this.permissionOutcomes.keys().next().value;
+      if (oldest === undefined) break;
+      this.permissionOutcomes.delete(oldest);
+    }
+  }
+
+  #capTerminals() {
+    if (this.terminals.size <= MAX_TERMINALS) return;
+    for (const [k, v] of this.terminals) {
+      if (this.terminals.size <= MAX_TERMINALS) break;
+      if (v && v.exitStatus !== undefined) this.terminals.delete(k);
+    }
+    while (this.terminals.size > MAX_TERMINALS) {
+      const oldest = this.terminals.keys().next().value;
+      if (oldest === undefined) break;
+      this.terminals.delete(oldest);
+    }
+  }
+
+  #capChildSessions() {
+    if (this.childSessions.size <= MAX_CHILD_SESSIONS) return;
+    for (const [k, v] of this.childSessions) {
+      if (this.childSessions.size <= MAX_CHILD_SESSIONS) break;
+      if (v && v.finished === true) this.childSessions.delete(k);
+    }
+    while (this.childSessions.size > MAX_CHILD_SESSIONS) {
+      const oldest = this.childSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.childSessions.delete(oldest);
+    }
+  }
+
+  #markReplayCompleted(sid) {
+    if (this.replayCompleted.has(sid)) this.replayCompleted.delete(sid);
+    this.replayCompleted.add(sid);
+    while (this.replayCompleted.size > MAX_CHILD_SESSIONS) {
+      const oldest = this.replayCompleted.values().next().value;
+      if (oldest === undefined) break;
+      this.replayCompleted.delete(oldest);
+    }
   }
 
   terminalOutputOf(sessionId, terminalId) {
@@ -650,31 +569,31 @@ export class AcpSessionRuntime {
       if (proto === "codebuddy" || (target.type === "terminal" && this.agentId === "codebuddy")) {
         const sessionId = trimmed(target.sessionId) || this.sessionId;
         if (!sessionId) return false;
-        void this.#request("_codebuddy.ai/session/cancelBackgroundTask", { sessionId, terminalId: id }).catch(() => {});
+        void this.#request("_codebuddy.ai/session/cancelBackgroundTask", { sessionId, terminalId: id }, 5_000).catch(() => {});
         return true;
       }
       if (proto === "grok" || target.type === "grok_task") {
         const sessionId = trimmed(target.sessionId) || this.sessionId;
         if (!sessionId) return false;
-        void this.#request("_x.ai/task/kill", { sessionId, taskId: id }).catch(() => {});
+        void this.#request("_x.ai/task/kill", { sessionId, taskId: id }, 5_000).catch(() => {});
         return true;
       }
       if (proto === "claude_async_task" || target.type === "async_task") {
         const sessionId = trimmed(target.sessionId) || this.sessionId;
         if (!sessionId) return false;
-        void this.#request("_session/async_task/stop", { sessionId, asyncTaskId: id }).catch(() => {});
+        void this.#request("_session/async_task/stop", { sessionId, asyncTaskId: id }, 5_000).catch(() => {});
         return true;
       }
       if (target.type === "terminal") {
         const sessionId = trimmed(target.sessionId) || this.sessionId;
         if (!sessionId) return false;
-        void this.#request("terminal/cancel", { sessionId, terminalId: id }).catch(() => {});
+        void this.#request("terminal/cancel", { sessionId, terminalId: id }, 5_000).catch(() => {});
         return true;
       }
       if (target.type === "tool_call") {
         const sessionId = trimmed(target.sessionId) || this.sessionId;
         if (!sessionId) return false;
-        void this.#request("tool_call/cancel", { sessionId, toolCallId: id }).catch(() => {});
+        void this.#request("tool_call/cancel", { sessionId, toolCallId: id }, 5_000).catch(() => {});
         return true;
       }
       if (target.type === "subagent") {
@@ -688,6 +607,7 @@ export class AcpSessionRuntime {
   }
 
   dispose() {
+    this.disposed = true;
     try { if (this.backgroundJobs && typeof this.backgroundJobs.close === "function") this.backgroundJobs.close("session closed"); } catch {}
     this.backgroundJobs = null;
     this.onSessionEvent = undefined;
@@ -762,6 +682,7 @@ export class AcpSessionRuntime {
   }
 
   async #ensureSession(workspace, { resume = false, persist = false, signal } = {}) {
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     if (this.child !== null && !this.exited && this._awaitingCancelAck !== null) {
       if (signal && signal.aborted) {
         throw Object.assign(new Error("cancelled"), { code: "cancelled" });
@@ -795,20 +716,29 @@ export class AcpSessionRuntime {
       if (signal && signal.aborted) {
         throw Object.assign(new Error("cancelled"), { code: "cancelled" });
       }
+      if (this.disposed) throw new WorkspaceError("disposed", "disposed");
       if (this._awaitingCancelAck !== null && !this.exited) this.#killChild();
     }
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     if (this.child !== null && !this.exited && this.cwd === workspace && this.sessionId) {
       return this.sessionResult;
     }
 
-    const saved = resume && this.sessionStore && typeof this.sessionStore.get === "function"
-      ? this.sessionStore.get(this.dshSessionId, this.agentId)
-      : undefined;
+    let saved;
+    if (resume && this.sessionStore && typeof this.sessionStore.get === "function") {
+      try { saved = this.sessionStore.get(this.dshSessionId, this.agentId); } catch {}
+    }
 
     if (this.child !== null) this.#killChild();
     await this.#spawn(workspace);
 
-    const init = await this.#request("initialize", initializeParams(this.agentId), INIT_TIMEOUT_MS);
+    let init;
+    try {
+      init = await this.#request("initialize", initializeParams(this.agentId), INIT_TIMEOUT_MS);
+    } catch (err) {
+      try { this.#killChild(); } catch {}
+      throw err;
+    }
     const negotiated = negotiateInitialize(init);
     this.generation = negotiated.generation;
     this.loadSessionSupported = negotiated.loadSession;
@@ -859,6 +789,7 @@ export class AcpSessionRuntime {
           if (timer !== undefined) clearTimeout(timer);
         }
         this.replaying = false;
+        this.replayCompleted.clear();
         if (this._replayDone === replayDone) this._replayDone = null;
         this.usageBaseline = null;
         this.permissionOutcomes.clear();
@@ -871,15 +802,22 @@ export class AcpSessionRuntime {
         this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(result));
         this.#emitCatalog(parsed);
         if (persist && this.sessionStore && typeof this.sessionStore.save === "function") {
-          this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: this.sessionId, cwd: workspace });
+          try {
+            this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: this.sessionId, cwd: workspace });
+          } catch {}
         }
         return result;
       } catch (err) {
         this.pendingUpdates.finish(reqId);
         this.replaying = false;
+        this.replayCompleted.clear();
         if (this._replayDone === replayDone) this._replayDone = null;
+        if (isCancelledError(err, signal)) {
+          try { this.#killChild(); } catch {}
+          throw err;
+        }
         if (this.sessionStore && typeof this.sessionStore.markFresh === "function") {
-          this.sessionStore.markFresh(this.dshSessionId, this.agentId);
+          try { this.sessionStore.markFresh(this.dshSessionId, this.agentId); } catch {}
         }
         try { this.#killChild(); } catch {}
         throw new SessionLoadError(redact(err && err.message ? err.message : String(err)), {
@@ -896,11 +834,13 @@ export class AcpSessionRuntime {
       created = await this.#request("session/new", { cwd: workspace, mcpServers: this.mcpServers }, INIT_TIMEOUT_MS);
     } catch (err) {
       this.pendingUpdates.finish(createReqId);
+      try { this.#killChild(); } catch {}
       throw err;
     }
     const sessionId = trimmed(created && created.sessionId);
     if (sessionId === "") {
       this.pendingUpdates.finish(createReqId);
+      try { this.#killChild(); } catch {}
       throw new Error("agent did not return a sessionId");
     }
     this.sessionId = sessionId;
@@ -916,7 +856,9 @@ export class AcpSessionRuntime {
     this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(created));
     this.#emitCatalog(parsed);
     if (persist && this.sessionStore && typeof this.sessionStore.save === "function") {
-      this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: sessionId, cwd: workspace });
+      try {
+        this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: sessionId, cwd: workspace });
+      } catch {}
     }
     return created;
   }
@@ -1036,8 +978,12 @@ export class AcpSessionRuntime {
       const rawKind = typeof (update && update.sessionUpdate) === "string" ? update.sessionUpdate : "";
 
       if (rawKind === "replay_complete") {
-        if (effectiveSid !== "") this.replayCompleted.add(effectiveSid);
-        if (isRoot) this.replaying = false;
+        if (isRoot) {
+          this.replaying = false;
+          this.replayCompleted.clear();
+        } else if (effectiveSid !== "" && this.replaying) {
+          this.#markReplayCompleted(effectiveSid);
+        }
         record({ type: "replay_complete", sessionId: effectiveSid });
         return;
       }
@@ -1049,6 +995,9 @@ export class AcpSessionRuntime {
       if (isRoot && (rawKind === "user_message" || rawKind === "user_message_chunk")) {
         turnStarted = true;
         return;
+      }
+      if (isRoot && !isSessionReplaying && ACTIVE_TURN_UPDATES.has(rawKind)) {
+        turnStarted = true;
       }
 
       let nextUpdate = update;
@@ -1071,6 +1020,11 @@ export class AcpSessionRuntime {
           if (isSessionReplaying) return;
           // Child session state_update NEVER resolves root turn!
           const status = normalizeSubagentStatus({ state, stopReason: stop }) || "running";
+          const prevChild = this.childSessions.get(updateSessionId);
+          if (prevChild) {
+            prevChild.finished = TERMINAL_SUBAGENT_STATUS.has(status);
+            this.#capChildSessions();
+          }
           const error = isObject(parsed.error)
             ? trimmed(parsed.error.message)
             : (trimmed(parsed.error) || trimmed(parsed.message));
@@ -1084,6 +1038,11 @@ export class AcpSessionRuntime {
           });
           return;
         }
+        if (state && state !== "idle") {
+          turnStarted = true;
+          pendingIdleReason = undefined;
+          clearIdleTimers();
+        }
         if (Array.isArray(update && update.background)) {
           rootBackgroundIds.clear();
           for (const item of update.background) {
@@ -1094,7 +1053,7 @@ export class AcpSessionRuntime {
               rootOpenTools.delete(bgId);
             }
           }
-          if (rootOpenTools.size === 0 && pendingIdleReason !== undefined) {
+          if (state !== "idle" && rootOpenTools.size === 0 && pendingIdleReason !== undefined) {
             considerIdle(pendingIdleReason);
           }
         }
@@ -1105,10 +1064,6 @@ export class AcpSessionRuntime {
           if (stateUsage !== null) this.#noteStateUsage(stateUsage, record);
           considerIdle(stop || "end_turn");
           return;
-        }
-        if (state && state !== "idle") {
-          turnStarted = true;
-          clearIdleTimers();
         }
         return;
       }
@@ -1149,6 +1104,7 @@ export class AcpSessionRuntime {
         const key = `${effectiveSid}::${event.terminalId}`;
         const nextTerm = applyTerminalUpdate(this.terminals.get(key), event.raw);
         this.terminals.set(key, nextTerm);
+        this.#capTerminals();
         record({
           type: "terminal",
           sessionId: effectiveSid,
@@ -1168,10 +1124,12 @@ export class AcpSessionRuntime {
           event.hasState = false;
           delete event.cancellable;
           event.hasCapabilities = false;
-        } else if (event.hasCapabilities) {
-          this.childSessions.set(event.childSessionId, { cancellable: event.cancellable === true });
-        } else if (!this.childSessions.has(event.childSessionId)) {
-          this.childSessions.set(event.childSessionId, { cancellable: false });
+        } else {
+          const prev = this.childSessions.get(event.childSessionId);
+          const cancellable = event.hasCapabilities ? event.cancellable === true : Boolean(prev && prev.cancellable);
+          const finished = event.status ? TERMINAL_SUBAGENT_STATUS.has(event.status) : Boolean(prev && prev.finished);
+          this.childSessions.set(event.childSessionId, { cancellable, finished });
+          this.#capChildSessions();
         }
       }
 
@@ -1229,6 +1187,7 @@ export class AcpSessionRuntime {
       this.#notePromptUsage(result, record);
 
       if (this.generation === 2 && v2Idle !== undefined) {
+        turnStarted = true;
         stopReason = await v2Idle.promise;
       }
       this._v2TurnActive = false;
@@ -1247,6 +1206,7 @@ export class AcpSessionRuntime {
   }
 
   async #spawn(workspace) {
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const env = agentEnv(process.env, this.env);
     let child;
     try {
@@ -1254,11 +1214,15 @@ export class AcpSessionRuntime {
         cwd: workspace,
         env,
         stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
         windowsHide: true
       });
     } catch (err) {
       throw new Error(explainAgentError(err, this.command, this.loginName));
     }
+
+    const spawnGen = ++this._spawnGen;
+    const isCurrent = () => this._spawnGen === spawnGen && this.child === child;
 
     this.child = child;
     this.exited = false;
@@ -1267,28 +1231,64 @@ export class AcpSessionRuntime {
     this.writer = child.stdin;
 
     child.stdin.on("error", (err) => {
+      if (!isCurrent()) return;
       this.lastError = redact(`stdin: ${err && err.message ? err.message : err}`);
     });
+    child.stdout.on("error", (err) => {
+      if (!isCurrent()) return;
+      this.lastError = redact(`stdout: ${err && err.message ? err.message : err}`);
+    });
+    child.stderr.on("error", (err) => {
+      if (!isCurrent()) return;
+      this.lastError = redact(`stderr: ${err && err.message ? err.message : err}`);
+    });
 
-    const decoder = new FrameDecoder((msg) => this.#onMessage(msg), {
+    const decoder = new FrameDecoder((msg) => {
+      if (!isCurrent()) return;
+      this.#onMessage(msg);
+    }, {
       maxFrameBytes: MAX_FRAME_BYTES,
       onOverflow: (reason) => {
+        if (!isCurrent()) return;
         this.lastError = redact(`stdout: ${reason}`);
         try { this.#killChild(); } catch {}
       },
       onError: (err) => {
+        if (!isCurrent()) return;
         this.lastError = redact(`message handler: ${err && err.message ? err.message : err}`);
       }
     });
 
-    child.stdout.on("data", (chunk) => decoder.push(chunk));
-    child.stderr.on("data", (chunk) => this.stderr.push(chunk));
+    child.stdout.on("data", (chunk) => {
+      if (!isCurrent()) return;
+      decoder.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      if (!isCurrent()) return;
+      this.stderr.push(chunk);
+    });
 
     let closed = false;
-    const onClose = (code, signal) => {
+    let exitFallbackTimer;
+    const clearExitFallback = () => {
+      if (exitFallbackTimer !== undefined) {
+        clearTimeout(exitFallbackTimer);
+        exitFallbackTimer = undefined;
+      }
+      if (this._clearExitFallback === clearExitFallback) this._clearExitFallback = null;
+    };
+    this._clearExitFallback = clearExitFallback;
+
+    const onClose = (code, signal, { fromFallback = false } = {}) => {
+      clearExitFallback();
       if (closed) return;
       closed = true;
-      if (this.child !== null && this.child !== child) return;
+      if (!isCurrent()) return;
+      if (fromFallback) {
+        try { child.stdin?.destroy(); } catch {}
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+      }
       this.exited = true;
       const reason = formatProcessExit({
         code,
@@ -1309,33 +1309,49 @@ export class AcpSessionRuntime {
       this.pendingUpdates.clear();
       this.replayCompleted.clear();
       if (this.child === child) this.child = null;
-      if (this.onTermination) {
+      if (!this.disposed && this.onTermination) {
         try { this.onTermination(exited); } catch {}
       }
     };
 
     child.once("error", (err) => {
+      if (!isCurrent()) return;
       this._spawnFailure = explainAgentError(err, this.command, this.loginName);
       onClose(null, null);
     });
-    child.once("exit", (code, signal) => onClose(code, signal));
+    child.once("exit", (code, signal) => {
+      if (closed || !isCurrent()) return;
+      if (exitFallbackTimer === undefined) {
+        exitFallbackTimer = setTimeout(() => {
+          exitFallbackTimer = undefined;
+          onClose(code, signal, { fromFallback: true });
+        }, 250);
+        if (typeof exitFallbackTimer.unref === "function") exitFallbackTimer.unref();
+      }
+    });
     child.once("close", (code, signal) => onClose(code, signal));
   }
 
   #dispatchSessionUpdate(params, { fromStaging = false } = {}) {
-    if (!fromStaging && this.pendingUpdates.stage(params)) return;
     const { sessionId: updateSessionId, update } = unwrapUpdateParams(params);
+    const rawKind = typeof (update && update.sessionUpdate) === "string" ? update.sessionUpdate : "";
+    if (!fromStaging && this.pendingUpdates.hasPending()) {
+      if (this.replaying && isReplayConversationUpdate(rawKind)) return;
+      if (this.pendingUpdates.stage(params)) return;
+    }
     const effectiveSid = updateSessionId || this.sessionId || "";
     const isRoot = this.#isRootSession(updateSessionId);
 
     if (update && update.sessionUpdate === "replay_complete") {
-      if (effectiveSid !== "") this.replayCompleted.add(effectiveSid);
       if (isRoot) {
         this.replaying = false;
+        this.replayCompleted.clear();
         if (this._replayDone !== null) {
           this._replayDone.resolve();
           this._replayDone = null;
         }
+      } else if (effectiveSid !== "" && this.replaying) {
+        this.#markReplayCompleted(effectiveSid);
       }
     }
     if (isRoot && this._awaitingCancelAck !== null && (this._awaitingCancelAck === "v2" || this.generation === 2) && update && update.sessionUpdate === "state_update" && update.state === "idle") {
@@ -1357,7 +1373,6 @@ export class AcpSessionRuntime {
   #onMessage(message) {
     if (!isObject(message)) return;
     this.lastActivityAt = Date.now();
-    this.#traceWire("in", message);
 
     if (Object.hasOwn(message, "id") && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) {
       if (this._awaitingCancelAck !== null && message.id === this._awaitingCancelAck) {
@@ -1418,29 +1433,36 @@ export class AcpSessionRuntime {
   }
 
   #onPermissionRequest(rpcId, params) {
+    if (typeof this._onPermission !== "function") {
+      try { this.#respond(rpcId, cancelledOutcome()); } catch {}
+      return;
+    }
     const view = permissionView(params, String(rpcId));
-    const id = `${this.connectionId}:perm:${String(rpcId)}`;
+    const id = `${this.connectionId}:perm:${++this._interactionSeq}:${String(rpcId)}`;
+    const finish = (result, reason = "resolved") => {
+      if (entry.settled) return;
+      entry.settled = true;
+      if (entry.timer !== undefined) { clearTimeout(entry.timer); entry.timer = undefined; }
+      const outcome = result && result.outcome && typeof result.outcome.outcome === "string"
+        ? { outcome: result.outcome.outcome, optionId: result.outcome.optionId }
+        : { outcome: "cancelled" };
+      this.#recordPermissionOutcome(id, outcome);
+      try { this.#respond(rpcId, result); } catch {}
+      if (reason !== "resolved" && typeof this._onPermission === "function") {
+        try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
+      }
+    };
     const entry = {
       view,
       rpcId,
       timer: undefined,
+      settled: false,
+      settling: false,
+      finish,
       settle: (result, reason = "resolved") => {
-        if (!this.permissions.has(id)) return;
+        if (this.permissions.get(id) !== entry) return;
         this.permissions.delete(id);
-        if (entry.timer !== undefined) clearTimeout(entry.timer);
-        const outcome = result && result.outcome && typeof result.outcome.outcome === "string"
-          ? { outcome: result.outcome.outcome, optionId: result.outcome.optionId }
-          : { outcome: "cancelled" };
-        this.permissionOutcomes.set(id, outcome);
-        while (this.permissionOutcomes.size > 256) {
-          const oldest = this.permissionOutcomes.keys().next().value;
-          if (oldest === undefined) break;
-          this.permissionOutcomes.delete(oldest);
-        }
-        try { this.#respond(rpcId, result); } catch {}
-        if (reason !== "resolved" && typeof this._onPermission === "function") {
-          try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
-        }
+        finish(result, reason);
       }
     };
     if (this.permissionTimeoutMs > 0) {
@@ -1448,12 +1470,14 @@ export class AcpSessionRuntime {
       if (typeof entry.timer.unref === "function") entry.timer.unref();
     }
     this.permissions.set(id, entry);
-    if (typeof this._onPermission === "function") {
-      this._onPermission(permissionEvent(id, view));
-    }
+    this._onPermission(permissionEvent(id, view));
   }
 
   #onCodeBuddyQuestionRequest(rpcId, params) {
+    if (typeof this._onPermission !== "function") {
+      try { this.#respond(rpcId, { outcome: "cancelled" }); } catch {}
+      return;
+    }
     const raw = isObject(params) ? params : {};
     const schema = isObject(raw.schema) ? raw.schema : {};
     const list = Array.isArray(schema.questions) ? schema.questions : [];
@@ -1474,19 +1498,19 @@ export class AcpSessionRuntime {
       byIndex: false,
       questionProtocol: "codebuddy-ext"
     };
-    const id = `${this.connectionId}:perm:${String(rpcId)}`;
+    const id = `${this.connectionId}:perm:${++this._interactionSeq}:${String(rpcId)}`;
     const entry = {
       view,
       rpcId,
       timer: undefined,
       settle: (result, reason = "resolved") => {
-        if (!this.permissions.has(id)) return;
+        if (this.permissions.get(id) !== entry) return;
         this.permissions.delete(id);
-        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        if (entry.timer !== undefined) { clearTimeout(entry.timer); entry.timer = undefined; }
         const wire = result && typeof result === "object" && typeof result.outcome === "string"
           ? result
           : { outcome: "cancelled" };
-        this.permissionOutcomes.set(id, { outcome: wire.outcome });
+        this.#recordPermissionOutcome(id, { outcome: wire.outcome });
         try { this.#respond(rpcId, wire); } catch {}
         if (reason !== "resolved" && typeof this._onPermission === "function") {
           try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
@@ -1498,12 +1522,14 @@ export class AcpSessionRuntime {
       if (typeof entry.timer.unref === "function") entry.timer.unref();
     }
     this.permissions.set(id, entry);
-    if (typeof this._onPermission === "function") {
-      this._onPermission(permissionEvent(id, view));
-    }
+    this._onPermission(permissionEvent(id, view));
   }
 
   #onElicitationRequest(rpcId, params) {
+    if (typeof this._onPermission !== "function") {
+      try { this.#respond(rpcId, { action: "cancel" }); } catch {}
+      return;
+    }
     let form;
     try {
       form = formOf(params);
@@ -1515,15 +1541,15 @@ export class AcpSessionRuntime {
       });
       return;
     }
-    const id = `${this.connectionId}:elic:${String(rpcId)}`;
+    const id = `${this.connectionId}:elic:${++this._interactionSeq}:${String(rpcId)}`;
     const entry = {
       form,
       rpcId,
       timer: undefined,
       settle: (result, reason = "resolved") => {
-        if (!this.elicitations.has(id)) return;
+        if (this.elicitations.get(id) !== entry) return;
         this.elicitations.delete(id);
-        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        if (entry.timer !== undefined) { clearTimeout(entry.timer); entry.timer = undefined; }
         try { this.#respond(rpcId, result); } catch {}
         if (reason !== "resolved" && typeof this._onPermission === "function") {
           try { this._onPermission({ type: "interaction_closed", id, reason }); } catch {}
@@ -1535,15 +1561,13 @@ export class AcpSessionRuntime {
       if (typeof entry.timer.unref === "function") entry.timer.unref();
     }
     this.elicitations.set(id, entry);
-    if (typeof this._onPermission === "function") {
-      this._onPermission({
-        type: "elicitation",
-        id,
-        sessionId: trimmed(params && params.sessionId),
-        title: form.message || trimmed(params && params.message) || "需要填写表单",
-        form
-      });
-    }
+    this._onPermission({
+      type: "elicitation",
+      id,
+      sessionId: trimmed(params && params.sessionId),
+      title: form.message || trimmed(params && params.message) || "需要填写表单",
+      form
+    });
   }
 
   #onCancelRequest(params) {
@@ -1552,6 +1576,12 @@ export class AcpSessionRuntime {
     for (const entry of [...this.permissions.values()]) {
       if (entry.rpcId === reqId || String(entry.rpcId) === String(reqId)) {
         try { entry.settle(cancelledOutcome(), "cancelled"); } catch {}
+      }
+    }
+    for (const entry of [...this.settlingPermissions]) {
+      if (entry.rpcId === reqId || String(entry.rpcId) === String(reqId)) {
+        entry.cancelled = true;
+        try { entry.finish(cancelledOutcome(), "cancelled"); } catch {}
       }
     }
     for (const entry of [...this.elicitations.values()]) {
@@ -1601,6 +1631,11 @@ export class AcpSessionRuntime {
       try { entry.settle(cancelledOutcome(), "cancelled"); } catch {}
     }
     this.permissions.clear();
+    for (const entry of [...this.settlingPermissions]) {
+      entry.cancelled = true;
+      try { entry.finish(cancelledOutcome(), "cancelled"); } catch {}
+    }
+    this.settlingPermissions.clear();
     for (const entry of [...this.elicitations.values()]) {
       try { entry.settle({ action: "cancel" }, "cancelled"); } catch {}
     }
@@ -1640,7 +1675,6 @@ export class AcpSessionRuntime {
     if (this.writer.writableLength + Buffer.byteLength(payload, "utf8") > MAX_WRITE_BUFFER) {
       throw new Error("agent stdin is not draining");
     }
-    this.#traceWire("out", message);
     try {
       this.writer.write(payload, (error) => {
         if (error) this.lastError = redact(`stdin: ${error.message}`);
@@ -1682,9 +1716,24 @@ export class AcpSessionRuntime {
     this.#emitCatalog(parsed);
   }
 
+  #signalChild(child, sig) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+      try { process.kill(-child.pid, sig); return; } catch {}
+    }
+    try { child.kill(sig); } catch {}
+  }
+
   #killChild() {
+    this._spawnGen += 1;
+    if (this._clearExitFallback) {
+      try { this._clearExitFallback(); } catch {}
+      this._clearExitFallback = null;
+    }
     const child = this.child;
     this.child = null;
+    this.exited = true;
+    this.writer = null;
     this.sessionId = null;
     this.sessionResult = null;
     this.availableCommands = null;
@@ -1709,18 +1758,25 @@ export class AcpSessionRuntime {
       this._replayDone = null;
     }
     this.replaying = false;
-    this.writer = null;
-    if (child === null || child.killed) {
-      this.exited = true;
-      return;
-    }
-    try { child.kill("SIGTERM"); } catch {}
-    const killer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1000);
+    const killedErr = Object.assign(new Error(this.disposed ? "disposed" : "agent process killed"), { code: "exited" });
+    this.#rejectPermissions();
+    this.#rejectPending(killedErr);
+    if (this._v2Idle && !this._v2Idle.settled) this._v2Idle.reject(killedErr);
+    if (child === null) return;
+    try { child.stdout?.removeAllListeners("data"); } catch {}
+    try { child.stderr?.removeAllListeners("data"); } catch {}
+    try { child.removeAllListeners("error"); child.removeAllListeners("exit"); child.removeAllListeners("close"); } catch {}
+    child.on("error", () => {});
+    try { child.stdin?.destroy(); } catch {}
+    try { child.stdout?.destroy(); } catch {}
+    try { child.stderr?.destroy(); } catch {}
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    this.#signalChild(child, "SIGTERM");
+    const killer = setTimeout(() => this.#signalChild(child, "SIGKILL"), 1000);
     if (typeof killer.unref === "function") killer.unref();
     const clearKiller = () => clearTimeout(killer);
     child.once("exit", clearKiller);
     child.once("close", clearKiller);
-    this.exited = true;
   }
 }
 

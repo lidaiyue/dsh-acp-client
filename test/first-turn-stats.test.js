@@ -76,7 +76,7 @@ test("resolveAcpContextWindow prioritizes live per-model window over catalog, de
   assert.equal(resolveAcpContextWindow({ director: mockDirector, catalog: mockCatalog, provider: "codebuddy", modelId: "m-live" }), 262_144);
   assert.equal(resolveAcpContextWindow({ director: mockDirector, catalog: mockCatalog, provider: "codebuddy", modelId: "m-cached" }), 196_608);
   assert.equal(resolveAcpContextWindow({ director: {}, catalog: undefined, provider: "grok", modelId: "grok-beta" }), 256_000);
-  assert.equal(resolveAcpContextWindow({ director: mockDirector, catalog: undefined, provider: "codebuddy", modelId: "m-unknown" }), 128_000);
+  assert.equal(resolveAcpContextWindow({ director: mockDirector, catalog: undefined, provider: "codebuddy", modelId: "m-unknown" }), undefined);
 });
 
 test("TurnMachine backfills request/context on live usage_update and keeps TurnRegistry liveStats", async () => {

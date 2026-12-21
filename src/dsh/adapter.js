@@ -47,12 +47,11 @@ function agentOf(ctx, options) {
 }
 
 function selectedModelId(options) {
-  const fromCfg = trimmed(options && options.config && options.config.model);
-  return fromCfg || trimmed(options && options.model);
+  return trimmed(options && options.config && options.config.model) || trimmed(options && options.model);
 }
 
 function selectedReasoningEffort(options) {
-  return trimmed(options && options.reasoningEffort) || trimmed(options && options.config && options.config.reasoningEffort);
+  return trimmed(options && options.config && options.config.reasoningEffort) || trimmed(options && options.reasoningEffort);
 }
 
 export function resolveAcpContextWindow({ director, catalog, provider, modelInfo, modelId = "" } = {}) {
@@ -70,10 +69,6 @@ export function resolveAcpContextWindow({ director, catalog, provider, modelInfo
   }
   const def = defaultContextWindow(provider, id);
   if (typeof def === "number" && Number.isFinite(def) && def > 0) return Math.round(def);
-  const reported = director && typeof director.contextWindowOf === "function"
-    ? director.contextWindowOf(provider)
-    : (director && director.reportedContextWindow);
-  if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) return Math.round(reported);
   return undefined;
 }
 
@@ -94,9 +89,26 @@ function displayNameOf(agent, options, config) {
 function agentIdOf(agent, options, config) {
   const fromPreset = agentByPreset(presetOf(agent), config);
   if (fromPreset) return fromPreset.id;
-  const fromProvider = agentByProvider(options && options.provider, config);
-  if (fromProvider) return fromProvider.id;
+  const rawProvider = trimmed(options && options.provider);
+  if (rawProvider !== "") {
+    const fromProvider = agentByProvider(rawProvider, config);
+    return fromProvider ? fromProvider.id : undefined;
+  }
   return CODEBUDDY_ID;
+}
+
+async function cleanupAndDelete(registry, sessionId, turn, abortReason) {
+  if (!turn) return;
+  try {
+    if (abortReason && !turn.settled && typeof turn.abort === "function") {
+      try { turn.abort(abortReason); } catch {}
+    }
+    if (typeof turn.cleanup === "function") await turn.cleanup();
+  } finally {
+    if (registry && typeof registry.delete === "function") {
+      registry.delete(sessionId, turn);
+    }
+  }
 }
 
 async function* emitTitle(options, label = "ACP") {
@@ -113,16 +125,11 @@ export async function* streamTurn(options, deps = {}) {
   const config = deps.config || {};
   const agent = agentOf(ctx, options);
   const registry = deps.turnRegistry || DEFAULT_REGISTRY;
-  const sessionId = agent && agent.id !== undefined
+  const sessionId = agent && agent.id !== undefined && agent.id !== null && String(agent.id) !== ""
     ? String(agent.id)
-    : String(options && options.sessionId ? options.sessionId : "default");
-
-  if (signal !== undefined && signal.aborted) {
-    const stale = registry.get(sessionId);
-    if (stale) { stale.abort("cancelled"); await stale.cleanup(); }
-    yield finishAborted();
-    return;
-  }
+    : (options && options.sessionId !== undefined && options.sessionId !== null && String(options.sessionId) !== ""
+      ? String(options.sessionId)
+      : "default");
 
   const label = displayNameOf(agent, options, config);
   const agentId = agentIdOf(agent, options, config);
@@ -137,12 +144,29 @@ export async function* streamTurn(options, deps = {}) {
     return;
   }
 
+  if (agentId === undefined) {
+    yield finishError(`Unknown ACP provider: ${trimmed(options && options.provider)}`, "INVALID_ARGS");
+    return;
+  }
+
+  if (signal !== undefined && signal.aborted) {
+    const stale = registry.get(sessionId);
+    if (stale && stale.signal === signal) {
+      await cleanupAndDelete(registry, sessionId, stale, "cancelled");
+    }
+    yield finishAborted();
+    return;
+  }
+
+  const hasGen = typeof registry.nextGeneration === "function" && typeof registry.isCurrentGeneration === "function";
+  const gen = hasGen ? registry.nextGeneration(sessionId) : undefined;
+  const isSuperseded = () => hasGen && !registry.isCurrentGeneration(sessionId, gen);
+
   let turn = registry.get(sessionId);
   if (turn !== undefined && turn.signal !== signal) {
-    if (!turn.settled) turn.abort("superseded");
-    await turn.cleanup();
+    await cleanupAndDelete(registry, sessionId, turn, "superseded");
     turn = undefined;
-    if (signal !== undefined && signal.aborted) {
+    if ((signal !== undefined && signal.aborted) || isSuperseded()) {
       yield finishAborted();
       return;
     }
@@ -153,10 +177,9 @@ export async function* streamTurn(options, deps = {}) {
     if (nextKey !== "" && nextKey !== turn.promptKey) {
       const nextContent = userTurnContent(options && options.messages);
       if (hasUserPrompt(nextContent)) {
-        if (!turn.settled) turn.abort("superseded");
-        await turn.cleanup();
+        await cleanupAndDelete(registry, sessionId, turn, "superseded");
         turn = undefined;
-        if (signal !== undefined && signal.aborted) {
+        if ((signal !== undefined && signal.aborted) || isSuperseded()) {
           yield finishAborted();
           return;
         }
@@ -194,18 +217,41 @@ export async function* streamTurn(options, deps = {}) {
     try {
       prompt = await acpPromptFromContent(content, { attachments: serviceOf(ctx, "attachments"), signal });
     } catch (err) {
+      if ((signal !== undefined && signal.aborted) || isSuperseded()) {
+        yield finishAborted();
+        return;
+      }
       yield finishError(err instanceof ImagePromptError ? err.message : IMAGE_READ_ERROR, "INVALID_ARGS");
+      return;
+    }
+    if ((signal !== undefined && signal.aborted) || isSuperseded()) {
+      yield finishAborted();
       return;
     }
     if (!acpPromptHasContent(prompt)) {
       yield finishError(noPromptMessage(label), "INVALID_ARGS");
       return;
     }
+    const superseded = registry.get(sessionId);
+    if (superseded !== undefined) {
+      await cleanupAndDelete(registry, sessionId, superseded, "superseded");
+      if ((signal !== undefined && signal.aborted) || isSuperseded()) {
+        yield finishAborted();
+        return;
+      }
+    }
 
-    const host = director.hostFor(sessionId, agentId);
-    const subagentRouter = typeof director.routerFor === "function"
-      ? director.routerFor(sessionId, agentId)
-      : undefined;
+    let host;
+    let subagentRouter;
+    try {
+      host = director.hostFor(sessionId, agentId);
+      subagentRouter = typeof director.routerFor === "function"
+        ? director.routerFor(sessionId, agentId)
+        : undefined;
+    } catch (err) {
+      yield finishError(err && err.message ? String(err.message) : `${label} failed to initialize host`, "PROVIDER");
+      return;
+    }
     const modelId = selectedModelId(options);
     const catalog = catalogFromDeps(deps, agentId);
     const modelInfo = catalog && typeof catalog.list === "function"
@@ -218,25 +264,35 @@ export async function* streamTurn(options, deps = {}) {
       modelInfo,
       modelId
     });
-    turn = new TurnMachine({
-      host,
-      sessionId,
-      agent,
-      ctx,
-      label,
-      signal,
-      registry,
-      subagentRouter,
-      ...(Number.isFinite(config.retryBackoffMs) ? { retryBackoffMs: config.retryBackoffMs } : {}),
-      ...(Number.isFinite(config.maxPromptAttempts) ? { maxPromptAttempts: config.maxPromptAttempts } : {}),
-      prompt,
-      promptKey,
-      cwd,
-      model: modelId,
-      reasoningEffort: selectedReasoningEffort(options),
-      ...(catalog !== undefined ? { modelCatalog: catalog } : {}),
-      ...(contextWindow !== undefined ? { contextWindow } : {})
-    });
+    try {
+      turn = new TurnMachine({
+        host,
+        sessionId,
+        agent,
+        ctx,
+        label,
+        signal,
+        registry,
+        subagentRouter,
+        ...(Number.isFinite(config.retryBackoffMs) ? { retryBackoffMs: config.retryBackoffMs } : {}),
+        ...(Number.isFinite(config.maxPromptAttempts) ? { maxPromptAttempts: config.maxPromptAttempts } : {}),
+        prompt,
+        promptKey,
+        cwd,
+        model: modelId,
+        reasoningEffort: selectedReasoningEffort(options),
+        ...(catalog !== undefined ? { modelCatalog: catalog } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {})
+      });
+    } catch (err) {
+      yield finishError(err && err.message ? String(err.message) : `${label} failed to start turn`, "PROVIDER");
+      return;
+    }
+    if (isSuperseded()) {
+      await cleanupAndDelete(registry, sessionId, turn, "superseded");
+      yield finishAborted();
+      return;
+    }
     registry.set(sessionId, turn);
   }
 

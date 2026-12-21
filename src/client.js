@@ -26,9 +26,10 @@ window.__ModuleLoader__.load({
     const UPDATES_PATH = "/plugins/dsh-acp-client/updates";
     const UPDATES_CHECK_PATH = "/plugins/dsh-acp-client/updates/check";
     const UPDATES_APPLY_PATH = "/plugins/dsh-acp-client/updates/apply";
+    const QUOTA_STATUS_PATH = "/plugins/dsh-acp-client/quota/status";
+    const PRESETS_PATH = "/plugins/dsh-acp-client/presets";
 
-    const LIVE_POLL_MS = 600;
-    const PASSIVE_CHECK_DELAY_MS = 3000;
+    const LIVE_POLL_MS = 2000;
     const COMMAND_CLIENT_CACHE_TTL_MS = 15000;
     const COMMAND_FALLBACK_RETRY_MS = 3000;
 
@@ -43,6 +44,20 @@ window.__ModuleLoader__.load({
       minimax: "minimax",
       qianwen: "qianwen"
     };
+
+    const QUOTA_AGENT_IDS = ["codebuddy", "claude", "codex", "grok", "agy", "kimi", "glm", "minimax", "qianwen"];
+    const QUOTA_PENDING_POLL_MS = 1500;
+    const QUOTA_RESET_REFRESH_DELAY_MS = 2500;
+    const QUOTA_FETCH_CONCURRENCY = 4;
+
+    function fetchWithTimeout(url, init, timeoutMs = 15000) {
+      const next = init && typeof init === "object" ? { ...init } : {};
+      if (timeoutMs > 0 && next.signal === undefined
+        && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        try { next.signal = AbortSignal.timeout(timeoutMs); } catch {}
+      }
+      return fetch(url, next);
+    }
 
     const DEFAULT_ACP_AGENT_NAMES = {
       codebuddy: "CodeBuddy",
@@ -98,7 +113,51 @@ window.__ModuleLoader__.load({
         refreshRowModels: "刷新模型",
         refreshingModels: "刷新中…",
         refreshModelsSummary: "已刷新 {ok}/{total} 个 Agent 的模型列表",
-        refreshModelsFailed: "刷新模型失败"
+        refreshModelsFailed: "刷新模型失败",
+        quotaLoading: "读取额度…",
+        quotaUnavailable: "额度不可用",
+        quotaRefreshing: "刷新中…",
+        quotaRefreshed: "已刷新",
+        quotaRefreshFailed: "刷新失败",
+        quotaResetSoon: "即将重置",
+        quotaResetDH: "{d}天 {h}小时后重置",
+        quotaResetHM: "{h}小时 {m}分钟后重置",
+        quotaResetM: "{m}分钟后重置",
+        quotaResetS: "{n}秒后重置",
+        quotaNoKey: "未配置 Key",
+        quotaSignedOut: "未登录",
+        quotaNoKeyHint: "设 ZAI_API_KEY",
+        quotaSignedOutGrok: "运行 grok login",
+        quotaSignedOutCodex: "需 openai-codex 登录",
+        quotaSignedOutAgy: "打开 agy 登录",
+        quotaSignedOutClaude: "运行 claude login",
+        quotaSignedOutKimi: "打开 Kimi CLI 刷新登录",
+        quotaSignedOutMinimax: "打开 MiniMax Code 刷新登录",
+        quotaSignedOutQianwen: "打开 Qwen Code 登录",
+        quotaSignedOutCodebuddy: "打开 CodeBuddy 登录",
+        quotaWeek: "周",
+        quotaMonth: "月",
+        quotaDay: "天",
+        quotaWindow: "窗口",
+        quotaWeeks: "{n} 周",
+        quotaDays: "{n} 天",
+        quotaHours: "{n} 小时",
+        quotaMinutes: "{n} 分钟",
+        quotaLeft: "{label}剩 {pct}",
+        quotaRefreshTitle: "点击刷新{name}额度",
+        quotaRefreshingTitle: "正在刷新{name}额度",
+        quotaCreditsLeft: "剩余积分",
+        quotaCreditsSoon: "{n} 分 3 天内到期",
+        quotaNearestExpiry: "最近到期",
+        quotaSoonLabel: "临期",
+        quotaExpiresDays: "{n} 天后到期",
+        quotaExpiresHours: "{n} 小时后到期",
+        quotaExpired: "已到期",
+        quotaLocalMonth: "本月用量",
+        quotaLocalToday: "今日用量",
+        quotaLocalRequests: "本月请求",
+        quotaPendingCompleting: "完整额度补齐中…",
+        quotaUpdatedAt: "{time} 更新"
       },
       en: {
         updatesNav: "ACP Updates",
@@ -137,7 +196,51 @@ window.__ModuleLoader__.load({
         refreshRowModels: "Refresh Models",
         refreshingModels: "Refreshing…",
         refreshModelsSummary: "Refreshed models for {ok}/{total} agents",
-        refreshModelsFailed: "Failed to refresh models"
+        refreshModelsFailed: "Failed to refresh models",
+        quotaLoading: "Loading quota…",
+        quotaUnavailable: "Quota unavailable",
+        quotaRefreshing: "Refreshing…",
+        quotaRefreshed: "Refreshed",
+        quotaRefreshFailed: "Refresh failed",
+        quotaResetSoon: "Resets soon",
+        quotaResetDH: "Resets in {d}d {h}h",
+        quotaResetHM: "Resets in {h}h {m}m",
+        quotaResetM: "Resets in {m}m",
+        quotaResetS: "Resets in {n}s",
+        quotaNoKey: "No API key",
+        quotaSignedOut: "Signed out",
+        quotaNoKeyHint: "Set ZAI_API_KEY",
+        quotaSignedOutGrok: "Run grok login",
+        quotaSignedOutCodex: "Sign in to openai-codex",
+        quotaSignedOutAgy: "Sign in with agy",
+        quotaSignedOutClaude: "Run claude login",
+        quotaSignedOutKimi: "Refresh sign-in in Kimi CLI",
+        quotaSignedOutMinimax: "Refresh sign-in in MiniMax Code",
+        quotaSignedOutQianwen: "Sign in with Qwen Code",
+        quotaSignedOutCodebuddy: "Sign in to CodeBuddy",
+        quotaWeek: "Week",
+        quotaMonth: "Month",
+        quotaDay: "Day",
+        quotaWindow: "Window",
+        quotaWeeks: "{n}w",
+        quotaDays: "{n}d",
+        quotaHours: "{n}h",
+        quotaMinutes: "{n}m",
+        quotaLeft: "{label} {pct} left",
+        quotaRefreshTitle: "Click to refresh {name} quota",
+        quotaRefreshingTitle: "Refreshing {name} quota",
+        quotaCreditsLeft: "Credits left",
+        quotaCreditsSoon: "{n} credits expire within 3 days",
+        quotaNearestExpiry: "Expires",
+        quotaSoonLabel: "Expiring",
+        quotaExpiresDays: "Expires in {n}d",
+        quotaExpiresHours: "Expires in {n}h",
+        quotaExpired: "Expired",
+        quotaLocalMonth: "This month",
+        quotaLocalToday: "Today",
+        quotaLocalRequests: "Requests",
+        quotaPendingCompleting: "Completing full quota…",
+        quotaUpdatedAt: "Updated {time}"
       }
     };
 
@@ -281,7 +384,107 @@ window.__ModuleLoader__.load({
       ".dsh-acp-popover-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px; border-radius: 8px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); }",
       ".dsh-acp-popover-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; border-top: 0.5px solid var(--dsw-alias-border-l2); }",
       ".dsh-acp-output { margin-top: 4px; padding: 6px 8px; border-radius: 6px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover)); font-family: monospace; font-size: 11px; white-space: pre-wrap; max-height: 120px; overflow-y: auto; }",
-      '[class*="itemDesc"]:empty, [class*="cardDesc"]:empty { display: none; }'
+      '[class*="itemDesc"]:empty, [class*="cardDesc"]:empty { display: none; }',
+      ".dsh-acp-quota-row {",
+      "  display: inline-flex;",
+      "  align-items: center;",
+      "  gap: 6px;",
+      "  min-width: 0;",
+      "}",
+      ".dsh-acp-quota-chip {",
+      "  box-sizing: border-box;",
+      "  display: flex;",
+      "  align-items: center;",
+      "  justify-content: center;",
+      "  width: 80px;",
+      "  margin: 0;",
+      "  padding: 4px 6px;",
+      "  border: 1px solid var(--dsw-alias-border-l2);",
+      "  border-radius: 7px;",
+      "  background: var(--dsw-alias-bg-layer-1);",
+      "  color: var(--dsw-alias-label-primary);",
+      "  font: inherit;",
+      "  text-align: center;",
+      "  cursor: pointer;",
+      "  position: relative;",
+      "  z-index: 1;",
+      "  transition: background-color .12s, border-color .12s, transform .08s, opacity .12s;",
+      "}",
+      ".dsh-acp-quota-chip:not([data-status=ok]) {",
+      "  width: auto;",
+      "  min-width: 80px;",
+      "}",
+      ".dsh-acp-quota-chip:hover {",
+      "  z-index: 2;",
+      "  background: var(--dsw-alias-interactive-bg-hover);",
+      "}",
+      ".dsh-acp-quota-chip:active {",
+      "  transform: translateY(1px);",
+      "  background: var(--dsw-alias-bg-layer-2);",
+      "}",
+      ".dsh-acp-quota-chip:focus-visible {",
+      "  z-index: 2;",
+      "  outline: 2px solid var(--dsw-alias-brand-primary);",
+      "  outline-offset: 1px;",
+      "}",
+      ".dsh-acp-quota-chip[data-busy=true] {",
+      "  opacity: .72;",
+      "  cursor: progress;",
+      "  animation: dsh-acp-quota-pulse 1s ease-in-out infinite;",
+      "}",
+      "@keyframes dsh-acp-quota-pulse { 50% { opacity: .45; } }",
+      ".dsh-acp-quota-chip[data-busy=true]:active { transform: none; }",
+      ".dsh-acp-quota-remain-row {",
+      "  display: flex;",
+      "  align-items: center;",
+      "  justify-content: center;",
+      "  gap: 4px;",
+      "  width: 100%;",
+      "  min-width: 0;",
+      "}",
+      ".dsh-acp-quota-icon {",
+      "  flex: none;",
+      "  width: 12px;",
+      "  height: 12px;",
+      "  color: var(--dsw-alias-label-primary);",
+      "}",
+      ".dsh-acp-quota-remain {",
+      "  max-width: 100%;",
+      "  overflow: hidden;",
+      "  font-size: 12px;",
+      "  font-weight: 600;",
+      "  font-variant-numeric: tabular-nums;",
+      "  line-height: 16px;",
+      "  color: var(--dsw-alias-label-primary);",
+      "  text-overflow: ellipsis;",
+      "  white-space: nowrap;",
+      "}",
+      ".dsh-acp-quota-remain[data-tier=warn] { color: var(--dsw-alias-state-warning-primary, #d97a00); }",
+      ".dsh-acp-quota-remain[data-tier=danger] { color: var(--dsw-alias-state-error-primary); }",
+      ".dsh-acp-quota-tip-label[data-tier=warn] { color: var(--dsw-alias-state-warning-primary, #d97a00); }",
+      ".dsh-acp-quota-tip-label[data-tier=danger] { color: var(--dsw-alias-state-error-primary); }",
+      ".dsh-acp-quota-tip {",
+      "  display: none;",
+      "  position: absolute;",
+      "  top: calc(100% + 6px);",
+      "  right: 0;",
+      "  z-index: 30;",
+      "  padding: 6px 10px;",
+      "  border: 1px solid var(--dsw-alias-border-l2);",
+      "  border-radius: 8px;",
+      "  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1));",
+      "  box-shadow: 0 4px 16px rgba(0,0,0,.18);",
+      "  color: var(--dsw-alias-label-primary);",
+      "  font-size: 11px;",
+      "  line-height: 18px;",
+      "  text-align: right;",
+      "  white-space: nowrap;",
+      "}",
+      ".dsh-acp-quota-chip:hover .dsh-acp-quota-tip, .dsh-acp-quota-chip:focus .dsh-acp-quota-tip, .dsh-acp-quota-chip[data-busy=true] .dsh-acp-quota-tip { display: block; }",
+      ".dsh-acp-quota-tip-row { display: flex; justify-content: flex-end; gap: 6px; }",
+      ".dsh-acp-quota-tip-label { color: var(--dsw-alias-label-secondary); }",
+      ".dsh-acp-quota-muted { color: var(--dsw-alias-label-secondary); font-weight: 500; }",
+      ".dsh-acp-quota-error { color: var(--dsw-alias-state-error-primary); font-weight: 500; }"
     ].join("\n");
 
     const updateState = {
@@ -300,6 +503,8 @@ window.__ModuleLoader__.load({
     };
     const updateListeners = new Set();
     let inflightUpdateCheck = null;
+    let inflightUpdateAbort = null;
+    let updateCheckEpoch = 0;
 
     function notifyUpdates() {
       for (const fn of updateListeners) {
@@ -319,35 +524,57 @@ window.__ModuleLoader__.load({
     async function fetchUpdates(force) {
       if (typeof fetch !== "function") return null;
       if (inflightUpdateCheck && !force) return inflightUpdateCheck;
+      if (force && inflightUpdateAbort) {
+        try { inflightUpdateAbort.abort(); } catch {}
+        inflightUpdateAbort = null;
+      }
+      const epoch = ++updateCheckEpoch;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      inflightUpdateAbort = controller;
+      const timeoutMs = force ? 30000 : 15000;
+      const timeoutId = controller && typeof setTimeout === "function"
+        ? setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs)
+        : 0;
       updateState.status = "loading";
       updateState.error = "";
       notifyUpdates();
 
-      const run = (force
-        ? fetch(UPDATES_CHECK_PATH, {
+      const reqPromise = force
+        ? fetchWithTimeout(UPDATES_CHECK_PATH, {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
             body: "{}",
-            cache: "no-store"
-          })
-        : fetch(UPDATES_PATH, { headers: { Accept: "application/json" }, cache: "no-store" }))
+            cache: "no-store",
+            ...(controller ? { signal: controller.signal } : {})
+          }, timeoutMs)
+        : fetchWithTimeout(UPDATES_PATH, {
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+            ...(controller ? { signal: controller.signal } : {})
+          }, timeoutMs);
+
+      const run = reqPromise
         .then(async (res) => {
           const data = res ? await res.json().catch(() => null) : null;
           if (!res || !res.ok || !data || data.ok !== true) {
             throw new Error((data && data.error) || ("HTTP " + (res ? res.status : "error")));
           }
+          if (epoch !== updateCheckEpoch) return data;
           applyReport(data);
           notifyUpdates();
           return data;
         })
         .catch((err) => {
+          if (epoch !== updateCheckEpoch) return null;
           updateState.status = "error";
           updateState.error = err && err.message ? err.message : String(err);
           notifyUpdates();
           return null;
         })
         .finally(() => {
+          if (timeoutId && typeof clearTimeout === "function") clearTimeout(timeoutId);
           if (inflightUpdateCheck === run) inflightUpdateCheck = null;
+          if (inflightUpdateAbort === controller) inflightUpdateAbort = null;
         });
 
       inflightUpdateCheck = run;
@@ -368,12 +595,12 @@ window.__ModuleLoader__.load({
       notifyUpdates();
 
       try {
-        const res = await fetch(UPDATES_APPLY_PATH, {
+        const res = await fetchWithTimeout(UPDATES_APPLY_PATH, {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify(isAll ? { all: true } : { targetId: String(targetIdOrAll) }),
           cache: "no-store"
-        });
+        }, 120000);
         const data = res ? await res.json().catch(() => null) : null;
         if (!res || !data) throw new Error("Empty response from updater");
         if (data.report) applyReport(data.report);
@@ -421,12 +648,12 @@ window.__ModuleLoader__.load({
         const body = isAll
           ? (agentIds.length > 0 ? { agentIds } : { all: true })
           : { agentId: agentIds[0] };
-        const res = await fetch(MODELS_REFRESH_PATH, {
+        const res = await fetchWithTimeout(MODELS_REFRESH_PATH, {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify(body),
           cache: "no-store"
-        });
+        }, 60000);
         const data = res ? await res.json().catch(() => null) : null;
         if (!res || !data) throw new Error(tr("refreshModelsFailed"));
         if (Array.isArray(data.results)) {
@@ -512,9 +739,15 @@ window.__ModuleLoader__.load({
       return typeof id === "string" && Object.prototype.hasOwnProperty.call(acpProviders, id);
     }
 
+    function isAcpModelProvider(providerId) {
+      if (typeof providerId !== "string" || providerId === "") return false;
+      const values = Object.values(acpProviders);
+      return values.indexOf(providerId) !== -1;
+    }
+
     function refreshAgentListFromServer() {
       if (typeof fetch !== "function") return;
-      fetch(AGENTS_PATH, { headers: { Accept: "application/json" }, cache: "no-store" })
+      fetchWithTimeout(AGENTS_PATH, { headers: { Accept: "application/json" }, cache: "no-store" }, 10000)
         .then((res) => (res && res.ok ? res.json() : null))
         .then((payload) => {
           if (!payload || payload.ok !== true || !Array.isArray(payload.agents) || payload.agents.length === 0) return;
@@ -705,6 +938,7 @@ window.__ModuleLoader__.load({
       const entries = new Map(); // sessionId -> { preset, cwd, promise, settled, fetchedAt, abort }
       const lexiconListeners = new Map(); // sessionId -> Set<fn>
       const presetUnsubs = new Map(); // sessionId -> () => void
+      const MAX_COMMAND_ENTRIES = 64;
       let disposed = false;
 
       const notifyLexicon = (sessionId) => {
@@ -724,6 +958,23 @@ window.__ModuleLoader__.load({
         notifyLexicon(sessionId);
       };
 
+      const evictIdleEntries = () => {
+        if (entries.size <= MAX_COMMAND_ENTRIES) return;
+        for (const [sid, entry] of Array.from(entries.entries())) {
+          if (entries.size <= MAX_COMMAND_ENTRIES) break;
+          if (!entry.settled) continue;
+          const listeners = lexiconListeners.get(sid);
+          if (listeners && listeners.size > 0) continue;
+          entries.delete(sid);
+          try { if (entry.abort) entry.abort.abort(); } catch {}
+          const stopPreset = presetUnsubs.get(sid);
+          if (typeof stopPreset === "function") {
+            try { stopPreset(); } catch {}
+            presetUnsubs.delete(sid);
+          }
+        }
+      };
+
       const clearAll = () => {
         for (const sid of Array.from(entries.keys())) invalidateSession(sid);
       };
@@ -737,6 +988,15 @@ window.__ModuleLoader__.load({
             invalidateSession(sessionId);
             if (isAcpProviderId(nextPreset)) {
               void fetchCommands(sessionId, { refresh: true }).catch(() => {});
+            } else {
+              const listeners = lexiconListeners.get(sessionId);
+              if (!listeners || listeners.size === 0) {
+                const stopSelf = presetUnsubs.get(sessionId);
+                if (typeof stopSelf === "function") {
+                  try { stopSelf(); } catch {}
+                  presetUnsubs.delete(sessionId);
+                }
+              }
             }
           }
         });
@@ -747,11 +1007,11 @@ window.__ModuleLoader__.load({
         if (disposed || typeof fetch !== "function" || isSubagentSession(sessions, sessionId)) {
           return Promise.resolve({ commands: [], agentName: "" });
         }
-        watchSessionPreset(sessionId);
         const preset = presetOfSession(sessions, sessionId);
         if (!isAcpProviderId(preset)) {
           return Promise.resolve({ commands: [], agentName: "" });
         }
+        watchSessionPreset(sessionId);
         const cwd = cwdOfSession(sessions, sessionId);
         const now = Date.now();
         const existing = entries.get(sessionId);
@@ -769,6 +1029,9 @@ window.__ModuleLoader__.load({
           ? existing.settled.commands.map((c) => c.name)
           : null;
         const abort = typeof AbortController === "function" ? new AbortController() : null;
+        const timeoutId = abort && typeof setTimeout === "function"
+          ? setTimeout(() => { try { abort.abort(); } catch {} }, 15000)
+          : 0;
         const params = "sessionId=" + encodeURIComponent(String(sessionId))
           + "&agentId=" + encodeURIComponent(preset)
           + (cwd !== "" ? "&cwd=" + encodeURIComponent(cwd) : "")
@@ -783,11 +1046,11 @@ window.__ModuleLoader__.load({
           abort
         };
 
-        const promise = fetch(COMMANDS_PATH + "?" + params, {
+        const promise = fetchWithTimeout(COMMANDS_PATH + "?" + params, {
           headers: { Accept: "application/json" },
           cache: "no-store",
           ...(abort ? { signal: abort.signal } : {})
-        })
+        }, 15000)
           .then((res) => (res && res.ok ? res.json().catch(() => null) : null))
           .then((payload) => {
             if (disposed || entries.get(sessionId) !== entry) {
@@ -811,10 +1074,15 @@ window.__ModuleLoader__.load({
           .catch(() => {
             if (entries.get(sessionId) === entry) entries.delete(sessionId);
             return entry.settled || { commands: [], agentName: acpAgentNames[preset] || preset };
+          })
+          .finally(() => {
+            if (timeoutId && typeof clearTimeout === "function") clearTimeout(timeoutId);
           });
 
         entry.promise = promise;
+        entries.delete(sessionId);
         entries.set(sessionId, entry);
+        evictIdleEntries();
         return promise;
       };
 
@@ -926,10 +1194,10 @@ window.__ModuleLoader__.load({
         const failures = state && Array.isArray(state.failures) ? state.failures : [];
         const nextGroups = scope.type === "acp"
           ? groups.filter((g) => g && g.id === scope.provider)
-          : groups.filter((g) => g && !isAcpProviderId(g.id));
+          : groups.filter((g) => g && !isAcpModelProvider(g.id));
         const nextFailures = scope.type === "acp"
           ? failures.filter((f) => f && f.id === scope.provider)
-          : failures.filter((f) => f && !isAcpProviderId(f.id));
+          : failures.filter((f) => f && !isAcpModelProvider(f.id));
         const current = state && state.current !== undefined ? state.current : null;
         const hasScopedData = nextGroups.length > 0 || nextFailures.length > 0;
         const nextStatus = state && state.status === "loading" && hasScopedData ? "ready" : (state && state.status);
@@ -997,7 +1265,7 @@ window.__ModuleLoader__.load({
           select: async (selection) => {
             const scope = scopeOf(presetOfSession(sessions, sessionId));
             const provider = selection && typeof selection.provider === "string" ? selection.provider : "";
-            const allowed = scope.type === "acp" ? provider === scope.provider : !isAcpProviderId(provider);
+            const allowed = scope.type === "acp" ? provider === scope.provider : !isAcpModelProvider(provider);
             if (!allowed) {
               return { ok: false, error: { code: "session/model-unavailable", message: "This model is not available for the current agent preset." } };
             }
@@ -1022,20 +1290,51 @@ window.__ModuleLoader__.load({
       try { return ctx[key]; } catch { return undefined; }
     }
 
+    function hasDotDotSegment(path) {
+      return String(path || "").split("/").some((seg) => seg === "..");
+    }
+
+    function normalizeSlashPath(path) {
+      const raw = String(path || "").replace(/\\/g, "/");
+      const driveMatch = /^([A-Za-z]:)(\/.*)?$/.exec(raw);
+      const prefix = driveMatch ? driveMatch[1] + "/" : (raw.startsWith("/") ? "/" : "");
+      const body = driveMatch ? (driveMatch[2] || "") : (raw.startsWith("/") ? raw.slice(1) : raw);
+      const parts = body.split("/");
+      const out = [];
+      for (let i = 0; i < parts.length; i++) {
+        const seg = parts[i];
+        if (seg === "" || seg === ".") continue;
+        if (seg === "..") {
+          if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+          else if (prefix === "") out.push("..");
+          continue;
+        }
+        out.push(seg);
+      }
+      return prefix + out.join("/");
+    }
+
     function parseFileUri(href) {
       if (typeof href !== "string" || !/^file:\/\//i.test(href.trim())) return undefined;
+      const trimmedHref = href.trim();
       let url;
-      try { url = new URL(href.trim()); } catch { return undefined; }
+      try { url = new URL(trimmedHref); } catch { return undefined; }
       if (url.protocol !== "file:") return undefined;
+      const host = url.hostname;
+      if (host !== "" && host.toLowerCase() !== "localhost") return undefined;
+      const rawAfterScheme = trimmedHref.slice("file://".length).split(/[?#]/, 1)[0];
+      const slashIdx = rawAfterScheme.indexOf("/");
+      if (slashIdx !== -1) {
+        let decodedRawPath;
+        try { decodedRawPath = decodeURIComponent(rawAfterScheme.slice(slashIdx)); } catch { return undefined; }
+        if (/[\u0000-\u001f\u007f\\]/.test(decodedRawPath) || hasDotDotSegment(decodedRawPath)) return undefined;
+      }
       let pathname;
       try { pathname = decodeURIComponent(url.pathname); } catch { return undefined; }
-      if (pathname === "" || /[\u0000-\u001f\u007f]/.test(pathname)) return undefined;
+      if (pathname === "" || /[\u0000-\u001f\u007f\\]/.test(pathname)) return undefined;
+      if (hasDotDotSegment(pathname)) return undefined;
 
-      let filePath;
-      const host = url.hostname;
-      if (host !== "" && host.toLowerCase() !== "localhost") filePath = "//" + host + pathname;
-      else if (/^\/[A-Za-z]:(?:\/|$)/.test(pathname)) filePath = pathname.slice(1);
-      else filePath = pathname;
+      let filePath = /^\/[A-Za-z]:(?:\/|$)/.test(pathname) ? pathname.slice(1) : pathname;
 
       let line;
       const hash = url.hash.startsWith("#") ? url.hash.slice(1) : "";
@@ -1056,6 +1355,7 @@ window.__ModuleLoader__.load({
           if (Number.isSafeInteger(start) && start >= 1) line = start;
         }
       }
+      if (hasDotDotSegment(filePath)) return undefined;
       return line === undefined ? { path: filePath } : { path: filePath, line };
     }
 
@@ -1064,15 +1364,17 @@ window.__ModuleLoader__.load({
     }
 
     function fileAddressFor(sessionId, cwd, filePath) {
-      const normalized = filePath.replace(/\\/g, "/");
+      const normalized = normalizeSlashPath(filePath);
+      if (hasDotDotSegment(normalized)) return undefined;
       if (typeof sessionId !== "string" || sessionId === "") {
-        const unc = normalized.startsWith("//");
-        return "dsh-resource://file/absolute/" + (unc ? "/" : "") + encodePath(normalized.replace(/^\/+/, ""));
+        return "dsh-resource://file/absolute/" + encodePath(normalized.replace(/^\/+/, ""));
       }
-      const isAbs = normalized.startsWith("/") || /^[A-Za-z]:[/\\]/.test(normalized) || normalized.startsWith("\\\\");
+      const isAbs = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized);
       const encSid = encodeURIComponent(sessionId).replace(/%3A/gi, ":");
       if (!isAbs) return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized.replace(/^(?:\.\/)+/, ""));
-      const root = typeof cwd === "string" ? cwd.replace(/\\/g, "/").replace(/\/+$/, "") : "";
+      const root = typeof cwd === "string" && cwd.trim() !== ""
+        ? normalizeSlashPath(cwd).replace(/\/+$/, "")
+        : "";
       if (root !== "" && normalized === root) return "dsh-resource://file/session/" + encSid + "/";
       if (root !== "" && normalized.startsWith(root + "/")) {
         return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized.slice(root.length + 1));
@@ -1117,6 +1419,7 @@ window.__ModuleLoader__.load({
         if (!sidebarRight || typeof sidebarRight.openResource !== "function") return;
         const session = activeSessionOf(ctx, sidebarRight);
         const address = fileAddressFor(session.id, session.cwd, parsed.path);
+        if (!address) return;
         try {
           if (parsed.line === undefined) sidebarRight.openResource(address);
           else sidebarRight.openResource(address, { params: { line: parsed.line } });
@@ -1170,11 +1473,6 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function AcpUpdatesSectionIcon(props) {
-      const size = (props && props.size) || 16;
-      return React.createElement(UpdateArrowIcon, { size });
-    }
-
     function AcpLiveStatsPill(props) {
       useLang();
       const sessionId = props && props.sessionId;
@@ -1190,7 +1488,6 @@ window.__ModuleLoader__.load({
       const activeNeed = Boolean(sessionId && (gate.showSpeed || gate.showContext));
 
       const [stats, setStats] = React.useState(null);
-      const prevRunningRef = React.useRef(running);
       const prevSessionRef = React.useRef(sessionId);
 
       React.useEffect(() => {
@@ -1204,47 +1501,81 @@ window.__ModuleLoader__.load({
         }
         let alive = true;
         let timer = 0;
+        let pollSeq = 0;
+        let pollAbort = null;
+
+        const abortPoll = () => {
+          if (pollAbort) {
+            try { pollAbort.abort(); } catch {}
+            pollAbort = null;
+          }
+        };
 
         const poll = () => {
           if (!alive) return;
           if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-          fetch(LIVE_STATS_PATH + "?sessionId=" + encodeURIComponent(String(sessionId)), {
+          abortPoll();
+          const seq = ++pollSeq;
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          pollAbort = controller;
+          const init = {
             headers: { Accept: "application/json" },
-            cache: "no-store"
-          })
+            cache: "no-store",
+            ...(controller ? { signal: controller.signal } : {})
+          };
+          const timeoutTimer = controller && typeof setTimeout === "function"
+            ? setTimeout(() => { try { controller.abort(); } catch {} }, 5000)
+            : 0;
+          fetchWithTimeout(LIVE_STATS_PATH + "?sessionId=" + encodeURIComponent(String(sessionId)), init, 5000)
             .then((res) => (res && res.ok ? res.json() : null))
             .then((payload) => {
-              if (!alive || !payload || payload.ok !== true) return;
+              if (!alive || seq !== pollSeq || !payload || payload.ok !== true) return;
               setStats(payload.stats || null);
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              if (timeoutTimer) clearTimeout(timeoutTimer);
+              if (pollAbort === controller) pollAbort = null;
+            });
+        };
+
+        const stopTimer = () => {
+          if (timer) {
+            clearInterval(timer);
+            timer = 0;
+          }
+        };
+        const startTimer = () => {
+          stopTimer();
+          if (!alive || !running || typeof setInterval !== "function") return;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+          timer = setInterval(poll, LIVE_POLL_MS);
+        };
+        const onVisible = () => {
+          if (!alive) return;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            stopTimer();
+            abortPoll();
+            return;
+          }
+          poll();
+          startTimer();
         };
 
         poll();
-        if (running && typeof setInterval === "function") {
-          timer = setInterval(poll, LIVE_POLL_MS);
+        startTimer();
+        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+          document.addEventListener("visibilitychange", onVisible);
         }
         return () => {
           alive = false;
-          if (timer) clearInterval(timer);
+          stopTimer();
+          abortPoll();
+          if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+            document.removeEventListener("visibilitychange", onVisible);
+          }
         };
       }, [activeNeed, sessionId, running]);
-
-      React.useEffect(() => {
-        const wasRunning = prevRunningRef.current;
-        prevRunningRef.current = running;
-        if (wasRunning && !running && activeNeed && typeof fetch === "function") {
-          fetch(LIVE_STATS_PATH + "?sessionId=" + encodeURIComponent(String(sessionId)), {
-            headers: { Accept: "application/json" },
-            cache: "no-store"
-          })
-            .then((res) => (res && res.ok ? res.json() : null))
-            .then((payload) => {
-              if (payload && payload.ok === true) setStats(payload.stats || null);
-            })
-            .catch(() => {});
-        }
-      }, [running, activeNeed, sessionId]);
 
       if (!activeNeed || !stats) return null;
 
@@ -1645,6 +1976,985 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const quotaStore = {};
+    const quotaStoreAt = {};
+    const quotaStoreFetchedAt = {};
+    const quotaPending = {};
+    const quotaEpoch = {};
+    const quotaInflight = {};
+    const quotaInflightForced = {};
+    const quotaPendingForced = {};
+    const quotaResetTriggered = {};
+    const quotaResetTimers = {};
+    const quotaDeferredResets = new Set();
+    const quotaChipMounts = {};
+    const quotaRefreshError = {};
+    const quotaStoreListeners = new Set();
+    const quotaProviderListeners = {};
+    const quotaPresetListeners = new Set();
+    const quotaClockListeners = new Set();
+    let quotaResetVisibilityBound = false;
+    let quotaClockTimer = 0;
+    let quotaEnabledIds = [];
+    let quotaPresetLoaded = false;
+    let quotaPresetInflight = null;
+
+    function setQuotaEnabledIds(ids) {
+      const next = QUOTA_AGENT_IDS.filter((id) => ids.indexOf(id) !== -1);
+      if (quotaPresetLoaded && next.join(",") === quotaEnabledIds.join(",")) return;
+      quotaEnabledIds = next;
+      quotaPresetLoaded = true;
+      for (const fn of quotaPresetListeners) {
+        try { fn(); } catch {}
+      }
+    }
+
+    async function refreshQuotaEnabledIds() {
+      if (quotaPresetInflight !== null) return quotaPresetInflight;
+      if (typeof fetch !== "function") {
+        if (!quotaPresetLoaded) setQuotaEnabledIds(QUOTA_AGENT_IDS);
+        return Promise.resolve();
+      }
+      const run = Promise.resolve()
+        .then(() => fetchWithTimeout(PRESETS_PATH, { headers: { accept: "application/json" }, cache: "no-store", credentials: "same-origin" }, 10000))
+        .then(async (response) => {
+          if (!response || response.ok !== true) throw new Error("preset list unavailable");
+          const payload = await response.json();
+          if (!payload || typeof payload !== "object" || payload.ok !== true) throw new Error("invalid preset list");
+          if (payload.available === false) {
+            setQuotaEnabledIds(QUOTA_AGENT_IDS);
+            return;
+          }
+          const presets = Array.isArray(payload.presets) ? payload.presets : [];
+          const enabled = [];
+          for (const row of presets) {
+            if (!row || typeof row !== "object" || row.broken !== undefined) continue;
+            if (typeof row.id === "string" && QUOTA_AGENT_IDS.indexOf(row.id) !== -1) enabled.push(row.id);
+          }
+          setQuotaEnabledIds(enabled);
+        })
+        .catch(() => {
+          if (!quotaPresetLoaded) setQuotaEnabledIds(QUOTA_AGENT_IDS);
+        })
+        .finally(() => {
+          if (quotaPresetInflight === run) quotaPresetInflight = null;
+        });
+      quotaPresetInflight = run;
+      return run;
+    }
+
+    function bindQuotaPresetWatch(ctx) {
+      void refreshQuotaEnabledIds();
+      const refresh = () => { void refreshQuotaEnabledIds(); };
+      try {
+        const remote = serviceOf(ctx, "remote");
+        if (remote && typeof remote.$on === "function") {
+          const stop = remote.$on("settings/document-updated", refresh);
+          if (typeof stop === "function" && ctx && typeof ctx.effect === "function") ctx.effect(() => stop);
+        }
+      } catch {}
+      try {
+        if (ctx && typeof ctx.on === "function") {
+          const stop = ctx.on("connection/reset", refresh);
+          if (typeof stop === "function" && ctx && typeof ctx.effect === "function") ctx.effect(() => stop);
+        }
+      } catch {}
+      try {
+        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+          const onVisible = () => {
+            try { if (document.visibilityState !== "hidden") refresh(); } catch {}
+          };
+          document.addEventListener("visibilitychange", onVisible);
+          if (ctx && typeof ctx.effect === "function") {
+            ctx.effect(() => () => { try { document.removeEventListener("visibilitychange", onVisible); } catch {} });
+          }
+        }
+      } catch {}
+    }
+
+    function useQuotaEnabledIds() {
+      const [, bump] = React.useState(0);
+      React.useEffect(() => {
+        const fn = () => bump((n) => n + 1);
+        quotaPresetListeners.add(fn);
+        void refreshQuotaEnabledIds();
+        return () => { quotaPresetListeners.delete(fn); };
+      }, []);
+      return quotaEnabledIds;
+    }
+
+    function subscribeQuotaClock(fn) {
+      quotaClockListeners.add(fn);
+      if (quotaClockTimer === 0) {
+        quotaClockTimer = window.setInterval(() => {
+          try { if (document.visibilityState === "hidden") return; } catch {}
+          quotaClockListeners.forEach((listener) => { try { listener(); } catch {} });
+        }, 1000);
+      }
+      return () => {
+        quotaClockListeners.delete(fn);
+        if (quotaClockListeners.size === 0 && quotaClockTimer !== 0) {
+          window.clearInterval(quotaClockTimer);
+          quotaClockTimer = 0;
+        }
+      };
+    }
+
+    function emitQuotaStore(id) {
+      const listeners = id !== undefined ? quotaProviderListeners[id] : undefined;
+      if (listeners !== undefined) listeners.forEach((fn) => { try { fn(); } catch {} });
+      quotaStoreListeners.forEach((fn) => { try { fn(); } catch {} });
+    }
+
+    function applyQuotaProvider(id, value, meta, gen) {
+      if (quotaEpoch[id] !== gen) return;
+      const now = Date.now();
+      const fetchedAt = meta && typeof meta.fetchedAt === "number" && isFinite(meta.fetchedAt) ? meta.fetchedAt : now;
+      const pending = !!(meta && meta.pending === true);
+      const next = value && typeof value === "object" ? value : { status: "error", message: "missing provider" };
+      const refreshError = meta && typeof meta.refreshError === "string" && meta.refreshError !== "" ? meta.refreshError : undefined;
+      const hadOk = quotaStore[id] && quotaStore[id].status === "ok";
+      if (next.status === "error" && hadOk) {
+        quotaStoreAt[id] = now;
+        quotaPending[id] = false;
+        quotaRefreshError[id] = refreshError ?? (typeof next.message === "string" && next.message !== "" ? next.message : "refresh failed");
+        return;
+      }
+      quotaStore[id] = next;
+      quotaStoreAt[id] = now;
+      quotaStoreFetchedAt[id] = fetchedAt;
+      quotaPending[id] = pending && next.status === "ok";
+      if (next.status === "ok" && refreshError !== undefined) quotaRefreshError[id] = refreshError;
+      else delete quotaRefreshError[id];
+    }
+
+    function startQuotaOne(id, fresh) {
+      const gen = (quotaEpoch[id] || 0) + 1;
+      quotaEpoch[id] = gen;
+      quotaInflightForced[id] = !!fresh;
+      const qs = "providers=" + encodeURIComponent(id);
+      const pending = fetchWithTimeout(QUOTA_STATUS_PATH + "?" + qs, {
+        headers: {
+          accept: "application/json",
+          ...(fresh ? { "x-dsh-acp-quota-refresh": "1" } : {})
+        },
+        cache: "no-store",
+        credentials: "same-origin"
+      }, 30000).then(async (response) => {
+        const value = await response.json().catch(() => undefined);
+        if (!response.ok) {
+          const msg = value && typeof value.message === "string" && value.message !== ""
+            ? value.message
+            : (value && typeof value.error === "string" && value.error !== "" ? value.error : "");
+          const detail = msg !== "" ? ": " + msg : "";
+          throw new Error("HTTP " + response.status + detail);
+        }
+        if (!value || typeof value !== "object") throw new Error("invalid status");
+        return value;
+      }).then((value) => {
+        const providers = value.providers && typeof value.providers === "object" ? value.providers : {};
+        const meta = value.meta && typeof value.meta === "object" ? value.meta : {};
+        applyQuotaProvider(id, providers[id], meta[id], gen);
+        emitQuotaStore(id);
+      }).catch((error) => {
+        const message = String(error && error.message ? error.message : error).slice(0, 120);
+        applyQuotaProvider(id, { status: "error", message }, undefined, gen);
+        emitQuotaStore(id);
+      }).finally(() => {
+        if (quotaInflight[id] === pending) {
+          delete quotaInflight[id];
+          delete quotaInflightForced[id];
+        }
+      });
+      quotaInflight[id] = pending;
+      return pending;
+    }
+
+    function loadQuotaOne(id, fresh) {
+      if (quotaInflight[id] !== undefined) {
+        if (!fresh || quotaInflightForced[id]) return quotaInflight[id];
+        if (quotaPendingForced[id] !== undefined) return quotaPendingForced[id];
+        const queued = quotaInflight[id]
+          .then(() => startQuotaOne(id, true))
+          .finally(() => {
+            if (quotaPendingForced[id] === queued) delete quotaPendingForced[id];
+          });
+        quotaPendingForced[id] = queued;
+        return queued;
+      }
+      return startQuotaOne(id, fresh);
+    }
+
+    function loadQuotaMany(ids) {
+      return Promise.all(ids.map((id) => loadQuotaOne(id, false)));
+    }
+
+    function loadQuotaManyLimited(ids, limit = QUOTA_FETCH_CONCURRENCY) {
+      const queue = ids.slice();
+      if (queue.length === 0) return Promise.resolve();
+      const worker = () => {
+        const id = queue.shift();
+        if (id === undefined) return Promise.resolve();
+        return loadQuotaOne(id, false).then(worker, worker);
+      };
+      const workers = [];
+      const count = Math.min(Math.max(1, limit), queue.length);
+      for (let i = 0; i < count; i++) workers.push(worker());
+      return Promise.all(workers);
+    }
+
+    function quotaAutoRefreshSkip(id) {
+      const value = quotaStore[id];
+      return value !== undefined && (value.status === "signed-out" || value.status === "no-key");
+    }
+
+    function resolveActiveQuotaIds(ids, state) {
+      const { hasRunningSignal, runningFromSessions, sessionRunning, unknownRunning, runningPresets, currentPreset } = state;
+      if (!hasRunningSignal) return ids.slice();
+      if (!runningFromSessions && !sessionRunning) return [];
+      const current = typeof currentPreset === "string" ? currentPreset.trim() : "";
+      // 运行中的会话拿不到 preset 时保守返回全部，避免漏更新。
+      if (!runningFromSessions && sessionRunning && current === "") return ids.slice();
+      if (unknownRunning > 0) return ids.slice();
+      const active = [];
+      for (const item of runningPresets) {
+        const preset = typeof item === "string" ? item.trim() : "";
+        if (preset !== "" && ids.indexOf(preset) !== -1 && active.indexOf(preset) === -1) active.push(preset);
+      }
+      if (sessionRunning && current !== "" && ids.indexOf(current) !== -1 && active.indexOf(current) === -1) {
+        active.push(current);
+      }
+      return active;
+    }
+
+    function pendingQuotaIds(ids) {
+      return ids.filter((id) => quotaPending[id] === true);
+    }
+
+    function buildRunningSessionsSignature(snapshot) {
+      const byId = snapshot && snapshot.byId && typeof snapshot.byId === "object" ? snapshot.byId : undefined;
+      if (!byId) return "";
+      const seen = new Set();
+      const entries = [];
+      const visit = (id) => {
+        if (seen.has(id)) return;
+        seen.add(id);
+        const row = byId[id];
+        if (!row || row.running !== true) return;
+        const preset = row.projectionValues && typeof row.projectionValues.agentPreset === "string"
+          ? row.projectionValues.agentPreset.trim()
+          : "";
+        entries.push(String(id) + "\t" + preset);
+      };
+      if (Array.isArray(snapshot.ids)) {
+        for (let i = 0; i < snapshot.ids.length; i++) visit(snapshot.ids[i]);
+      }
+      for (const id of Object.keys(byId)) visit(id);
+      entries.sort();
+      return entries.join("\n");
+    }
+
+    function parseRunningSessions(signature) {
+      const entries = [];
+      const presets = [];
+      let unknown = 0;
+      if (typeof signature !== "string" || signature === "") return { entries, presets, unknown };
+      for (const line of signature.split("\n")) {
+        if (line === "") continue;
+        const tab = line.indexOf("\t");
+        const id = tab === -1 ? line : line.slice(0, tab);
+        const preset = tab === -1 ? "" : line.slice(tab + 1).trim();
+        entries.push({ id, preset });
+        if (preset === "") unknown++;
+        else presets.push(preset);
+      }
+      return { entries, presets, unknown };
+    }
+
+    function quotaRefreshTargets(stoppedPresets, ids, isSkipped) {
+      const targets = [];
+      const add = (id) => {
+        if (ids.indexOf(id) === -1 || targets.indexOf(id) !== -1) return;
+        if (typeof isSkipped === "function" && isSkipped(id)) return;
+        targets.push(id);
+      };
+      for (const preset of stoppedPresets) {
+        if (preset === "") {
+          for (const id of ids) add(id);
+        } else {
+          add(preset);
+        }
+      }
+      return targets;
+    }
+
+    function useQuotaProvider(id) {
+      const [, bump] = React.useState(0);
+      React.useEffect(() => {
+        const fn = () => bump((n) => n + 1);
+        const listeners = quotaProviderListeners[id] || (quotaProviderListeners[id] = new Set());
+        listeners.add(fn);
+        return () => {
+          listeners.delete(fn);
+          if (listeners.size === 0 && quotaProviderListeners[id] === listeners) delete quotaProviderListeners[id];
+        };
+      }, [id]);
+      return quotaStore[id];
+    }
+
+    function formatQuotaRemain(ms) {
+      if (typeof ms !== "number" || !isFinite(ms)) return "";
+      if (ms <= 0) return tr("quotaResetSoon");
+      const total = Math.floor(ms / 1000);
+      if (total <= 0) return tr("quotaResetSoon");
+      const d = Math.floor(total / 86400);
+      const h = Math.floor((total % 86400) / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      if (d > 0) return tr("quotaResetDH", { d, h });
+      if (h > 0) return tr("quotaResetHM", { h, m });
+      if (m > 0) return tr("quotaResetM", { m });
+      return tr("quotaResetS", { n: total });
+    }
+
+    function formatQuotaPercent(value) {
+      const n = Number(value);
+      if (!isFinite(n)) return "";
+      return (Math.round(n * 10) / 10) + "%";
+    }
+
+    function formatQuotaClock(ms) {
+      const date = new Date(ms);
+      if (Number.isNaN(date.getTime())) return "";
+      const locale = currentLang === "en" ? "en-US" : "zh-CN";
+      try {
+        return date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+      } catch {
+        return String(date.getHours()).padStart(2, "0") + ":" + String(date.getMinutes()).padStart(2, "0");
+      }
+    }
+
+    function formatQuotaCredits(value, exact) {
+      const n = Number(value);
+      if (!isFinite(n)) return "";
+      const locale = currentLang === "en" ? "en-US" : "zh-CN";
+      const digits = exact === true || Math.abs(n) < 100 ? 2 : 0;
+      try {
+        if (exact !== true && Math.abs(n) >= 1e6) {
+          return new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(n);
+        }
+        return new Intl.NumberFormat(locale, {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: digits
+        }).format(n);
+      } catch {
+        return String(Math.round(n * 100) / 100);
+      }
+    }
+
+    function formatQuotaCreditsExpiry(ms, now = Date.now()) {
+      if (typeof ms !== "number" || !isFinite(ms)) return "";
+      const diff = ms - now;
+      if (diff <= 0) return tr("quotaExpired");
+      const hours = Math.floor(diff / 3600000);
+      if (hours >= 24) return tr("quotaExpiresDays", { n: Math.ceil(diff / 86400000) });
+      return tr("quotaExpiresHours", { n: Math.max(1, hours) });
+    }
+
+    function formatQuotaWindow(seconds) {
+      if (typeof seconds !== "number" || !isFinite(seconds) || seconds <= 0) return "";
+      if (seconds % 604800 === 0) return tr("quotaWeeks", { n: seconds / 604800 });
+      if (seconds % 86400 === 0) return tr("quotaDays", { n: seconds / 86400 });
+      if (seconds % 3600 === 0) return tr("quotaHours", { n: seconds / 3600 });
+      return tr("quotaMinutes", { n: Math.round(seconds / 60) });
+    }
+
+    function quotaWindowKindLabel(item) {
+      if (item.kind === "5h") return "5h";
+      if (item.kind === "week") return tr("quotaWeek");
+      if (item.kind === "month") return tr("quotaMonth");
+      if (item.kind === "day") {
+        const span = formatQuotaWindow(item.seconds);
+        return span || tr("quotaDay");
+      }
+      return formatQuotaWindow(item.seconds) || tr("quotaWindow");
+    }
+
+    function quotaWindowLabel(item) {
+      if (!item || typeof item !== "object") return "";
+      const base = quotaWindowKindLabel(item);
+      return typeof item.group === "string" && item.group !== "" ? item.group + " · " + base : base;
+    }
+
+    function primaryQuotaWindow(windows, providerId) {
+      if (!Array.isArray(windows) || windows.length === 0) return undefined;
+      let scope = windows.filter(Boolean);
+      if (providerId === "agy") {
+        const gemini = scope.filter((item) => item.group === "Gemini");
+        const geminiWeekly = gemini.filter((item) => item.kind === "week");
+        if (geminiWeekly.length > 0) scope = geminiWeekly;
+        else if (gemini.length > 0) scope = gemini;
+      }
+      const weekly = scope.filter((item) => item.kind === "week");
+      const fiveHour = scope.filter((item) => item.kind === "5h");
+      const pool = weekly.length > 0 ? weekly : fiveHour.length > 0 ? fiveHour : scope;
+      return pool.reduce((best, item) => (Number(item.remainingPercent) < Number(best.remainingPercent) ? item : best));
+    }
+
+    function quotaTierOf(remainingPercent) {
+      const used = 100 - Number(remainingPercent);
+      if (!isFinite(used)) return "ok";
+      if (used >= 90) return "danger";
+      if (used >= 70) return "warn";
+      return "ok";
+    }
+
+    function quotaChipTier(credits, primary) {
+      if (credits !== undefined) {
+        const hasExtra = Array.isArray(credits.packages)
+          && credits.packages.some((item) => item && !item.monthly && Number(item.remain) > 0);
+        if (hasExtra) return "ok";
+      }
+      return primary !== undefined ? quotaTierOf(primary.remainingPercent) : "ok";
+    }
+
+    function quotaCountdownSignature(data, now) {
+      if (!data || data.status !== "ok") return "";
+      const parts = [];
+      if (data.credits && typeof data.credits.nearestExpiryMs === "number") {
+        parts.push("c:" + formatQuotaCreditsExpiry(data.credits.nearestExpiryMs, now));
+      }
+      const windows = Array.isArray(data.windows) ? data.windows : [];
+      for (let i = 0; i < windows.length; i++) {
+        const w = windows[i];
+        if (w && typeof w.resetsAtMs === "number" && isFinite(w.resetsAtMs)) {
+          parts.push("w" + i + ":" + formatQuotaRemain(w.resetsAtMs - now));
+        }
+      }
+      return parts.join("|");
+    }
+
+    function findQuotaPassedReset(data, fetchedAt, now) {
+      if (!data || data.status !== "ok" || !Array.isArray(data.windows)) return undefined;
+      let passed;
+      for (const w of data.windows) {
+        if (!w || typeof w.resetsAtMs !== "number" || !isFinite(w.resetsAtMs)) continue;
+        if (w.resetsAtMs > fetchedAt && w.resetsAtMs <= now) {
+          if (passed === undefined || w.resetsAtMs > passed) passed = w.resetsAtMs;
+        }
+      }
+      return passed;
+    }
+
+    function onQuotaResetVisibility() {
+      try { if (typeof document !== "undefined" && document.visibilityState === "hidden") return; } catch {}
+      if (quotaDeferredResets.size === 0) return;
+      const ids = Array.from(quotaDeferredResets);
+      quotaDeferredResets.clear();
+      for (const id of ids) {
+        if (quotaChipMounts[id] > 0) loadQuotaOne(id, true);
+      }
+    }
+
+    function ensureQuotaResetVisibilityWatch() {
+      if (quotaResetVisibilityBound) return;
+      if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+      document.addEventListener("visibilitychange", onQuotaResetVisibility);
+      quotaResetVisibilityBound = true;
+    }
+
+    function maybeRefreshQuotaOnReset(id, data, now) {
+      const fetchedAt = quotaStoreFetchedAt[id] || quotaStoreAt[id] || 0;
+      const passed = findQuotaPassedReset(data, fetchedAt, now);
+      if (passed === undefined || quotaResetTriggered[id] === passed) return;
+      quotaResetTriggered[id] = passed;
+      window.clearTimeout(quotaResetTimers[id]);
+      const run = () => {
+        delete quotaResetTimers[id];
+        try {
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            quotaDeferredResets.add(id);
+            ensureQuotaResetVisibilityWatch();
+            return;
+          }
+        } catch {}
+        quotaDeferredResets.delete(id);
+        loadQuotaOne(id, true);
+      };
+      quotaResetTimers[id] = window.setTimeout(run, QUOTA_RESET_REFRESH_DELAY_MS);
+    }
+
+    function QuotaMark(props) {
+      const id = props.id;
+      const common = { className: "dsh-acp-quota-icon", "aria-hidden": true };
+      if (id === "codex") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "currentColor" },
+          React.createElement("path", { d: "M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z" }),
+        );
+      }
+      if (id === "grok") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "currentColor" },
+          React.createElement("path", { d: "M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815" }),
+        );
+      }
+      if (id === "glm") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "5 6.5 20 17", fill: "currentColor" },
+          React.createElement("path", { d: "M15.47 7.1l-1.3 1.85c-.2.29-.54.47-.9.47h-7.1V7.09z" }),
+          React.createElement("polygon", { points: "24.3,7.1 13.14,22.91 5.7,22.91 16.86,7.1" }),
+          React.createElement("path", { d: "M14.53 22.91l1.31-1.86c.2-.29.54-.47.9-.47h7.09v2.33z" }),
+        );
+      }
+      if (id === "codebuddy") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+          React.createElement("path", { d: "M4 7l3.6 10L12 9.5 16.4 17 20 7" }),
+        );
+      }
+      if (id === "agy") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+          React.createElement("path", { d: "M4.5 19L12 4.5l7.5 14.5" }),
+          React.createElement("path", { d: "M8.4 13.6h7.2" }),
+        );
+      }
+      if (id === "claude") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.1, strokeLinecap: "round" },
+          React.createElement("path", { d: "M12 3v18M4.2 7.5l15.6 9M19.8 7.5L4.2 16.5" }),
+        );
+      }
+      if (id === "kimi") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round" },
+          React.createElement("path", { d: "M6 4v16M18 5l-9 7 9 7" }),
+        );
+      }
+      if (id === "minimax") {
+        return React.createElement(
+          "svg",
+          { ...common, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.1, strokeLinecap: "round", strokeLinejoin: "round" },
+          React.createElement("path", { d: "M4 18V7l8 7 8-7v11" }),
+        );
+      }
+      return React.createElement(
+        "svg",
+        { ...common, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.9, strokeLinecap: "round", strokeLinejoin: "round" },
+        React.createElement("path", { d: "M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9L12 3z" }),
+        React.createElement("path", { d: "M9.2 15.4l5.6-6.8M10.2 10.6a2.7 2.7 0 103.8 2.8" }),
+      );
+    }
+
+    function quotaSignedOutHint(id) {
+      if (id === "grok") return tr("quotaSignedOutGrok");
+      if (id === "codex") return tr("quotaSignedOutCodex");
+      if (id === "codebuddy") return tr("quotaSignedOutCodebuddy");
+      if (id === "agy") return tr("quotaSignedOutAgy");
+      if (id === "claude") return tr("quotaSignedOutClaude");
+      if (id === "kimi") return tr("quotaSignedOutKimi");
+      if (id === "minimax") return tr("quotaSignedOutMinimax");
+      if (id === "qianwen") return tr("quotaSignedOutQianwen");
+      return "";
+    }
+
+    function QuotaChipImpl(props) {
+      const id = props.id;
+      const langNow = useLang();
+      const data = useQuotaProvider(id) || { status: "quota-loading" };
+      const [busy, setBusy] = React.useState(false);
+      const [note, setNote] = React.useState("");
+      const noteTimer = React.useRef(0);
+      const mountedRef = React.useRef(true);
+      const [, setTick] = React.useState(0);
+      const dataRef = React.useRef(data);
+      dataRef.current = data;
+      const tickLabel = React.useRef("");
+
+      React.useEffect(() => {
+        mountedRef.current = true;
+        quotaChipMounts[id] = (quotaChipMounts[id] || 0) + 1;
+        const unsub = subscribeQuotaClock(() => {
+          if (!mountedRef.current) return;
+          const now = Date.now();
+          const current = dataRef.current;
+          maybeRefreshQuotaOnReset(id, current, now);
+          const label = quotaCountdownSignature(current, now);
+          if (label === tickLabel.current) return;
+          tickLabel.current = label;
+          setTick((n) => n + 1);
+        });
+        return () => {
+          mountedRef.current = false;
+          unsub();
+          window.clearTimeout(noteTimer.current);
+          noteTimer.current = 0;
+          const remaining = (quotaChipMounts[id] || 1) - 1;
+          if (remaining > 0) {
+            quotaChipMounts[id] = remaining;
+            return;
+          }
+          delete quotaChipMounts[id];
+          quotaDeferredResets.delete(id);
+          if (quotaResetTimers[id] !== undefined) {
+            window.clearTimeout(quotaResetTimers[id]);
+            delete quotaResetTimers[id];
+          }
+          delete quotaResetTriggered[id];
+        };
+      }, [id]);
+
+      const name = acpAgentNames[id] || id;
+      const rawStatus = data && typeof data.status === "string" ? data.status : "";
+      const status = rawStatus === "quota-loading" || rawStatus === "" ? "loading" : rawStatus;
+      const windows = status === "ok" && Array.isArray(data.windows) ? data.windows : [];
+      const credits = status === "ok" && data.credits && typeof data.credits === "object"
+        && typeof data.credits.total === "number" ? data.credits : undefined;
+      const usage = status === "ok" && data.usage && typeof data.usage === "object"
+        && typeof data.usage.monthTokens === "number" ? data.usage : undefined;
+      const primary = primaryQuotaWindow(windows, id);
+      let extra = "dsh-acp-quota-muted";
+      let mainText = tr("quotaLoading");
+      let expireText = "";
+      let tier = "ok";
+      if (usage !== undefined) {
+        extra = "";
+        mainText = formatCompactTokens(usage.monthTokens);
+        tier = "ok";
+      } else if (credits !== undefined) {
+        extra = "";
+        mainText = formatQuotaCredits(credits.total);
+        tier = quotaChipTier(credits, primary);
+        expireText = typeof credits.nearestExpiryMs === "number" ? formatQuotaCreditsExpiry(credits.nearestExpiryMs) : "";
+      } else if (status === "ok" && primary !== undefined) {
+        extra = "";
+        mainText = formatQuotaPercent(primary.remainingPercent) || "?";
+        tier = quotaChipTier(undefined, primary);
+        expireText = typeof primary.resetsAtMs === "number" && isFinite(primary.resetsAtMs)
+          ? formatQuotaRemain(primary.resetsAtMs - Date.now())
+          : "";
+      } else if (status === "no-key") {
+        mainText = tr("quotaNoKey");
+        expireText = tr("quotaNoKeyHint");
+      } else if (status === "signed-out") {
+        mainText = tr("quotaSignedOut");
+        expireText = quotaSignedOutHint(id);
+      } else if (status === "error" || (status === "ok" && windows.length === 0 && usage === undefined && credits === undefined)) {
+        extra = "dsh-acp-quota-error";
+        mainText = tr("quotaUnavailable");
+        expireText = typeof data.message === "string" ? data.message : "";
+      }
+      const tipNote = busy ? tr("quotaRefreshing") : note && status === "ok" ? note : "";
+      const title = busy ? tr("quotaRefreshingTitle", { name }) : tr("quotaRefreshTitle", { name });
+      const refreshFailure = status === "ok" ? quotaRefreshError[id] : undefined;
+      const fetchedAt = quotaStoreFetchedAt[id];
+      const updatedAt = status === "ok" && typeof fetchedAt === "number" && fetchedAt > 0 ? formatQuotaClock(fetchedAt) : "";
+      const pendingCompleting = status === "ok" && quotaPending[id] === true;
+      const ariaDetail = [mainText, expireText].filter(Boolean).join(langNow === "en" ? ", " : "，");
+      const ariaLabel = ariaDetail === "" ? title : title + " — " + ariaDetail;
+      const okDisplay = status === "ok" && (credits !== undefined || usage !== undefined || windows.length > 0);
+
+      const tooltipMain = status === "ok" && !tipNote
+        ? usage !== undefined
+          ? [
+              React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip-row", key: "usage-month" },
+                React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaLocalMonth")),
+                React.createElement("span", null, formatCompactTokens(usage.monthTokens)),
+              ),
+              React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip-row", key: "usage-today" },
+                React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaLocalToday")),
+                React.createElement("span", null, formatCompactTokens(usage.todayTokens)),
+              ),
+              usage.requests > 0
+                ? React.createElement(
+                    "span",
+                    { className: "dsh-acp-quota-tip-row", key: "usage-requests" },
+                    React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaLocalRequests")),
+                    React.createElement("span", null, String(usage.requests)),
+                  )
+                : null,
+            ]
+          : credits !== undefined
+            ? [
+                React.createElement(
+                  "span",
+                  { className: "dsh-acp-quota-tip-row", key: "credits-total" },
+                  React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaCreditsLeft")),
+                  React.createElement("span", null, formatQuotaCredits(credits.total, true)),
+                ),
+                typeof credits.nearestExpiryMs === "number"
+                  ? React.createElement(
+                      "span",
+                      { className: "dsh-acp-quota-tip-row", key: "credits-expiry" },
+                      React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaNearestExpiry")),
+                      React.createElement("span", null, formatQuotaCreditsExpiry(credits.nearestExpiryMs)),
+                    )
+                  : null,
+                credits.expiringSoon > 0
+                  ? React.createElement(
+                      "span",
+                      { className: "dsh-acp-quota-tip-row", key: "credits-soon" },
+                      React.createElement("span", { className: "dsh-acp-quota-tip-label", "data-tier": "warn" }, tr("quotaSoonLabel")),
+                      React.createElement("span", null, tr("quotaCreditsSoon", { n: formatQuotaCredits(credits.expiringSoon, true) })),
+                    )
+                  : null,
+              ]
+            : windows.map((item, index) => React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip-row", key: (item.kind || "w") + index },
+                React.createElement(
+                  "span",
+                  { className: "dsh-acp-quota-tip-label", "data-tier": quotaTierOf(item.remainingPercent) },
+                  tr("quotaLeft", { label: quotaWindowLabel(item), pct: formatQuotaPercent(item.remainingPercent) }),
+                ),
+                React.createElement(
+                  "span",
+                  null,
+                  typeof item.resetsAtMs === "number" && isFinite(item.resetsAtMs) ? formatQuotaRemain(item.resetsAtMs - Date.now()) : "",
+                ),
+              ))
+        : tipNote || expireText;
+
+      return React.createElement(
+        "button",
+        {
+          type: "button",
+          className: "dsh-acp-quota-chip",
+          "data-provider": id,
+          "data-status": okDisplay ? "ok" : status,
+          "data-busy": busy ? "true" : "false",
+          "aria-busy": busy ? "true" : undefined,
+          "aria-disabled": busy ? "true" : undefined,
+          title,
+          "aria-label": ariaLabel,
+          onMouseDown: (event) => { event.stopPropagation(); },
+          onClick: (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (busy) return;
+            setBusy(true);
+            setNote("");
+            loadQuotaOne(id, true).then(() => {
+              if (!mountedRef.current) return;
+              const next = quotaStore[id];
+              if (next && next.status === "ok") {
+                setNote(quotaRefreshError[id] !== undefined ? tr("quotaRefreshFailed") : tr("quotaRefreshed"));
+                window.clearTimeout(noteTimer.current);
+                noteTimer.current = window.setTimeout(() => {
+                  noteTimer.current = 0;
+                  if (mountedRef.current) setNote("");
+                }, 2000);
+              }
+            }).finally(() => {
+              if (mountedRef.current) setBusy(false);
+            });
+          },
+        },
+        React.createElement(
+          "span",
+          { className: "dsh-acp-quota-remain-row" },
+          React.createElement(
+            "span",
+            {
+              className: extra ? "dsh-acp-quota-remain " + extra : "dsh-acp-quota-remain",
+              "data-tier": status === "ok" ? tier : undefined,
+            },
+            mainText,
+          ),
+          React.createElement(QuotaMark, { id }),
+        ),
+        React.createElement(
+          "span",
+          { className: "dsh-acp-quota-tip" },
+          tooltipMain,
+          pendingCompleting
+            ? React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip-row", key: "pending" },
+                React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaPendingCompleting")),
+              )
+            : null,
+          updatedAt !== ""
+            ? React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip-row", key: "updated-at" },
+                React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaUpdatedAt", { time: updatedAt })),
+              )
+            : null,
+          status === "ok" && !tipNote && refreshFailure !== undefined
+            ? React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip-row", key: "refresh-error" },
+                React.createElement("span", { className: "dsh-acp-quota-tip-label", "data-tier": "warn" }, tr("quotaRefreshFailed")),
+              )
+            : null,
+        ),
+      );
+    }
+    const QuotaChip = React && typeof React.memo === "function" ? React.memo(QuotaChipImpl) : QuotaChipImpl;
+
+    function AcpQuotaHeaderChips(props) {
+      useLang();
+      const ids = useQuotaEnabledIds();
+      const key = ids.join(",");
+      const sessionId = props && props.sessionId;
+      const useSession = props && props.useSession;
+      const useSessions = props && props.useSessions;
+      const useProjection = props && props.useProjection;
+      const sessionRunning = typeof useSession === "function" ? Boolean(useSession((s) => Boolean(s && s.running))) : false;
+      const currentPreset = typeof useProjection === "function" ? useProjection("agentPreset") : undefined;
+      const sessionsInfo = typeof useSessions === "function"
+        ? useSessions(buildRunningSessionsSignature)
+        : "";
+      const hasRunningSignal = typeof useSession === "function" || typeof useSessions === "function";
+      const parsedSessions = parseRunningSessions(sessionsInfo);
+      const runningFromSessions = parsedSessions.entries.length > 0;
+      const unknownRunning = parsedSessions.unknown;
+      const runningPresets = parsedSessions.presets.slice();
+      const normalizedCurrentPreset = typeof currentPreset === "string" ? currentPreset.trim() : "";
+      if (sessionRunning && normalizedCurrentPreset !== "") {
+        runningPresets.push(normalizedCurrentPreset);
+      }
+      const running = hasRunningSignal ? runningFromSessions || sessionRunning : true;
+      const activeIds = resolveActiveQuotaIds(ids, {
+        hasRunningSignal,
+        runningFromSessions,
+        sessionRunning,
+        unknownRunning,
+        runningPresets,
+        currentPreset,
+      });
+      const activeKey = activeIds.join(",");
+      const lastActiveIdsRef = React.useRef(activeIds);
+      const prevRunStateRef = React.useRef(null);
+      if (prevRunStateRef.current === null) {
+        prevRunStateRef.current = {
+          sessionId,
+          sessions: new Map(parsedSessions.entries.map((entry) => [entry.id, entry.preset])),
+          currentRunning: sessionRunning,
+          currentPreset: normalizedCurrentPreset,
+        };
+      }
+
+      React.useEffect(() => {
+        if (running) lastActiveIdsRef.current = activeIds;
+      }, [running, activeKey]);
+
+      React.useEffect(() => {
+        if (ids.length === 0) return undefined;
+        let alive = true;
+        let timer = 0;
+        let online = true;
+        try {
+          if (typeof navigator !== "undefined" && navigator.onLine === false) online = false;
+        } catch {}
+        const schedule = () => {
+          if (!alive || !online) return;
+          window.clearTimeout(timer);
+          timer = 0;
+          if (pendingQuotaIds(ids).length === 0) return;
+          timer = window.setTimeout(() => {
+            timer = 0;
+            if (!alive || !online) return;
+            try { if (document.visibilityState === "hidden") return; } catch {}
+            const pending = pendingQuotaIds(ids);
+            if (pending.length === 0) return;
+            loadQuotaMany(pending).finally(schedule);
+          }, QUOTA_PENDING_POLL_MS);
+        };
+        const loadMissing = () => {
+          const missing = ids.filter((id) => !quotaStoreAt[id]);
+          if (missing.length === 0) return false;
+          const active = lastActiveIdsRef.current;
+          const prioritized = [];
+          const rest = [];
+          for (const id of missing) (active.indexOf(id) !== -1 ? prioritized : rest).push(id);
+          // 首屏/切会话时限制并发，避免同时开太多境外 TLS 隧道，也避开浏览器 6 连接上限。
+          loadQuotaManyLimited(prioritized.concat(rest)).finally(schedule);
+          return true;
+        };
+        // 首次打开时只补从没读过的 provider；空闲会话之间切换不重复回源。
+        if (online) loadMissing();
+        quotaStoreListeners.add(schedule);
+        const onVisible = () => {
+          try {
+            if (alive && online && document.visibilityState !== "hidden") schedule();
+          } catch {}
+        };
+        const onOnline = () => {
+          online = true;
+          if (!alive) return;
+          if (!loadMissing()) schedule();
+        };
+        const onOffline = () => {
+          online = false;
+          window.clearTimeout(timer);
+          timer = 0;
+        };
+        document.addEventListener("visibilitychange", onVisible);
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+          window.addEventListener("online", onOnline);
+          window.addEventListener("offline", onOffline);
+        }
+        return () => {
+          alive = false;
+          window.clearTimeout(timer);
+          quotaStoreListeners.delete(schedule);
+          try { document.removeEventListener("visibilitychange", onVisible); } catch {}
+          if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+            window.removeEventListener("online", onOnline);
+            window.removeEventListener("offline", onOffline);
+          }
+        };
+      }, [key]);
+
+      React.useEffect(() => {
+        const nextSessions = new Map(parsedSessions.entries.map((entry) => [entry.id, entry.preset]));
+        const prev = prevRunStateRef.current;
+        const stopped = [];
+        if (prev !== null) {
+          // 任一运行中的会话结束（即使还有其他会话仍在跑）都要补刷它对应的 provider。
+          for (const [id, preset] of prev.sessions) {
+            if (!nextSessions.has(id)) stopped.push(preset);
+          }
+          if (prev.sessionId === sessionId && prev.currentRunning && !sessionRunning) {
+            stopped.push(prev.currentPreset);
+          }
+        }
+        prevRunStateRef.current = {
+          sessionId,
+          sessions: nextSessions,
+          currentRunning: sessionRunning,
+          currentPreset: normalizedCurrentPreset,
+        };
+        if (!hasRunningSignal || stopped.length === 0) return;
+        const unique = [];
+        for (const preset of stopped) {
+          if (unique.indexOf(preset) === -1) unique.push(preset);
+        }
+        const targets = quotaRefreshTargets(unique, ids, quotaAutoRefreshSkip);
+        if (targets.length > 0) loadQuotaManyLimited(targets);
+      }, [sessionId, sessionsInfo, sessionRunning, currentPreset, key]);
+
+      if (ids.length === 0) return null;
+      return React.createElement(
+        "span",
+        { className: "dsh-acp-quota-row" },
+        ids.map((id) => React.createElement(QuotaChip, { key: id, id }))
+      );
+    }
+
     function registerUiSlots(ctx) {
       if (!React) return;
       const slots = serviceOf(ctx, "slots");
@@ -1655,17 +2965,13 @@ window.__ModuleLoader__.load({
         { name: "conversation.composer.dock", id: "acp-live-stats", order: 2 },
         AcpLiveStatsPill
       )));
-      stops.push(slots.inject("settings.section", () => slots.register(
-        { name: "settings.section", id: "acp-updates", order: 26, label: () => tr("updatesNav") },
-        AcpUpdatesPanel
-      )));
-      stops.push(slots.inject("settings.section.icon", () => slots.register(
-        { name: "settings.section.icon", id: "acp-updates" },
-        AcpUpdatesSectionIcon
-      )));
       stops.push(slots.inject("plugins.bundle.config", () => slots.register(
         { name: "plugins.bundle.config", key: PLUGIN },
         AcpUpdatesPanel
+      )));
+      stops.push(slots.inject("conversation.session.header.utilities", () => slots.register(
+        { name: "conversation.session.header.utilities", id: "acp-quota", order: -20 },
+        AcpQuotaHeaderChips
       )));
       stops.push(slots.inject("conversation.session.header.utilities", () => slots.register(
         { name: "conversation.session.header.utilities", id: "acp-update-badge", order: -10 },
@@ -1684,6 +2990,7 @@ window.__ModuleLoader__.load({
     function mountUi(ctx) {
       if (!React) return;
       watchLocale(ctx);
+      try { bindQuotaPresetWatch(ctx); } catch {}
 
       if (typeof document !== "undefined" && document.head) {
         const styleTag = document.createElement("style");
@@ -1703,20 +3010,6 @@ window.__ModuleLoader__.load({
         registerUiSlots(ctx);
       }
 
-      if (typeof setTimeout === "function") {
-        const timer = setTimeout(() => {
-          try {
-            if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-          } catch {}
-          void fetchUpdates(false);
-        }, PASSIVE_CHECK_DELAY_MS);
-        if (timer && typeof timer.unref === "function") timer.unref();
-        if (ctx && typeof ctx.effect === "function") {
-          ctx.effect(() => () => {
-            try { clearTimeout(timer); } catch {}
-          }, "dsh-acp-client: update check timer");
-        }
-      }
     }
 
     function apply(ctx) {
@@ -1761,6 +3054,35 @@ window.__ModuleLoader__.load({
           agentListListeners.clear();
           updateListeners.clear();
           langListeners.clear();
+          quotaPresetListeners.clear();
+          quotaStoreListeners.clear();
+          quotaClockListeners.clear();
+          if (quotaClockTimer !== 0) {
+            window.clearInterval(quotaClockTimer);
+            quotaClockTimer = 0;
+          }
+          for (const id of Object.keys(quotaResetTimers)) {
+            window.clearTimeout(quotaResetTimers[id]);
+            delete quotaResetTimers[id];
+          }
+          for (const id of Object.keys(quotaResetTriggered)) {
+            delete quotaResetTriggered[id];
+          }
+          for (const id of Object.keys(quotaChipMounts)) {
+            delete quotaChipMounts[id];
+          }
+          quotaDeferredResets.clear();
+          if (quotaResetVisibilityBound) {
+            try {
+              if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+                document.removeEventListener("visibilitychange", onQuotaResetVisibility);
+              }
+            } catch {}
+            quotaResetVisibilityBound = false;
+          }
+          for (const id of Object.keys(quotaProviderListeners)) {
+            delete quotaProviderListeners[id];
+          }
         });
       }
     }
@@ -1775,6 +3097,24 @@ window.__ModuleLoader__.load({
     exports.UPDATES_PATH = UPDATES_PATH;
     exports.UPDATES_CHECK_PATH = UPDATES_CHECK_PATH;
     exports.UPDATES_APPLY_PATH = UPDATES_APPLY_PATH;
+    exports.QUOTA_STATUS_PATH = QUOTA_STATUS_PATH;
+    exports.PRESETS_PATH = PRESETS_PATH;
+    exports._quotaInternals = {
+      formatQuotaRemain,
+      loadQuotaOne,
+      pendingQuotaIds,
+      quotaAutoRefreshSkip,
+      resolveActiveQuotaIds,
+      quotaEnabledIds: () => quotaEnabledIds,
+      quotaPending,
+      quotaRefreshError,
+      quotaStore,
+      refreshQuotaEnabledIds,
+      setQuotaEnabledIds,
+      buildRunningSessionsSignature,
+      parseRunningSessions,
+      quotaRefreshTargets
+    };
     exports.bindScopedModelDirectories = bindScopedModelDirectories;
     exports.bindAcpSlashCommands = bindAcpSlashCommands;
     exports.filterAcpCommands = filterAcpCommands;

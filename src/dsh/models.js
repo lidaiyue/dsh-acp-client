@@ -2,36 +2,25 @@
  * ACP model & reasoning effort catalog parser + stale-while-revalidate disk cache.
  */
 
-import { readFileSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { isObject, redact, trimmed } from "../util.js";
+import { join } from "node:path";
+import { isObject, readJsonObjectSync, redact, trimmed, writeJsonAtomic } from "../util.js";
 import { explainAgentError } from "../protocol/runtime.js";
 
-export const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
-export const RETRY_INTERVAL_MS = 30 * 1000;
-export const AUTH_RETRY_INTERVAL_MS = 5 * 60 * 1000;
+const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+const RETRY_INTERVAL_MS = 30 * 1000;
+const AUTH_RETRY_INTERVAL_MS = 5 * 60 * 1000;
 export const DUMMY_MODEL = "codebuddy";
-export const EMPTY_CATALOG_CODE = "empty-catalog";
+const EMPTY_CATALOG_CODE = "empty-catalog";
 
-export function isAuthCatalogError(err, formatted = "") {
+function isAuthCatalogError(err, formatted = "") {
   const raw = err && typeof err === "object" ? trimmed(err.message) : trimmed(err);
   const text = `${raw}\n${trimmed(formatted)}`;
   return /\b(?:auth(?:entication|orization)?\s+required|unauthenticated|not\s+logged\s+in|login\s+required|unauthorized)\b|\/auth\b|未登录|请先[^\n]{0,16}登录/i.test(text);
 }
 
-export function defaultCatalogCachePath() {
+function defaultCatalogCachePath() {
   return join(homedir(), ".dsh", "dsh-acp-client", "catalogs.json");
-}
-
-function readCacheFile(file) {
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8"));
-    return isObject(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
 }
 
 export function defaultContextWindow(agentId, modelId = "") {
@@ -49,12 +38,18 @@ export function defaultContextWindow(agentId, modelId = "") {
   return undefined;
 }
 
+const FORBIDDEN_CACHE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isSafeCacheKey(key) {
+  return typeof key === "string" && key !== "" && !FORBIDDEN_CACHE_KEYS.has(key);
+}
+
 function normalizeContextWindowsMap(raw) {
   const out = {};
   if (!isObject(raw)) return out;
   for (const [k, v] of Object.entries(raw)) {
     const id = trimmed(k);
-    if (isWellFormedModelId(id) && typeof v === "number" && Number.isFinite(v) && v > 0) {
+    if (isSafeCacheKey(id) && isWellFormedModelId(id) && typeof v === "number" && Number.isFinite(v) && v > 0) {
       out[id] = Math.round(v);
     }
   }
@@ -63,52 +58,44 @@ function normalizeContextWindowsMap(raw) {
 
 export function createCatalogCacheStore({ path } = {}) {
   const file = trimmed(path) || defaultCatalogCachePath();
-  const data = readCacheFile(file);
+  const rawData = readJsonObjectSync(file);
+  const data = Object.create(null);
+  for (const [k, v] of Object.entries(rawData)) {
+    if (isSafeCacheKey(k)) data[k] = v;
+  }
   let writeChain = Promise.resolve();
   let dirty = false;
   let scheduled = false;
-  let seq = 0;
 
   const flush = () => {
     scheduled = false;
     if (!dirty) return;
     dirty = false;
-    const payload = JSON.stringify(data, null, 2) + "\n";
-    seq += 1;
-    const tmp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
-    writeChain = writeChain.then(async () => {
-      try {
-        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
-      } catch {
-        try { await unlink(tmp); } catch {}
-      }
-    });
+    writeChain = writeChain.then(() => writeJsonAtomic(file, data)).catch(() => {});
   };
 
   return {
     path: file,
     get(key) {
       const k = trimmed(key);
-      if (k === "") return undefined;
+      if (!isSafeCacheKey(k) || !Object.hasOwn(data, k)) return undefined;
       const entry = data[k];
       return isObject(entry) && Array.isArray(entry.models) && entry.models.length > 0 ? entry : undefined;
     },
     getContextWindows(key) {
       const k = trimmed(key);
-      if (k === "") return {};
+      if (!isSafeCacheKey(k) || !Object.hasOwn(data, k)) return {};
       const entry = data[k];
       return isObject(entry) ? normalizeContextWindowsMap(entry.contextWindows) : {};
     },
     save(key, snapshot) {
       const k = trimmed(key);
-      if (k === "" || !snapshot) return;
+      if (!isSafeCacheKey(k) || !snapshot) return;
       const hasModels = Array.isArray(snapshot.models) && snapshot.models.length > 0;
       const contextWindows = normalizeContextWindowsMap(snapshot.contextWindows);
       const hasWindows = Object.keys(contextWindows).length > 0;
       if (!hasModels && !hasWindows) return;
-      const prev = isObject(data[k]) ? data[k] : null;
+      const prev = Object.hasOwn(data, k) && isObject(data[k]) ? data[k] : null;
       const mergedWindows = { ...normalizeContextWindowsMap(prev && prev.contextWindows), ...contextWindows };
       data[k] = {
         models: hasModels ? snapshot.models.map((m) => ({ ...m })) : (Array.isArray(prev && prev.models) ? prev.models : []),
@@ -129,7 +116,7 @@ export function createCatalogCacheStore({ path } = {}) {
     },
     clear(key) {
       const k = trimmed(key);
-      if (k === "" || !Object.hasOwn(data, k)) return;
+      if (!isSafeCacheKey(k) || !Object.hasOwn(data, k)) return;
       delete data[k];
       dirty = true;
       if (!scheduled) {
@@ -166,7 +153,7 @@ function compactCredit(raw) {
   return t;
 }
 
-export function creditBadgeFromText(...parts) {
+function creditBadgeFromText(...parts) {
   const text = parts.filter((p) => typeof p === "string" && p.trim() !== "").join(" ");
   if (text.trim() === "") return undefined;
   const hasFree = /(?:^|[^\p{L}\p{N}])(?:free|免费)(?:$|[^\p{L}\p{N}])/iu.test(text);
@@ -255,10 +242,10 @@ function normalizeConfigKey(v) {
 }
 
 function isModelConfigOption(item) {
-  return isObject(item) && (item.id === "model" || item.category === "model");
+  return isObject(item) && (item.id === "model" || item.category === "model" || item.configId === "model");
 }
 
-export function isThoughtConfigOption(item) {
+function isThoughtConfigOption(item) {
   if (!isObject(item)) return false;
   const keys = [item.id, item.category, item.configId].map(normalizeConfigKey);
   return keys.some((k) => (
@@ -389,6 +376,22 @@ export function catalogFromUpdate(update) {
   return null;
 }
 
+function sameReasoning(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if ((a.defaultEffort || "") !== (b.defaultEffort || "")) return false;
+  const ea = Array.isArray(a.efforts) ? a.efforts : [];
+  const eb = Array.isArray(b.efforts) ? b.efforts : [];
+  if (ea.length !== eb.length) return false;
+  for (let i = 0; i < ea.length; i += 1) {
+    if (!ea[i] || !eb[i]) return false;
+    if (ea[i].id !== eb[i].id || ea[i].name !== eb[i].name || (ea[i].description || "") !== (eb[i].description || "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sameModels(a, b) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -396,6 +399,8 @@ function sameModels(a, b) {
     const ba = a[i].badge;
     const bb = b[i].badge;
     if (Boolean(ba) !== Boolean(bb) || (ba && (ba.text !== bb.text || ba.tone !== bb.tone))) return false;
+    if ((a[i].contextWindow ?? undefined) !== (b[i].contextWindow ?? undefined)) return false;
+    if (!sameReasoning(a[i].reasoning, b[i].reasoning)) return false;
   }
   return true;
 }
@@ -482,6 +487,7 @@ export class ModelCatalog {
     this.lastError = null;
     this.lastErrorAuth = false;
     this.refreshing = null;
+    this.refreshingForce = false;
     this.listeners = new Set();
     this.disposed = false;
     this.#hydrate();
@@ -553,6 +559,7 @@ export class ModelCatalog {
   }
 
   noteContextWindow(modelId, size) {
+    if (this.disposed) return false;
     const id = trimmed(modelId);
     if (!isWellFormedModelId(id) || typeof size !== "number" || !Number.isFinite(size) || size <= 0) return false;
     const v = Math.round(size);
@@ -595,10 +602,12 @@ export class ModelCatalog {
   }
 
   apply(parsed) {
+    if (this.disposed) return false;
     if (!isObject(parsed)) return false;
-    const incoming = Array.isArray(parsed.models) ? parsed.models : [];
+    const incoming = Array.isArray(parsed.models)
+      ? parsed.models.filter((m) => isObject(m) && isWellFormedModelId(m.id))
+      : [];
     for (const m of incoming) {
-      if (!isObject(m) || !isWellFormedModelId(m.id)) continue;
       const w = positiveWindow(m.contextWindow);
       if (w !== undefined) this.contextWindows.set(m.id, w);
     }
@@ -608,10 +617,14 @@ export class ModelCatalog {
           return learned !== undefined ? { ...m, contextWindow: learned } : { ...m };
         })
       : this.models;
-    let nextCurrent = trimmed(parsed.currentId);
-    if (nextCurrent && !isWellFormedModelId(nextCurrent)) nextCurrent = "";
-    if (!nextCurrent) nextCurrent = this.currentId;
-    if (nextCurrent === DUMMY_MODEL) nextCurrent = this.currentId === DUMMY_MODEL ? "" : this.currentId;
+    let explicitCurrent = trimmed(parsed.currentId);
+    if (explicitCurrent && !isWellFormedModelId(explicitCurrent)) explicitCurrent = "";
+    const hasExplicitCurrent = explicitCurrent !== "" && explicitCurrent !== DUMMY_MODEL;
+    let nextCurrent = hasExplicitCurrent ? explicitCurrent : this.currentId;
+    if (nextCurrent === DUMMY_MODEL) nextCurrent = "";
+    if (incoming.length > 0 && !hasExplicitCurrent && nextCurrent !== "" && !nextModels.some((m) => m.id === nextCurrent)) {
+      nextCurrent = "";
+    }
     if (!nextCurrent && nextModels.length > 0) nextCurrent = nextModels[0].id;
     const nextThought = Object.hasOwn(parsed, "thoughtLevel") ? mergeThought(this.thoughtLevel, parsed.thoughtLevel) : this.thoughtLevel;
 
@@ -645,9 +658,20 @@ export class ModelCatalog {
 
   async refresh({ force = false } = {}) {
     if (this.disposed) return this.snapshot();
-    if (this.refreshing) return this.refreshing;
+    if (this.refreshing) {
+      if (force && !this.refreshingForce) {
+        try { await this.refreshing; } catch {}
+        if (this.disposed) return this.snapshot();
+        return this.refresh({ force: true });
+      }
+      return this.refreshing;
+    }
     if (!force && !this.stale()) return this.snapshot();
-    this.refreshing = this.#refreshOnce(force).finally(() => { this.refreshing = null; });
+    this.refreshingForce = Boolean(force);
+    this.refreshing = this.#refreshOnce(force).finally(() => {
+      this.refreshing = null;
+      this.refreshingForce = false;
+    });
     return this.refreshing;
   }
 
@@ -698,6 +722,7 @@ export class ModelCatalog {
     this.disposed = true;
     this.listeners.clear();
     this.refreshing = null;
+    this.refreshingForce = false;
     if (this.cache && typeof this.cache.flush === "function") { try { void this.cache.flush(); } catch {} }
   }
 }

@@ -4,13 +4,12 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { agentEnv } from "../protocol/runtime.js";
-import { isObject, redact, tailText, trimmed } from "../util.js";
+import { isObject, redact, tailText, trimmed, writeJsonAtomic } from "../util.js";
 import {
   AGY_ID,
   CODEBUDDY_ID,
@@ -29,20 +28,23 @@ import {
 } from "./agents.js";
 
 export const PLUGIN_TARGET_ID = "dsh-acp-client";
-export const DEFAULT_UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
-export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
-export const PLUGIN_REMOTE_PACKAGE_URL = "https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/package.json";
-export const PLUGIN_NPM_SPEC = "dsh-acp-client@latest";
-export const PLUGIN_GITHUB_SPEC = "github:lidaiyue/dsh-acp-client";
+const DEFAULT_UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
+const PLUGIN_REMOTE_PACKAGE_URL = "https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/package.json";
+const PLUGIN_NPM_SPEC = "dsh-acp-client@latest";
+const PLUGIN_GITHUB_SPEC = "github:lidaiyue/dsh-acp-client";
 
 const CHECK_TIMEOUT_MS = 8_000;
 const UPDATE_TIMEOUT_MS = 180_000;
 const MAX_CAPTURE_BYTES = 64 * 1024;
+const MAX_FETCH_BYTES = 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const UNSAFE_WIN_CMD_CHARS = /["\0%!\r\n]/;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(HERE, "../..");
 
-export function defaultUpdateCachePath() {
+function defaultUpdateCachePath() {
   return join(homedir(), ".dsh", "dsh-acp-client", "update-cache.json");
 }
 
@@ -97,19 +99,48 @@ export function detectPackageManager(binRealpath) {
   return "native";
 }
 
+function isLoopbackHost(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function isAllowedUrl(raw) {
+  let url;
+  try { url = new URL(raw); } catch { return false; }
+  if (url.protocol === "https:") return true;
+  if (url.protocol === "http:") {
+    return isLoopbackHost(url.hostname);
+  }
+  return false;
+}
+
+function stripNpmrcComment(line) {
+  let quote = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if ((ch === '"' || ch === "'") && (i === 0 || line[i - 1] !== "\\")) {
+      if (quote === "") quote = ch;
+      else if (quote === ch) quote = "";
+    } else if (quote === "" && (ch === "#" || ch === ";")) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
 export function readNpmRegistry(env = process.env, npmrcPath = join(homedir(), ".npmrc")) {
   const fromEnv = trimmed(env && (env.npm_config_registry || env.NPM_CONFIG_REGISTRY));
-  if (/^https?:\/\//i.test(fromEnv)) return fromEnv.replace(/\/+$/, "");
+  if (isAllowedUrl(fromEnv)) return fromEnv.replace(/\/+$/, "");
   try {
     if (existsSync(npmrcPath)) {
       const lines = readFileSync(npmrcPath, "utf8").split(/\r?\n/);
       for (const line of lines) {
-        const clean = line.trim();
-        if (clean === "" || clean.startsWith("#") || clean.startsWith(";")) continue;
+        const clean = stripNpmrcComment(line).trim();
+        if (clean === "") continue;
         const m = clean.match(/^registry\s*=\s*(.+)$/i);
         if (m) {
           const val = m[1].trim().replace(/^['"]|['"]$/g, "");
-          if (/^https?:\/\//i.test(val)) return val.replace(/\/+$/, "");
+          if (isAllowedUrl(val)) return val.replace(/\/+$/, "");
         }
       }
     }
@@ -119,9 +150,12 @@ export function readNpmRegistry(env = process.env, npmrcPath = join(homedir(), "
 
 function quoteWinArg(arg) {
   const s = String(arg);
+  if (UNSAFE_WIN_CMD_CHARS.test(s)) {
+    throw Object.assign(new Error("unsafe character in Windows command argument"), { code: "UNSAFE_ARG" });
+  }
   if (s === "") return '""';
-  if (!/[\s"&|<>^()%]/.test(s)) return s;
-  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+  if (!/[\s&|<>^()]/.test(s)) return s;
+  return `"${s.replace(/(\\+)$/, "$1$1")}"`;
 }
 
 function defaultExec(cmd, args = [], opts = {}) {
@@ -130,6 +164,16 @@ function defaultExec(cmd, args = [], opts = {}) {
   const env = agentEnv(process.env, opts.env);
   if (process.env.npm_config_registry && !env.npm_config_registry) {
     env.npm_config_registry = process.env.npm_config_registry;
+  }
+
+  if (opts.signal && opts.signal.aborted) {
+    return Promise.resolve({
+      status: null,
+      stdout: "",
+      stderr: "",
+      error: opts.signal.reason || new Error("aborted"),
+      timedOut: false
+    });
   }
 
   return new Promise((resolvePromise) => {
@@ -150,6 +194,7 @@ function defaultExec(cmd, args = [], opts = {}) {
         child = spawn(cmd, args, {
           cwd,
           env,
+          detached: !isWin,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true
         });
@@ -163,6 +208,35 @@ function defaultExec(cmd, args = [], opts = {}) {
     let stderr = "";
     let settled = false;
     let timedOut = false;
+    let killTimer = null;
+    let onAbort = null;
+
+    const killChild = (sig) => {
+      if (!child || !child.pid) return;
+      if (!isWin) {
+        try { process.kill(-child.pid, sig); return; } catch {}
+      }
+      try { child.kill(sig); } catch {}
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (onAbort && opts.signal) {
+        try { opts.signal.removeEventListener("abort", onAbort); } catch {}
+        onAbort = null;
+      }
+    };
+
+    const triggerKill = (isTimeout) => {
+      if (settled) return;
+      if (isTimeout) timedOut = true;
+      killChild("SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => { killChild("SIGKILL"); }, 1000);
+        if (typeof killTimer.unref === "function") killTimer.unref();
+      }
+    };
 
     const appendCap = (cur, chunk) => {
       const next = cur + chunk;
@@ -172,23 +246,24 @@ function defaultExec(cmd, args = [], opts = {}) {
     const finish = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolvePromise({ status: code, stdout, stderr, error: null, timedOut });
     };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill("SIGTERM"); } catch {}
-      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1000).unref();
-    }, timeoutMs);
+    const timer = setTimeout(() => triggerKill(true), timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
+
+    if (opts.signal && typeof opts.signal.addEventListener === "function") {
+      onAbort = () => triggerKill(false);
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     child.stdout?.on("data", (d) => { stdout = appendCap(stdout, String(d)); });
     child.stderr?.on("data", (d) => { stderr = appendCap(stderr, String(d)); });
     child.once("error", (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolvePromise({ status: null, stdout, stderr, error: err, timedOut });
     });
     child.once("close", (code) => finish(code));
@@ -202,18 +277,6 @@ function readJsonFileSafe(file) {
     return isObject(parsed) ? parsed : null;
   } catch {
     return null;
-  }
-}
-
-async function writeJsonAtomic(file, obj) {
-  const payload = JSON.stringify(obj, null, 2) + "\n";
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-    await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-    await rename(tmp, file);
-  } catch {
-    try { await unlink(tmp); } catch {}
   }
 }
 
@@ -409,7 +472,18 @@ export class AcpUpdater {
 
     this.updating = new Set();
     this._inflightCheck = null;
+    this._writeChain = Promise.resolve();
+    this._abortController = new AbortController();
+    this._disposed = false;
     this._cachedReport = this.#hydrateCache();
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._abortController.abort(new Error("updater disposed"));
+    this._inflightCheck = null;
+    this.updating.clear();
   }
 
   updateConfig(config = {}) {
@@ -440,23 +514,88 @@ export class AcpUpdater {
 
   #exec(cmd, args, opts = {}) {
     const fn = typeof this.hooks.exec === "function" ? this.hooks.exec : defaultExec;
-    return fn(cmd, args, opts);
+    return fn(cmd, args, { ...opts, signal: opts.signal || this._abortController.signal });
   }
 
-  #fetchJson(url, timeoutMs = CHECK_TIMEOUT_MS) {
+  async #fetchJson(url, timeoutMs = CHECK_TIMEOUT_MS, redirectsLeft = MAX_REDIRECTS) {
     const fetchFn = typeof this.hooks.fetch === "function" ? this.hooks.fetch : globalThis.fetch;
     if (typeof fetchFn !== "function") {
-      return Promise.reject(new Error("fetch is unavailable"));
+      throw new Error("fetch is unavailable");
     }
-    return Promise.resolve(fetchFn(url, {
+    if (!isAllowedUrl(url)) {
+      throw new Error("disallowed URL scheme");
+    }
+    const curUrl = new URL(url);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = typeof AbortSignal.any === "function"
+      ? AbortSignal.any([this._abortController.signal, timeoutSignal])
+      : timeoutSignal;
+    const res = await fetchFn(url, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs)
-    })).then(async (res) => {
-      if (!res || !res.ok) {
-        throw new Error(`HTTP ${res ? res.status : "error"}`);
-      }
-      return res.json();
+      redirect: "manual",
+      signal
     });
+    if (!res) throw new Error("HTTP error");
+    const cancelBody = () => {
+      try {
+        const p = res.body?.cancel?.();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch {}
+    };
+    if (res.status >= 300 && res.status < 400 && res.headers && typeof res.headers.get === "function") {
+      const loc = res.headers.get("location");
+      cancelBody();
+      if (!loc || redirectsLeft <= 0) throw new Error(`HTTP ${res.status}`);
+      const nextParsed = new URL(loc, url);
+      if (!isAllowedUrl(nextParsed.href)) throw new Error("disallowed redirect target");
+      if (curUrl.protocol === "https:" && nextParsed.protocol !== "https:") {
+        throw new Error("disallowed protocol downgrade on redirect");
+      }
+      if (!isLoopbackHost(curUrl.hostname) && isLoopbackHost(nextParsed.hostname)) {
+        throw new Error("disallowed redirect to loopback");
+      }
+      return this.#fetchJson(nextParsed.href, timeoutMs, redirectsLeft - 1);
+    }
+    if (!res.ok) {
+      cancelBody();
+      throw new Error(`HTTP ${res.status ?? "error"}`);
+    }
+    if (res.headers && typeof res.headers.get === "function") {
+      const len = Number(res.headers.get("content-length"));
+      if (Number.isFinite(len) && len > MAX_FETCH_BYTES) {
+        cancelBody();
+        throw new Error("response body too large");
+      }
+    }
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const buf = Buffer.from(value);
+          total += buf.length;
+          if (total > MAX_FETCH_BYTES) {
+            try { await reader.cancel(); } catch {}
+            throw new Error("response body too large");
+          }
+          chunks.push(buf);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    }
+    if (typeof res.text === "function") {
+      const text = await res.text();
+      if (Buffer.byteLength(text, "utf8") > MAX_FETCH_BYTES) {
+        throw new Error("response body too large");
+      }
+      return JSON.parse(text);
+    }
+    return res.json();
   }
 
   #readPackageJson(file) {
@@ -508,7 +647,11 @@ export class AcpUpdater {
       const [headRes, branchRes, remoteRes] = await Promise.all([
         this.#exec("git", ["rev-parse", "--short", "HEAD"], { cwd: this.pluginRoot, timeoutMs: 4_000 }),
         this.#exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: this.pluginRoot, timeoutMs: 4_000 }),
-        this.#exec("git", ["ls-remote", "origin", "HEAD"], { cwd: this.pluginRoot, timeoutMs: CHECK_TIMEOUT_MS })
+        this.#exec("git", ["ls-remote", "origin", "HEAD"], {
+          cwd: this.pluginRoot,
+          timeoutMs: CHECK_TIMEOUT_MS,
+          env: { GIT_TERMINAL_PROMPT: "0" }
+        })
       ]);
       if (headRes.status === 0) localSha = trimmed(headRes.stdout) || null;
       if (branchRes.status === 0) branch = trimmed(branchRes.stdout) || null;
@@ -657,10 +800,12 @@ export class AcpUpdater {
         timeoutMs: CHECK_TIMEOUT_MS
       });
       let parsed = null;
-      try {
-        const line = trimmed(res.stdout).split(/\r?\n/).find((l) => l.trim().startsWith("{"));
-        if (line) parsed = JSON.parse(line);
-      } catch {}
+      if (res.status === 0 && !res.error && !res.timedOut) {
+        try {
+          const line = trimmed(res.stdout).split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+          if (line) parsed = JSON.parse(line);
+        } catch {}
+      }
       if (isObject(parsed)) {
         const nativeCur = extractSemver(parsed.currentVersion) || currentVersion;
         const rawLatest = extractSemver(parsed.latestVersion);
@@ -748,6 +893,28 @@ export class AcpUpdater {
     }
   }
 
+  #isItemFresh(item, reportCheckedAt) {
+    if (!item || this.ttlMs <= 0) return false;
+    const checkedAt = Number.isFinite(item.checkedAt) && item.checkedAt > 0
+      ? item.checkedAt
+      : (Number.isFinite(reportCheckedAt) ? reportCheckedAt : 0);
+    return checkedAt > 0 && Date.now() - checkedAt < this.ttlMs;
+  }
+
+  #persistReport(report) {
+    const snapshot = {
+      checkedAt: report.checkedAt,
+      availableCount: report.availableCount,
+      items: report.items.map((item) => ({ ...item }))
+    };
+    const next = this._writeChain.then(() => {
+      if (this._disposed) return;
+      return writeJsonAtomic(this.cachePath, snapshot);
+    });
+    this._writeChain = next.catch(() => {});
+    return next;
+  }
+
   #formatReport(report) {
     return {
       checkedAt: report.checkedAt,
@@ -763,20 +930,35 @@ export class AcpUpdater {
       if (!TARGET_BY_ID.has(id)) {
         throw Object.assign(new Error(`Unknown update target: ${id}`), { code: "INVALID_TARGET" });
       }
-      if (!force && this._cachedReport && this.ttlMs > 0 && Date.now() - this._cachedReport.checkedAt < this.ttlMs) {
-        return this.#formatReport(this._cachedReport);
+      if (!force && this._cachedReport && Array.isArray(this._cachedReport.items)) {
+        const cachedItem = this._cachedReport.items.find((i) => i.id === id);
+        if (cachedItem && this.#isItemFresh(cachedItem, this._cachedReport.checkedAt)) {
+          return this.#formatReport(this._cachedReport);
+        }
       }
-      const updatedItem = await this.#checkOne(TARGET_BY_ID.get(id));
-      const prevItems = this._cachedReport ? this._cachedReport.items : [];
-      const items = TARGET_LIST.map((t) => (t.id === id ? updatedItem : (prevItems.find((p) => p.id === t.id) || null))).filter(Boolean);
-      const report = {
-        checkedAt: Date.now(),
-        availableCount: items.filter((i) => i.updateAvailable === true).length,
-        items
+      const checkedAt = Date.now();
+      const updatedItem = { ...(await this.#checkOne(TARGET_BY_ID.get(id))), checkedAt };
+      const latestCached = this._cachedReport;
+      if (latestCached && this.#cacheMatchesTargets(latestCached)) {
+        const prevItems = latestCached.items;
+        const items = TARGET_LIST.map((t) => (t.id === id ? updatedItem : (prevItems.find((p) => p.id === t.id) || null))).filter(Boolean);
+        const report = {
+          checkedAt: latestCached.checkedAt,
+          availableCount: items.filter((i) => i.updateAvailable === true).length,
+          items
+        };
+        if (!this._disposed) {
+          this._cachedReport = report;
+          await this.#persistReport(report);
+        }
+        return this.#formatReport(report);
+      }
+      const singleReport = {
+        checkedAt,
+        availableCount: updatedItem.updateAvailable === true ? 1 : 0,
+        items: [updatedItem]
       };
-      this._cachedReport = report;
-      await writeJsonAtomic(this.cachePath, report);
-      return this.#formatReport(report);
+      return this.#formatReport(singleReport);
     }
 
     const fresh = this._cachedReport
@@ -816,14 +998,18 @@ export class AcpUpdater {
     if (this._inflightCheck) return this._inflightCheck;
 
     this._inflightCheck = (async () => {
-      const items = await Promise.all(TARGET_LIST.map((t) => this.#checkOne(t)));
+      const checkedItems = await Promise.all(TARGET_LIST.map((t) => this.#checkOne(t)));
+      const checkedAt = Date.now();
+      const items = checkedItems.map((item) => ({ ...item, checkedAt }));
       const report = {
-        checkedAt: Date.now(),
+        checkedAt,
         availableCount: items.filter((i) => i.updateAvailable === true).length,
         items
       };
-      this._cachedReport = report;
-      await writeJsonAtomic(this.cachePath, report);
+      if (!this._disposed) {
+        this._cachedReport = report;
+        await this.#persistReport(report);
+      }
       return this.#formatReport(report);
     })().finally(() => {
       this._inflightCheck = null;
@@ -854,10 +1040,18 @@ export class AcpUpdater {
         };
       }
       const oldHeadRes = await this.#exec("git", ["rev-parse", "HEAD"], { cwd: this.pluginRoot, timeoutMs: 4_000 });
-      const oldHead = oldHeadRes.status === 0 ? trimmed(oldHeadRes.stdout) : "";
+      const oldHead = oldHeadRes.status === 0 && !oldHeadRes.error && !oldHeadRes.timedOut ? trimmed(oldHeadRes.stdout) : "";
+      if (!oldHead || !/^[0-9a-f]{7,40}$/i.test(oldHead)) {
+        return {
+          ok: false,
+          message: "无法获取当前 Git HEAD，已取消自动更新",
+          output: redact(`${oldHeadRes.stdout || ""}\n${oldHeadRes.stderr || ""}`)
+        };
+      }
       const pullRes = await this.#exec("git", ["pull", "--ff-only"], {
         cwd: this.pluginRoot,
-        timeoutMs: UPDATE_TIMEOUT_MS
+        timeoutMs: UPDATE_TIMEOUT_MS,
+        env: { GIT_TERMINAL_PROMPT: "0" }
       });
       const pullOut = `${pullRes.stdout || ""}\n${pullRes.stderr || ""}`.trim();
       if (pullRes.status !== 0 || pullRes.error || pullRes.timedOut) {
@@ -868,24 +1062,59 @@ export class AcpUpdater {
         };
       }
 
-      if (oldHead) {
-        const diffRes = await this.#exec("git", ["diff", "--name-only", oldHead, "HEAD"], {
+      const rollback = async () => {
+        await this.#exec("git", ["reset", "--hard", oldHead], {
           cwd: this.pluginRoot,
-          timeoutMs: 5_000
+          timeoutMs: 10_000
         });
-        const changedFiles = trimmed(diffRes.stdout).split(/\r?\n/).filter(Boolean);
-        if (changedFiles.some((f) => f === "package.json" || f === "package-lock.json")) {
-          const npmRes = await this.#exec("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+      };
+
+      const diffRes = await this.#exec("git", ["diff", "--name-only", oldHead, "HEAD"], {
+        cwd: this.pluginRoot,
+        timeoutMs: 5_000
+      });
+      if (diffRes.status !== 0 || diffRes.error || diffRes.timedOut) {
+        await rollback();
+        return {
+          ok: false,
+          message: "检查变更文件失败，已回滚到更新前提交",
+          output: redact(`${diffRes.stdout || ""}\n${diffRes.stderr || ""}`)
+        };
+      }
+      const changedFiles = trimmed(diffRes.stdout).split(/\r?\n/).filter(Boolean);
+      if (changedFiles.some((f) => f === "package.json" || f === "package-lock.json")) {
+        const hasLock = existsSync(join(this.pluginRoot, "package-lock.json"));
+        const npmArgs = hasLock
+          ? ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]
+          : ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"];
+        const npmRes = await this.#exec("npm", npmArgs, {
+          cwd: this.pluginRoot,
+          timeoutMs: UPDATE_TIMEOUT_MS
+        });
+        if (npmRes.status !== 0 || npmRes.error || npmRes.timedOut) {
+          await rollback();
+          const hasOldLock = existsSync(join(this.pluginRoot, "package-lock.json"));
+          const recoverArgs = hasOldLock
+            ? ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]
+            : ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"];
+          const recoverRes = await this.#exec("npm", recoverArgs, {
             cwd: this.pluginRoot,
             timeoutMs: UPDATE_TIMEOUT_MS
           });
-          if (npmRes.status !== 0 || npmRes.error || npmRes.timedOut) {
-            return {
-              ok: false,
-              message: "代码已拉取，但安装依赖失败",
-              output: redact(`${npmRes.stdout || ""}\n${npmRes.stderr || ""}`)
-            };
-          }
+          const recoverFailed = recoverRes.status !== 0 || Boolean(recoverRes.error) || Boolean(recoverRes.timedOut);
+          const baseMsg = npmRes.timedOut ? "安装依赖超时，已回滚到更新前提交" : "安装依赖失败，已回滚到更新前提交";
+          const message = recoverFailed
+            ? `${baseMsg}（警告：回滚后恢复依赖失败，请手动执行 npm install）`
+            : baseMsg;
+          const outParts = [
+            `${npmRes.stdout || ""}\n${npmRes.stderr || ""}`.trim(),
+            recoverFailed ? `recovery failed: ${recoverRes.stdout || ""}\n${recoverRes.stderr || ""}`.trim() : ""
+          ].filter(Boolean);
+          return {
+            ok: false,
+            message,
+            output: redact(outParts.join("\n"))
+          };
         }
       }
       return {
@@ -897,7 +1126,8 @@ export class AcpUpdater {
     }
 
     const which = typeof this.hooks.which === "function" ? this.hooks.which : whichSync;
-    if (!which("dsh")) {
+    const dshBin = trimmed(which("dsh"));
+    if (!dshBin) {
       return {
         ok: false,
         message: "未找到 dsh 命令且非 Git 仓库，请手动更新插件",
@@ -910,7 +1140,7 @@ export class AcpUpdater {
     let addRes = null;
     let out = "";
     for (const spec of specs) {
-      addRes = await this.#exec("dsh", ["plugin", "--profile", "web", "add", spec], {
+      addRes = await this.#exec(dshBin, ["plugin", "--profile", "web", "add", spec], {
         timeoutMs: UPDATE_TIMEOUT_MS
       });
       out = `${addRes.stdout || ""}\n${addRes.stderr || ""}`.trim();
@@ -967,44 +1197,53 @@ export class AcpUpdater {
     };
   }
 
-  async applyUpdate(rawTargetId) {
-    const targetId = trimmed(rawTargetId);
-    const target = TARGET_BY_ID.get(targetId);
-    if (!target) {
-      throw Object.assign(new Error(`Unknown update target: ${targetId}`), { code: "INVALID_TARGET" });
-    }
-    if (this.updating.has(targetId)) {
-      throw Object.assign(new Error(`${target.name} is already updating`), { code: "BUSY" });
-    }
-
-    this.updating.add(targetId);
+  async #applyUpdateLocked(targetId, target) {
     try {
-      const beforeItem = (this._cachedReport && this._cachedReport.items.find((i) => i.id === targetId))
-        || await this.#checkOne(target);
+      const cachedItem = this._cachedReport && Array.isArray(this._cachedReport.items)
+        ? this._cachedReport.items.find((i) => i.id === targetId)
+        : null;
+      const beforeItem = (cachedItem && this.#isItemFresh(cachedItem, this._cachedReport.checkedAt))
+        ? cachedItem
+        : await this.#checkOne(target);
       const previousVersion = beforeItem.currentVersion || null;
-      const resolved = target.id === PLUGIN_TARGET_ID ? null : resolveTargetBinary(target, this.config, this.hooks);
-
-      const execResult = target.id === PLUGIN_TARGET_ID
-        ? await this.#runPluginUpdate(beforeItem)
-        : await this.#runAgentUpdate(target, resolved);
-
+      let execResult;
       let skippedBusy = 0;
-      if (execResult.ok && target.agentId) {
-        if (typeof this.hooks.clearResolutionCache === "function") this.hooks.clearResolutionCache();
-        else clearResolutionCache();
-        if (this.director && typeof this.director.disposeIdleForAgent === "function") {
-          const disposed = this.director.disposeIdleForAgent(target.agentId);
-          skippedBusy = disposed && Number.isFinite(disposed.skippedBusy) ? disposed.skippedBusy : 0;
-        }
-        const catalog = this.catalogs && typeof this.catalogs.get === "function"
-          ? this.catalogs.get(target.agentId)
-          : (this.catalogs && this.catalogs[target.agentId]);
-        if (catalog && typeof catalog.refresh === "function") {
-          Promise.resolve(catalog.refresh({ force: true })).catch(() => {});
+
+      if (beforeItem.updateSupported !== true) {
+        execResult = {
+          ok: false,
+          requiresRestart: false,
+          message: `${target.name} 当前不支持自动更新`,
+          output: ""
+        };
+      } else {
+        const resolved = target.id === PLUGIN_TARGET_ID ? null : resolveTargetBinary(target, this.config, this.hooks);
+
+        execResult = target.id === PLUGIN_TARGET_ID
+          ? await this.#runPluginUpdate(beforeItem)
+          : await this.#runAgentUpdate(target, resolved);
+
+        if (execResult.ok && target.agentId) {
+          if (typeof this.hooks.clearResolutionCache === "function") this.hooks.clearResolutionCache();
+          else clearResolutionCache();
+          if (this.director && typeof this.director.disposeIdleForAgent === "function") {
+            const disposed = this.director.disposeIdleForAgent(target.agentId);
+            skippedBusy = disposed && Number.isFinite(disposed.skippedBusy) ? disposed.skippedBusy : 0;
+          }
+          const catalog = this.catalogs && typeof this.catalogs.get === "function"
+            ? this.catalogs.get(target.agentId)
+            : (this.catalogs && this.catalogs[target.agentId]);
+          if (catalog && typeof catalog.refresh === "function") {
+            Promise.resolve(catalog.refresh({ force: true })).catch(() => {});
+          }
         }
       }
 
-      const report = await this.getReport({ force: true, targetId });
+      const rawReport = await this.getReport({ force: true, targetId });
+      const report = {
+        ...rawReport,
+        updating: rawReport.updating.filter((id) => id !== targetId)
+      };
       const afterItem = report.items.find((i) => i.id === targetId) || null;
       const newVersion = afterItem ? afterItem.currentVersion : previousVersion;
       let message = execResult.message;
@@ -1028,6 +1267,19 @@ export class AcpUpdater {
     }
   }
 
+  async applyUpdate(rawTargetId) {
+    const targetId = trimmed(rawTargetId);
+    const target = TARGET_BY_ID.get(targetId);
+    if (!target) {
+      throw Object.assign(new Error(`Unknown update target: ${targetId}`), { code: "INVALID_TARGET" });
+    }
+    if (this.updating.has(targetId)) {
+      throw Object.assign(new Error(`${target.name} is already updating`), { code: "BUSY" });
+    }
+    this.updating.add(targetId);
+    return this.#applyUpdateLocked(targetId, target);
+  }
+
   async applyUpdates(targetIds = []) {
     const unique = [];
     const seen = new Set();
@@ -1040,9 +1292,23 @@ export class AcpUpdater {
       seen.add(id);
       unique.push(id);
     }
-    const results = [];
+    if (unique.length === 0) {
+      throw Object.assign(new Error("targetIds must contain at least one valid target"), { code: "INVALID_TARGET" });
+    }
     for (const id of unique) {
-      results.push(await this.applyUpdate(id));
+      if (this.updating.has(id)) {
+        const target = TARGET_BY_ID.get(id);
+        throw Object.assign(new Error(`${target ? target.name : id} is already updating`), { code: "BUSY" });
+      }
+    }
+    for (const id of unique) this.updating.add(id);
+    const results = [];
+    try {
+      for (const id of unique) {
+        results.push(await this.#applyUpdateLocked(id, TARGET_BY_ID.get(id)));
+      }
+    } finally {
+      for (const id of unique) this.updating.delete(id);
     }
     const report = results.length > 0
       ? results[results.length - 1].report

@@ -6,13 +6,14 @@
 const FILE_SCHEME = "file://";
 const MAX_LINK_BUFFER = 4096;
 
-export function fileUriToLocalTarget(uri) {
+function fileUriToLocalTarget(uri) {
   if (typeof uri !== "string") return undefined;
   const trimmed = uri.trim();
   if (!/^file:\/\//i.test(trimmed)) return undefined;
   let parsed;
   try { parsed = new URL(trimmed); } catch { return undefined; }
   if (parsed.protocol !== "file:" || parsed.search !== "") return undefined;
+  if (parsed.hostname !== "" && parsed.hostname.toLowerCase() !== "localhost") return undefined;
 
   const rest = trimmed.slice(FILE_SCHEME.length);
   const hashIdx = rest.indexOf("#");
@@ -27,9 +28,10 @@ export function fileUriToLocalTarget(uri) {
     const slash = beforeHash.indexOf("/");
     if (slash < 0) return undefined;
     const host = beforeHash.slice(0, slash);
-    const afterHost = beforeHash.slice(slash);
-    rawPath = host.toLowerCase() === "localhost" ? afterHost : `//${host}${afterHost}`;
+    if (host.toLowerCase() !== "localhost") return undefined;
+    rawPath = beforeHash.slice(slash);
   }
+  if (rawPath.startsWith("//")) return undefined;
 
   if (/^\/[A-Za-z](?::|%3[Aa])(?:\/|$)/.test(rawPath)) {
     rawPath = rawPath.slice(1).replace(/^([A-Za-z])%3[Aa]/, "$1:");
@@ -37,8 +39,12 @@ export function fileUriToLocalTarget(uri) {
 
   let decoded;
   try { decoded = decodeURIComponent(rawPath); } catch { return undefined; }
-  if (decoded === "" || /[\u0000-\u001f\u007f]/.test(decoded)) return undefined;
+  if (decoded === "" || decoded.startsWith("//") || /[\u0000-\u001f\u007f]/.test(decoded)) return undefined;
   if (rawHash === "") return rawPath;
+  if (/[\u0000-\u001f\u007f]/.test(rawHash)) return undefined;
+  let decodedHash;
+  try { decodedHash = decodeURIComponent(rawHash); } catch { return undefined; }
+  if (/[\u0000-\u001f\u007f]/.test(decodedHash)) return undefined;
 
   const m = /^L?(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i.exec(rawHash);
   if (m) {
@@ -57,6 +63,7 @@ export function createFileLinkNormalizer() {
   let lineEmpty = true;
   let fenceChar = "";
   let fenceLen = 0;
+  let fenceInfoLine = false;
   let fenceProbeChar = "";
   let fenceProbeLen = 0;
   let fenceClosing = false;
@@ -98,6 +105,7 @@ export function createFileLinkNormalizer() {
       if (probeLen >= 3 && (probeChar === "~" || ch !== "`")) {
         fenceChar = probeChar;
         fenceLen = probeLen;
+        fenceInfoLine = probeChar === "`";
         atLineStart = false;
         lineEmpty = false;
         return probe;
@@ -185,6 +193,18 @@ export function createFileLinkNormalizer() {
   return {
     push(chunk) {
       if (typeof chunk !== "string" || chunk === "") return "";
+      if (
+        linkStage === 0
+        && fenceProbeLen === 0
+        && tickRun === 0
+        && !atLineStart
+        && fenceChar === ""
+        && inlineTicks === 0
+        && !/[\]`~\r\n]/.test(chunk)
+      ) {
+        if (lineEmpty && /[^ \t]/.test(chunk)) lineEmpty = false;
+        return chunk;
+      }
       let out = "";
       for (let i = 0; i < chunk.length; i++) {
         const ch = chunk[i];
@@ -206,6 +226,7 @@ export function createFileLinkNormalizer() {
         }
         if (ch === "\n") {
           out += ch;
+          fenceInfoLine = false;
           if (fenceClosing) { fenceChar = ""; fenceLen = 0; fenceClosing = false; }
           if (lineEmpty && fenceChar === "" && inlineTicks > 0) inlineTicks = 0;
           atLineStart = true; lineIndent = 0; lineEmpty = true;
@@ -213,6 +234,16 @@ export function createFileLinkNormalizer() {
         }
         if (ch === "\r") { out += ch; continue; }
         if (fenceChar !== "") {
+          if (fenceInfoLine && ch === "`") {
+            inlineTicks = fenceLen;
+            fenceChar = "";
+            fenceLen = 0;
+            fenceInfoLine = false;
+            atLineStart = false;
+            lineEmpty = false;
+            tickRun = 1;
+            continue;
+          }
           if (fenceClosing && ch !== " " && ch !== "\t") fenceClosing = false;
           atLineStart = false; lineEmpty = false; out += ch; continue;
         }

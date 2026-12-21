@@ -22,19 +22,47 @@
 import { trimmed } from "../util.js";
 import { ToolCallStore } from "./tool-store.js";
 
+const DEFAULT_MAX_COMPLETED_NODES = 64;
+const CRASH_RETAINED_TOOLS = 16;
+
+function isTerminalNodeStatus(status) {
+  return status === "done" || status === "failed" || status === "cancelled";
+}
+
 export class SubagentRouter {
-  constructor({ createMirror, rootSessionId = "" } = {}) {
+  constructor({ createMirror, rootSessionId = "", maxCompletedNodes = DEFAULT_MAX_COMPLETED_NODES } = {}) {
     this.createMirror = typeof createMirror === "function" ? createMirror : () => null;
     this.rootSessionId = trimmed(rootSessionId);
+    this.maxCompletedNodes = Number.isFinite(maxCompletedNodes)
+      ? Math.max(1, Math.floor(Number(maxCompletedNodes)))
+      : DEFAULT_MAX_COMPLETED_NODES;
     this.nodes = new Set();
     this.bySessionId = new Map();
     this.byToolCallId = new Map();
     this.usedNames = new Set();
     this.seq = 0;
+    this.rootTodoSnapshot = "";
   }
 
   setMirrorFactory(fn) {
     if (typeof fn === "function") this.createMirror = fn;
+  }
+
+  clearMirrorFactory(expectedFn) {
+    if (expectedFn === undefined || this.createMirror === expectedFn) {
+      this.createMirror = () => null;
+    }
+  }
+
+  remapToolCallId(oldToolCallId, newToolCallId) {
+    const oldId = trimmed(oldToolCallId);
+    const newId = trimmed(newToolCallId);
+    if (oldId === "" || newId === "" || oldId === newId) return;
+    const node = this.byToolCallId.get(oldId);
+    if (!node) return;
+    this.byToolCallId.delete(oldId);
+    if (node.parentToolCallId === oldId) node.parentToolCallId = newId;
+    this.byToolCallId.set(newId, node);
   }
 
   setRootSessionId(sessionId) {
@@ -119,7 +147,57 @@ export class SubagentRouter {
     this.nodes.add(node);
     if (node.acpSessionId !== "") this.bySessionId.set(node.acpSessionId, node);
     if (node.parentToolCallId !== "") this.byToolCallId.set(node.parentToolCallId, node);
+    this.#pruneCompletedNodes();
     return node;
+  }
+
+  #isEvictableCompletedNode(node) {
+    if (!node || node.asyncPending) return false;
+    if (!isTerminalNodeStatus(node.status)) return false;
+    if (node.mirror && typeof node.mirror.isTurnOpen === "function" && node.mirror.isTurnOpen()) {
+      return false;
+    }
+    return true;
+  }
+
+  #evictNode(node) {
+    this.nodes.delete(node);
+    for (const [k, v] of this.bySessionId.entries()) {
+      if (v === node) this.bySessionId.delete(k);
+    }
+    for (const [k, v] of this.byToolCallId.entries()) {
+      if (v === node) this.byToolCallId.delete(k);
+    }
+    if (node.name && !/^agent-\d+$/.test(node.name)) {
+      this.usedNames.delete(node.name);
+    }
+    if (node.tools) {
+      node.tools.finalizeAll({
+        failed: node.status === "failed",
+        cancelled: node.status === "cancelled"
+      });
+      node.tools.pruneSettled();
+    }
+    if (node.mirror && typeof node.mirror.close === "function") {
+      Promise.resolve(node.mirror.close({
+        text: node.summary,
+        failed: node.status === "failed",
+        cancelled: node.status === "cancelled"
+      })).catch(() => {});
+      node.mirror = null;
+    }
+  }
+
+  #pruneCompletedNodes() {
+    const completed = [];
+    for (const node of this.nodes) {
+      if (this.#isEvictableCompletedNode(node)) completed.push(node);
+    }
+    const excess = completed.length - this.maxCompletedNodes;
+    if (excess <= 0) return;
+    for (let i = 0; i < excess; i += 1) {
+      this.#evictNode(completed[i]);
+    }
   }
 
   /**
@@ -232,17 +310,19 @@ export class SubagentRouter {
     }
 
     const hasTitle = patch.hasTitle === true || Object.hasOwn(patch, "title");
-    if (hasTitle && patch.title !== undefined) {
+    const updatedTitle = hasTitle && patch.title !== undefined;
+    if (updatedTitle) {
       node.title = patch.title === null ? "" : trimmed(patch.title);
     }
 
     const hasDescription = patch.hasDescription === true || Object.hasOwn(patch, "description");
-    if (hasDescription && patch.description !== undefined) {
+    const updatedDescription = hasDescription && patch.description !== undefined;
+    if (updatedDescription) {
       node.description = patch.description === null ? "" : trimmed(patch.description);
       if (node.description !== "" && node.prompt === "") node.prompt = node.description;
     }
 
-    if (hasTitle || hasDescription) {
+    if (updatedTitle || updatedDescription) {
       node.label = node.title || node.description || node.name;
     }
 
@@ -267,6 +347,7 @@ export class SubagentRouter {
     }
 
     this.ensureMirror(node);
+    if (isTerminalNodeStatus(node.status)) this.#pruneCompletedNodes();
     return node;
   }
 
@@ -290,16 +371,58 @@ export class SubagentRouter {
       return byTool;
     }
     if (byTool && bySess) {
-      const keep = bySess.mirror && !byTool.mirror ? bySess : byTool;
+      const bySessHasActivity = Boolean(
+        bySess.mirror && typeof bySess.mirror.hasActivity === "function" && bySess.mirror.hasActivity()
+      );
+      const byToolHasActivity = Boolean(
+        byTool.mirror && typeof byTool.mirror.hasActivity === "function" && byTool.mirror.hasActivity()
+      );
+      const keep = bySess.mirror && (!byTool.mirror || bySessHasActivity || !byToolHasActivity)
+        ? bySess
+        : byTool;
       const drop = keep === byTool ? bySess : byTool;
+      const prevKeepTid = trimmed(keep.parentToolCallId);
+      const prevKeepSid = trimmed(keep.acpSessionId);
+      if (prevKeepTid !== "" && prevKeepTid !== tid && this.byToolCallId.get(prevKeepTid) === keep) {
+        this.byToolCallId.delete(prevKeepTid);
+      }
+      if (prevKeepSid !== "" && prevKeepSid !== sid && this.bySessionId.get(prevKeepSid) === keep) {
+        this.bySessionId.delete(prevKeepSid);
+      }
       keep.parentToolCallId = tid;
       keep.acpSessionId = sid;
-      if (drop.parentSessionId && !keep.parentSessionId) keep.parentSessionId = drop.parentSessionId;
+      if (drop.parentSessionId && !keep.parentSessionId && !this.#wouldCreateCycle(sid, drop.parentSessionId, this.rootSessionId)) {
+        keep.parentSessionId = drop.parentSessionId;
+      }
+      if (drop.status && (!keep.status || (!isTerminalNodeStatus(keep.status) && isTerminalNodeStatus(drop.status)))) {
+        keep.status = drop.status;
+      }
       if (drop.summary && !keep.summary) keep.summary = drop.summary;
       if (drop.error && !keep.error) keep.error = drop.error;
       if (drop.cwd && !keep.cwd) keep.cwd = drop.cwd;
       if (drop.cancellable) keep.cancellable = true;
-      this.#patchMeta(keep, { label: drop.label, prompt: drop.prompt, ...info });
+      if (drop.lastTodoSnapshot && !keep.lastTodoSnapshot) keep.lastTodoSnapshot = drop.lastTodoSnapshot;
+      if (drop.taskBoard && !keep.taskBoard) keep.taskBoard = drop.taskBoard;
+      if (drop.tools && drop.tools.tracks && drop.tools.tracks.size > 0) {
+        for (const [callId, track] of [...drop.tools.tracks.entries()]) {
+          if (keep.tools && keep.tools.tracks && !keep.tools.tracks.has(callId)) {
+            keep.tools.tracks.set(callId, track);
+            drop.tools.tracks.delete(callId);
+          }
+        }
+        if (drop.tools.tracks.size > 0) {
+          drop.tools.finalizeAll({ cancelled: false, failed: false });
+        }
+      }
+      const dropLabel = drop.label && drop.label !== drop.name ? drop.label : "";
+      this.#patchMeta(keep, {
+        ...(drop.title ? { title: drop.title } : {}),
+        ...(drop.description ? { description: drop.description } : {}),
+        ...(dropLabel !== "" ? { label: dropLabel } : {}),
+        ...(drop.prompt ? { prompt: drop.prompt } : {}),
+        ...(drop.cwd ? { cwd: drop.cwd } : {})
+      });
+      this.#patchMeta(keep, info);
       for (const [k, v] of this.bySessionId.entries()) {
         if (v === drop) this.bySessionId.set(k, keep);
       }
@@ -324,6 +447,14 @@ export class SubagentRouter {
       prompt: info.prompt,
       cwd: info.cwd
     });
+    const prevTid = trimmed(node.parentToolCallId);
+    const prevSid = trimmed(node.acpSessionId);
+    if (prevTid !== "" && prevTid !== tid && this.byToolCallId.get(prevTid) === node) {
+      this.byToolCallId.delete(prevTid);
+    }
+    if (prevSid !== "" && prevSid !== sid && this.bySessionId.get(prevSid) === node) {
+      this.bySessionId.delete(prevSid);
+    }
     node.parentToolCallId = tid;
     node.acpSessionId = sid;
     this.byToolCallId.set(tid, node);
@@ -400,17 +531,46 @@ export class SubagentRouter {
   }
 
   /**
+   * End a child node's current turn, pruning settled tool outputs and bounding
+   * completed historical nodes.
+   */
+  endTurn(node, { text, failed = false, cancelled = false } = {}) {
+    if (!node) return;
+    node.asyncPending = false;
+    if (node.tools) {
+      node.tools.finalizeAll({
+        failed: failed || node.status === "failed",
+        cancelled: cancelled || node.status === "cancelled"
+      });
+      node.tools.pruneSettled();
+    }
+    if (node.mirror && typeof node.mirror.endTurn === "function") {
+      node.mirror.endTurn({
+        text: text !== undefined ? text : node.summary,
+        failed: failed || node.status === "failed",
+        cancelled: cancelled || node.status === "cancelled"
+      });
+    }
+    this.#pruneCompletedNodes();
+  }
+
+  /**
    * T3-style process-crash / cancellation cleanup: mark all still-running subagents
    * and their open tools terminal without sealing the router.
    */
   terminalizeRunning({ failed = true, cancelled = false, error = "" } = {}) {
     const errText = trimmed(error);
     for (const node of this.nodes) {
+      node.asyncPending = false;
       if (node.status === "running") {
         node.status = cancelled ? "cancelled" : (failed ? "failed" : "done");
         if (errText !== "" && !node.error) node.error = errText;
       }
-      node.tools.finalizeAll({ failed, cancelled });
+      if (node.tools) {
+        node.tools.pruneSettled();
+        node.tools.finalizeAll({ failed, cancelled });
+        node.tools.pruneSettled({ keep: CRASH_RETAINED_TOOLS });
+      }
       if (node.mirror && typeof node.mirror.endTurn === "function") {
         node.mirror.endTurn({
           text: errText || node.summary,
@@ -419,6 +579,7 @@ export class SubagentRouter {
         });
       }
     }
+    this.#pruneCompletedNodes();
   }
 
   /**
@@ -442,7 +603,10 @@ export class SubagentRouter {
   async closeAll({ failed = false, cancelled = false } = {}) {
     const jobs = [];
     for (const node of this.nodes) {
-      node.tools.finalizeAll({ failed, cancelled });
+      if (node.tools) {
+        node.tools.finalizeAll({ failed, cancelled });
+        node.tools.pruneSettled();
+      }
       if (node.mirror && typeof node.mirror.close === "function") {
         jobs.push(node.mirror.close({
           text: node.summary,

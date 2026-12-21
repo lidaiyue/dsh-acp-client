@@ -7,7 +7,7 @@ import { isObject, trimmed } from "../util.js";
 
 // ── T3-style Base64 terminal output decoder with cross-chunk UTF-8 stitching ──
 
-export const MAX_TERMINAL_OUTPUT_BYTES = 256 * 1024;
+const MAX_TERMINAL_OUTPUT_BYTES = 256 * 1024;
 const TERMINAL_TRIM_BYTES = 64 * 1024;
 const MAX_TERMINAL_FRAME_BYTES = 16 * 1024 * 1024;
 
@@ -121,8 +121,8 @@ export function applyTerminalUpdate(previous, update) {
 
 // ── Zed-style PendingSessionUpdates pre-response staging queue ───────────────
 
-export const MAX_PENDING_SESSION_UPDATES = 1024;
-export const MAX_PENDING_SESSION_UPDATE_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_SESSION_UPDATES = 1024;
+const MAX_PENDING_SESSION_UPDATE_BYTES = 16 * 1024 * 1024;
 
 /**
  * Stages `session/update` notifications that arrive BEFORE `session/new` or
@@ -146,18 +146,18 @@ export class PendingSessionUpdates {
   }
 
   hasPending() {
-    for (const c of this.creations.values()) {
-      if (!c.overflowed) return true;
-    }
-    return false;
+    return this.creations.size > 0;
   }
 
   /**
-   * Returns `true` if the notification was staged; `false` if no creation is pending
-   * (caller should dispatch immediately).
+   * Returns `true` if the notification was staged or dropped during overflow;
+   * `false` if no creation is pending (caller should dispatch immediately).
    */
   stage(params, approxBytes = 0) {
-    if (!this.hasPending()) return false;
+    if (this.creations.size === 0) return false;
+    for (const c of this.creations.values()) {
+      if (c.overflowed) return true;
+    }
     const size = Number.isFinite(approxBytes) && approxBytes > 0
       ? approxBytes
       : Buffer.byteLength(JSON.stringify(params || {}), "utf8");
@@ -184,21 +184,34 @@ export class PendingSessionUpdates {
       this.#prune();
       return [];
     }
-    const knownSessions = new Set([rootSid]);
-    const matched = [];
+    const candidates = [];
     const remaining = [];
     for (const item of this.updates) {
-      const sid = trimmed(item.params && item.params.sessionId);
-      const upd = item.params && isObject(item.params.update) ? item.params.update : item.params;
-      if (item.generation >= creation.generation && (sid === "" || knownSessions.has(sid))) {
+      if (item.generation >= creation.generation) candidates.push(item);
+      else remaining.push(item);
+    }
+    const knownSessions = new Set([rootSid]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const item of candidates) {
+        const sid = trimmed(item.params && item.params.sessionId);
+        if (sid !== "" && !knownSessions.has(sid)) continue;
+        const upd = item.params && isObject(item.params.update) ? item.params.update : item.params;
         if (upd && upd.sessionUpdate === "subagent_update") {
           const childSid = trimmed(upd.sessionId) || trimmed(upd.id);
-          if (childSid !== "") knownSessions.add(childSid);
+          if (childSid !== "" && !knownSessions.has(childSid)) {
+            knownSessions.add(childSid);
+            added = true;
+          }
         }
-        matched.push(item.params);
-      } else {
-        remaining.push(item);
       }
+    }
+    const matched = [];
+    for (const item of candidates) {
+      const sid = trimmed(item.params && item.params.sessionId);
+      if (sid === "" || knownSessions.has(sid)) matched.push(item.params);
+      else remaining.push(item);
     }
     this.updates = remaining;
     this.#prune();

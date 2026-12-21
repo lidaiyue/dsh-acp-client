@@ -16,9 +16,11 @@
  * The bridge outlives a turn: background work continues while the session is idle.
  */
 
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve, sep } from "node:path";
 import { applyTerminalUpdate, trailingIncompleteUtf8Start } from "../protocol/terminal-staging.js";
-import { normalizeSubagentStatus } from "../protocol/schema.js";
+import { normalizeSubagentStatus, toolField } from "../protocol/schema.js";
 import { extractOutputText } from "./tool-mapper.js";
 import { deferred, isObject, serviceOf, textOf, trimmed } from "../util.js";
 
@@ -31,10 +33,64 @@ const TEARDOWN_REASONS = new Set([
 
 const TERMINAL_TOOL_STATUS = new Set(["completed", "failed", "cancelled", "rejected"]);
 const OUTPUT_FILE_POLL_MS = 250;
+const OUTPUT_FILE_IDLE_POLL_MAX_MS = 2000;
 const OUTPUT_FILE_MAX_TAIL_BYTES = 256 * 1024;
 const MAX_CACHED_META = 128;
+const MAX_TRACKED_KEYS = 512;
+const KILL_SETTLE_TIMEOUT_MS = 10_000;
+const UNSAFE_OUTPUT_PREFIXES = ["/dev", "/proc", "/sys"];
 
 const BOUND_JOB_CONTROLLERS = new WeakSet();
+
+function addBoundedKey(set, key, max = MAX_TRACKED_KEYS) {
+  if (set.has(key)) set.delete(key);
+  set.add(key);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+function realPathOrResolve(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
+
+function isWithinRoot(targetPath, rootPath) {
+  const t = CASE_INSENSITIVE_FS ? targetPath.toLowerCase() : targetPath;
+  const r = CASE_INSENSITIVE_FS ? rootPath.toLowerCase() : rootPath;
+  const root = r.endsWith(sep) ? r : r + sep;
+  return t === r || t.startsWith(root);
+}
+
+function isUnsafeSystemPath(p) {
+  for (const prefix of UNSAFE_OUTPUT_PREFIXES) {
+    if (p === prefix || p.startsWith(prefix + "/")) return true;
+  }
+  return false;
+}
+
+function classifyOutputRealpath(real, allowedRoots) {
+  if (!real || isUnsafeSystemPath(real)) return null;
+  if (Array.isArray(allowedRoots)) {
+    for (const root of allowedRoots) {
+      const clean = trimmed(root);
+      if (clean !== "" && isWithinRoot(real, realPathOrResolve(clean))) return "explicit";
+    }
+  }
+  const defaultRoots = [realPathOrResolve(tmpdir())];
+  if (process.platform !== "win32") {
+    const slashTmp = realPathOrResolve("/tmp");
+    if (!defaultRoots.includes(slashTmp)) defaultRoots.push(slashTmp);
+  }
+  return defaultRoots.some((root) => isWithinRoot(real, root)) ? "default" : null;
+}
 
 /**
  * Attach a scoped job controller on an ACP agent's context so `ctx.jobs.start()`
@@ -45,13 +101,13 @@ export function ensureAcpJobController(agent) {
   if (!agent || typeof agent !== "object" || BOUND_JOB_CONTROLLERS.has(agent)) return false;
   const agentCtx = agent.ctx;
   if (!agentCtx || typeof agentCtx !== "object") return false;
-  BOUND_JOB_CONTROLLERS.add(agent);
   let attached = false;
   const attach = (jobs) => {
     if (attached || !jobs || typeof jobs.attachController !== "function") return;
     try {
       jobs.attachController("dsh-acp-client");
       attached = true;
+      BOUND_JOB_CONTROLLERS.add(agent);
     } catch {}
   };
   // DSH 0.3 resolves the serving controller through the caller's scope. Attach
@@ -59,9 +115,13 @@ export function ensureAcpJobController(agent) {
   // fallback for a late-activating jobs service or an older Context facade.
   attach(serviceOf(agentCtx, "jobs"));
   if (!attached && typeof agentCtx.inject === "function") {
-    try { agentCtx.inject(["jobs"], (scoped) => attach(scoped && scoped.jobs)); } catch {}
+    try {
+      agentCtx.inject(["jobs"], (scoped) => attach(scoped && scoped.jobs));
+      BOUND_JOB_CONTROLLERS.add(agent);
+      return true;
+    } catch {}
   }
-  return true;
+  return attached;
 }
 
 function oneLine(value, fallback) {
@@ -70,10 +130,11 @@ function oneLine(value, fallback) {
   return line.length > 120 ? `${line.slice(0, 117)}...` : line;
 }
 
-function outcome(status, detail) {
+function outcome(status, detail, exitCode) {
   const out = { status };
   const line = typeof detail === "string" ? detail.trim() : "";
   if (line !== "") out.detail = line;
+  if (typeof exitCode === "number" && Number.isInteger(exitCode)) out.exitCode = exitCode;
   return out;
 }
 
@@ -103,8 +164,12 @@ function jobKindOf(type, meta) {
 }
 
 function boundedTail(text, maxChars = OUTPUT_FILE_MAX_TAIL_BYTES) {
-  if (typeof text !== "string" || text.length <= maxChars) return typeof text === "string" ? text : "";
-  return text.slice(-maxChars);
+  if (typeof text !== "string") return "";
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return text.slice(start);
 }
 
 function skipLeadingUtf8Continuations(buf) {
@@ -124,13 +189,21 @@ function readFileRange(fd, start, len) {
   return buf.subarray(0, offset);
 }
 
-function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAIL_BYTES) {
+function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAIL_BYTES, allowedRoots) {
   const path = trimmed(filePath);
-  if (path === "") return { changed: false, state: prevState };
+  if (path === "" || isUnsafeSystemPath(path)) return { changed: false, state: prevState };
   let fd;
   try {
-    const info = statSync(path);
+    const real = realpathSync(path);
+    const rootKind = classifyOutputRealpath(real, allowedRoots);
+    if (!rootKind) return { changed: false, state: prevState };
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
+    fd = openSync(real, flags);
+    const info = fstatSync(fd);
     if (!info.isFile()) return { changed: false, state: prevState };
+    if (rootKind === "default" && typeof process.getuid === "function" && info.uid !== process.getuid()) {
+      return { changed: false, state: prevState };
+    }
     if (
       prevState
       && prevState.path === path
@@ -153,7 +226,6 @@ function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAI
       && prevState.ino === info.ino
       && info.size > prevState.size
     );
-    fd = openSync(path, "r");
 
     if (canAppend && info.size - prevState.size <= maxBytes) {
       const raw = readFileRange(fd, prevState.size, info.size - prevState.size);
@@ -204,6 +276,7 @@ export function outputDelta(previous, next) {
   if (text === "" || text === prev) return { text: "", previous: prev, gap: false };
   if (prev === "") return { text, previous: text, gap: false };
   if (text.startsWith(prev)) return { text: text.slice(prev.length), previous: text, gap: false };
+  if (prev.endsWith(text)) return { text: "", previous: text, gap: text.length < prev.length };
   const max = Math.min(prev.length, text.length);
   // Linear-time KMP prefix match to find the longest suffix of `prev` matching a prefix of `text`.
   const pi = new Int32Array(max);
@@ -268,13 +341,6 @@ function toolIdOf(update) {
   return trimmed(update.toolCallId) || trimmed(nested && nested.toolCallId);
 }
 
-function toolField(update, key) {
-  if (Object.hasOwn(update, key)) return update[key];
-  const nested = isObject(update.toolCall) ? update.toolCall : undefined;
-  if (nested && Object.hasOwn(nested, key)) return nested[key];
-  return undefined;
-}
-
 function terminalOutcome(meta, killed) {
   if (killed) return outcome("killed");
   const endReason = trimmed(meta && meta.endReason);
@@ -291,7 +357,7 @@ function terminalOutcome(meta, killed) {
     return outcome("killed", `signal: ${exit.signal.trim()}`);
   }
   if (typeof exit.exitCode === "number") {
-    return outcome("completed", `exit code: ${exit.exitCode}`);
+    return outcome("completed", `exit code: ${exit.exitCode}`, exit.exitCode);
   }
   return outcome("completed", endDetail);
 }
@@ -327,7 +393,7 @@ function grokOutcome(meta, killed) {
     return outcome("killed", `signal: ${sig}`);
   }
   if (typeof (meta && meta.exitCode) === "number") {
-    return outcome("completed", `exit code: ${meta.exitCode}`);
+    return outcome("completed", `exit code: ${meta.exitCode}`, meta.exitCode);
   }
   return outcome("completed");
 }
@@ -343,7 +409,7 @@ function asyncTaskOutcome(meta, killed) {
 }
 
 export class BackgroundJobs {
-  constructor({ jobs, owner, agentId, cancel, logger, pollIntervalMs } = {}) {
+  constructor({ jobs, owner, agentId, cancel, logger, pollIntervalMs, killSettleTimeoutMs, allowedRoots } = {}) {
     this.jobs = jobs && typeof jobs.start === "function" ? jobs : null;
     this.owner = owner === undefined || owner === null || owner === "" ? "" : String(owner);
     this.agentId = trimmed(agentId);
@@ -352,6 +418,10 @@ export class BackgroundJobs {
     this.pollIntervalMs = Number.isFinite(pollIntervalMs)
       ? Math.max(0, Number(pollIntervalMs))
       : OUTPUT_FILE_POLL_MS;
+    this.killSettleTimeoutMs = Number.isFinite(killSettleTimeoutMs)
+      ? Math.max(0, Number(killSettleTimeoutMs))
+      : KILL_SETTLE_TIMEOUT_MS;
+    this.allowedRoots = Array.isArray(allowedRoots) ? allowedRoots.slice() : [];
     this.live = new Map();
     this.meta = new Map();
     this.terminals = new Map();
@@ -359,11 +429,12 @@ export class BackgroundJobs {
     this.completedKeys = new Set();
   }
 
-  setContext({ jobs, owner, agentId, logger } = {}) {
+  setContext({ jobs, owner, agentId, logger, allowedRoots } = {}) {
     if (jobs && typeof jobs.start === "function") this.jobs = jobs;
     if (owner !== undefined && owner !== null && String(owner) !== "") this.owner = String(owner);
     if (trimmed(agentId) !== "") this.agentId = trimmed(agentId);
     if (logger && typeof logger.warn === "function") this.logger = logger;
+    if (Array.isArray(allowedRoots)) this.allowedRoots = allowedRoots.slice();
   }
 
   ingest(params, { rootSessionId = "", replaying = false } = {}) {
@@ -383,6 +454,17 @@ export class BackgroundJobs {
   close(reason = "session closed") {
     for (const entry of [...this.live.values()]) {
       entry.killRequested = true;
+      if (entry.cancellable) {
+        try {
+          this.cancel({
+            type: entry.type,
+            id: entry.id,
+            sessionId: entry.type === "subagent" ? entry.id : "",
+            cancellable: true,
+            cancelProtocol: entry.cancelProtocol || ""
+          });
+        } catch {}
+      }
       this.#settle(entry, outcome("killed", reason));
     }
   }
@@ -513,7 +595,28 @@ export class BackgroundJobs {
     const id = trimmed(update.terminalId);
     if (id === "") return;
     const key = itemKey("terminal", id);
-    const next = applyTerminalUpdate(this.terminals.get(key), update);
+    const prevTerm = this.terminals.get(key);
+    const activeLive = this.live.get(key);
+    const isActiveChunk = update.sessionUpdate === "terminal_output_chunk" && Boolean(activeLive && !activeLive.settled);
+
+    let next;
+    let streamedChunk = "";
+    if (isActiveChunk) {
+      const chunkState = applyTerminalUpdate(
+        { output: "", outputBytes: 0, ...(prevTerm && prevTerm.pendingBytes ? { pendingBytes: prevTerm.pendingBytes } : {}) },
+        update
+      );
+      streamedChunk = typeof chunkState.output === "string" ? chunkState.output : "";
+      next = {
+        ...(prevTerm || { output: "", outputBytes: 0 }),
+        output: streamedChunk !== "" ? boundedTail(`${(prevTerm && prevTerm.output) || ""}${streamedChunk}`) : ((prevTerm && prevTerm.output) || "")
+      };
+      next.outputBytes = Buffer.byteLength(next.output, "utf8");
+      if (chunkState.pendingBytes) next.pendingBytes = chunkState.pendingBytes;
+      else delete next.pendingBytes;
+    } else {
+      next = applyTerminalUpdate(prevTerm, update);
+    }
     this.terminals.set(key, next);
     const meta = this.#meta(key, { type: "terminal", id });
     if (typeof next.command === "string" && next.command.trim() !== "") meta.label = oneLine(next.command, meta.label || `terminal ${id}`);
@@ -551,11 +654,18 @@ export class BackgroundJobs {
       live.cancellable = meta.cancellable === true;
       live.cancelProtocol = meta.cancelProtocol;
     }
-    this.#push(live, meta.output);
-    if (meta.label) this.#progress(live, meta.label);
+    if (isActiveChunk) {
+      if (streamedChunk !== "") this.#appendChunk(live, streamedChunk);
+    } else {
+      this.#push(live, meta.output);
+    }
+    if (meta.label && meta.label !== live.label) {
+      live.label = meta.label;
+      this.#progress(live, meta.label);
+    }
     if (next.exitStatus !== undefined) {
-      this.completedKeys.add(key);
-      this.settledWhileListed.add(key);
+      addBoundedKey(this.completedKeys, key);
+      addBoundedKey(this.settledWhileListed, key);
       this.#settle(live, terminalOutcome(meta, live.killRequested));
     }
   }
@@ -577,9 +687,10 @@ export class BackgroundJobs {
       meta.output = "";
       return;
     }
+    let streamedChunk = "";
     if (update.sessionUpdate === "tool_call_content_chunk") {
-      const chunk = textOf(update.content);
-      if (chunk !== "") meta.output = boundedTail(`${meta.output || ""}${chunk}`);
+      streamedChunk = textOf(update.content);
+      if (streamedChunk !== "") meta.output = boundedTail(`${meta.output || ""}${streamedChunk}`);
     } else if (toolField(update, "rawOutput") !== undefined || toolField(update, "content") !== undefined) {
       const text = extractOutputText({
         rawOutput: toolField(update, "rawOutput"),
@@ -589,10 +700,15 @@ export class BackgroundJobs {
     }
     if (!live || live.settled) return;
     live.cancellable = meta.cancellable === true;
-    this.#push(live, meta.output);
-    this.#progress(live, meta.toolStatus || meta.label || "running");
+    if (update.sessionUpdate === "tool_call_content_chunk") {
+      if (streamedChunk !== "") this.#appendChunk(live, streamedChunk);
+    } else {
+      this.#push(live, meta.output);
+    }
+    const toolProgress = meta.toolStatus || (meta.label && meta.label !== live.label ? meta.label : "");
+    if (toolProgress) this.#progress(live, toolProgress);
     if (TERMINAL_TOOL_STATUS.has(meta.toolStatus)) {
-      this.settledWhileListed.add(key);
+      addBoundedKey(this.settledWhileListed, key);
       this.#settle(live, toolOutcome(meta, live.killRequested));
     }
   }
@@ -665,7 +781,7 @@ export class BackgroundJobs {
         else this.#start({ type: "grok_task", id, key });
       } else {
         meta.grokStatus = status;
-        this.completedKeys.add(key);
+        addBoundedKey(this.completedKeys, key);
         const live = this.live.get(key);
         if (live && !live.settled) {
           this.#pollOutputFile(live);
@@ -675,7 +791,7 @@ export class BackgroundJobs {
     }
     for (const [key, entry] of [...this.live.entries()]) {
       if (entry.type !== "grok_task" || seen.has(key)) continue;
-      this.completedKeys.add(key);
+      addBoundedKey(this.completedKeys, key);
       this.#pollOutputFile(entry);
       this.#settle(entry, grokOutcome(this.meta.get(key), entry.killRequested));
     }
@@ -688,7 +804,7 @@ export class BackgroundJobs {
     const key = itemKey("grok_task", id);
     const meta = this.#meta(key, { type: "grok_task", id });
     this.#mergeGrokMeta(meta, snap);
-    this.completedKeys.add(key);
+    addBoundedKey(this.completedKeys, key);
     const live = this.live.get(key);
     if (!live || live.settled) return;
     const hasSnapOutput = typeof snap.output === "string" && snap.output !== "";
@@ -751,10 +867,11 @@ export class BackgroundJobs {
     const live = this.live.get(key);
     if (!live || live.settled) return;
     if (state === "running" || state === "paused") {
+      if (meta.outputFile) this.#ensureOutputFilePoller(live, meta);
       this.#progress(live, summary || state);
       return;
     }
-    this.completedKeys.add(key);
+    addBoundedKey(this.completedKeys, key);
     this.#pollOutputFile(live);
     this.#settle(live, asyncTaskOutcome(meta, live.killRequested));
   }
@@ -809,6 +926,7 @@ export class BackgroundJobs {
             key: item.key,
             type: item.type,
             id: item.id,
+            label,
             jobId: job.id,
             job,
             done,
@@ -817,16 +935,19 @@ export class BackgroundJobs {
             cancelProtocol: meta.cancelProtocol || "",
             killRequested: false,
             killReason: "",
+            killTimer: null,
             settled: false,
+            outputFilePath: "",
             outputFileTimer: null,
+            outputFileIdle: 0,
             fileState: null
           };
           this.live.set(item.key, entry);
           if (meta.output) this.#push(entry, meta.output);
           const progress = item.type === "tool_call"
-            ? (meta.toolStatus || label)
-            : (item.type === "subagent" ? (meta.subStatus || label) : (meta.label || label));
-          this.#progress(entry, progress);
+            ? meta.toolStatus
+            : (item.type === "subagent" ? meta.subStatus : "");
+          if (progress && progress !== label) this.#progress(entry, progress);
           return {
             cancel: (reason) => this.#onKill(entry, reason),
             done: done.promise
@@ -844,32 +965,44 @@ export class BackgroundJobs {
     if (!entry || entry.settled) return;
     if (meta.outputFile) this.#ensureOutputFilePoller(entry, meta);
     if (item.type === "terminal" && meta.exitStatus !== undefined) {
-      this.completedKeys.add(item.key);
-      this.settledWhileListed.add(item.key);
+      addBoundedKey(this.completedKeys, item.key);
+      addBoundedKey(this.settledWhileListed, item.key);
       this.#settle(entry, terminalOutcome(meta, entry.killRequested));
     } else if (item.type === "tool_call" && TERMINAL_TOOL_STATUS.has(meta.toolStatus)) {
-      this.settledWhileListed.add(item.key);
+      addBoundedKey(this.settledWhileListed, item.key);
       this.#settle(entry, toolOutcome(meta, entry.killRequested));
     }
   }
 
   #ensureOutputFilePoller(entry, meta) {
     if (!entry || entry.settled || !meta || !meta.outputFile) return;
+    const fileChanged = entry.outputFilePath !== meta.outputFile;
+    if (entry.outputFileTimer !== null && !fileChanged) return;
+    entry.outputFilePath = meta.outputFile;
     this.#pollOutputFile(entry);
-    if (entry.outputFileTimer !== null || this.pollIntervalMs <= 0) return;
-    entry.outputFileTimer = setInterval(() => {
-      if (entry.settled) {
-        this.#clearOutputFilePoller(entry);
-        return;
-      }
+    entry.outputFileIdle = 0;
+    this.#scheduleOutputFilePoller(entry);
+  }
+
+  #scheduleOutputFilePoller(entry) {
+    if (!entry || entry.settled || this.pollIntervalMs <= 0) return;
+    if (entry.outputFileTimer !== null) clearTimeout(entry.outputFileTimer);
+    const idle = Math.max(0, Number(entry.outputFileIdle) || 0);
+    const cap = Math.max(this.pollIntervalMs, OUTPUT_FILE_IDLE_POLL_MAX_MS);
+    const delay = Math.min(cap, this.pollIntervalMs * 2 ** Math.min(idle, 10));
+    const timer = setTimeout(() => {
+      if (entry.outputFileTimer === timer) entry.outputFileTimer = null;
+      if (entry.settled) return;
       this.#pollOutputFile(entry);
-    }, this.pollIntervalMs);
-    if (typeof entry.outputFileTimer.unref === "function") entry.outputFileTimer.unref();
+      this.#scheduleOutputFilePoller(entry);
+    }, delay);
+    if (typeof timer.unref === "function") timer.unref();
+    entry.outputFileTimer = timer;
   }
 
   #clearOutputFilePoller(entry) {
     if (entry && entry.outputFileTimer !== null) {
-      clearInterval(entry.outputFileTimer);
+      clearTimeout(entry.outputFileTimer);
       entry.outputFileTimer = null;
     }
   }
@@ -878,9 +1011,13 @@ export class BackgroundJobs {
     if (!entry || entry.settled) return;
     const meta = this.meta.get(entry.key);
     if (!meta || !meta.outputFile) return;
-    const res = pollOutputFileState(meta.outputFile, entry.fileState);
+    const res = pollOutputFileState(meta.outputFile, entry.fileState, OUTPUT_FILE_MAX_TAIL_BYTES, this.allowedRoots);
     entry.fileState = res.state;
-    if (!res.changed || res.text === "") return;
+    if (!res.changed || res.text === "") {
+      entry.outputFileIdle = Math.min(10, (Number(entry.outputFileIdle) || 0) + 1);
+      return;
+    }
+    entry.outputFileIdle = 0;
     if (res.mode === "append") {
       this.#appendChunk(entry, res.text, false);
       meta.output = entry.pushed;
@@ -903,9 +1040,9 @@ export class BackgroundJobs {
     if (meta.output) this.#push(live, meta.output);
     if (meta.outputFile) this.#ensureOutputFilePoller(live, meta);
     const progress = live.type === "tool_call"
-      ? (meta.toolStatus || meta.label)
-      : (live.type === "subagent" ? (meta.subStatus || meta.label) : meta.label);
-    if (progress) this.#progress(live, progress);
+      ? meta.toolStatus
+      : (live.type === "subagent" ? meta.subStatus : "");
+    if (progress && progress !== live.label) this.#progress(live, progress);
   }
 
   #push(entry, next) {
@@ -927,9 +1064,10 @@ export class BackgroundJobs {
   }
 
   #onKill(entry, reason) {
-    if (!entry || entry.settled || entry.killRequested) return;
+    if (!entry || entry.settled) return;
     const killReason = typeof reason === "string" ? reason : "";
     const teardown = TEARDOWN_REASONS.has(killReason);
+    if (entry.killRequested && !teardown) return;
     if (!teardown) {
       if (!entry.cancellable) {
         throw new Error("this background job cannot be stopped from DSH");
@@ -946,11 +1084,30 @@ export class BackgroundJobs {
       }
       entry.killRequested = true;
       entry.killReason = killReason;
+      if (this.killSettleTimeoutMs > 0 && entry.killTimer === null) {
+        const timer = setTimeout(() => {
+          entry.killTimer = null;
+          if (!entry.settled) {
+            addBoundedKey(this.settledWhileListed, entry.key);
+            if (
+              entry.type === "grok_task"
+              || entry.type === "async_task"
+              || (entry.type === "terminal" && entry.cancelProtocol === "codebuddy")
+            ) {
+              addBoundedKey(this.completedKeys, entry.key);
+            }
+            this.#settle(entry, outcome("killed", "kill timeout"));
+          }
+        }, this.killSettleTimeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+        entry.killTimer = timer;
+      }
       return;
     }
+    const alreadyRequested = entry.killRequested;
     entry.killRequested = true;
     entry.killReason = killReason;
-    if (entry.cancellable) {
+    if (!alreadyRequested && entry.cancellable) {
       try {
         this.cancel({
           type: entry.type,
@@ -967,6 +1124,10 @@ export class BackgroundJobs {
   #settle(entry, result) {
     if (!entry || entry.settled) return;
     entry.settled = true;
+    if (entry.killTimer !== null) {
+      clearTimeout(entry.killTimer);
+      entry.killTimer = null;
+    }
     this.#clearOutputFilePoller(entry);
     entry.fileState = null;
     entry.pushed = "";
@@ -978,7 +1139,7 @@ export class BackgroundJobs {
   }
 }
 
-export function attachBackgroundJobs(host, { jobs, owner, agentId, logger } = {}) {
+export function attachBackgroundJobs(host, { jobs, owner, agentId, logger, allowedRoots } = {}) {
   if (!host || typeof host !== "object") return null;
   const resolvedAgentId = trimmed(agentId) || trimmed(host.agentId);
   if (!host.backgroundJobs) {
@@ -987,6 +1148,7 @@ export function attachBackgroundJobs(host, { jobs, owner, agentId, logger } = {}
       owner,
       agentId: resolvedAgentId,
       logger,
+      allowedRoots,
       cancel: (target) => (typeof host.cancelBackground === "function" ? host.cancelBackground(target) : false)
     });
     host.backgroundJobs = bridge;
@@ -997,7 +1159,7 @@ export function attachBackgroundJobs(host, { jobs, owner, agentId, logger } = {}
       });
     };
   } else {
-    host.backgroundJobs.setContext({ jobs, owner, agentId: resolvedAgentId, logger });
+    host.backgroundJobs.setContext({ jobs, owner, agentId: resolvedAgentId, logger, allowedRoots });
   }
   return host.backgroundJobs;
 }

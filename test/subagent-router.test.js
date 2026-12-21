@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 
 import { SubagentRouter } from "../src/state/subagent-router.js";
 import { ToolCallStore } from "../src/state/tool-store.js";
+import { TurnMachine } from "../src/state/turn-machine.js";
+import { decisionFromApproval, resolveElicitationViaUserQuestions } from "../src/state/turn-helpers.js";
 import { startMirroredSubagent } from "../src/dsh/subagent-mirror.js";
+import { mapToolCall, mapToolResult } from "../src/dsh/tool-mapper.js";
 
 function createFakeSessions() {
   const created = [];
@@ -438,4 +441,191 @@ test("SubagentMirror cleans up data handle and logs warning if DSH 0.3 prepare t
   assert.equal(closed, true, "must release data handle on prepare error");
   assert.ok(warnings.some((w) => /boom prepare/.test(w)));
   await handle.close();
+});
+
+test("SubagentMirror emits api-session/status running transitions across multi-turn lifecycle", async () => {
+  const { service } = createFakeSessions();
+  const statusEvents = [];
+  const ctx = {
+    emit(event, id, running) {
+      if (event === "api-session/status") statusEvents.push({ id, running });
+    }
+  };
+  const handle = startMirroredSubagent({
+    ctx,
+    sessions: service,
+    name: "agent-1",
+    label: "Status check",
+    prompt: "Check status"
+  });
+  assert.ok(handle);
+  assert.deepEqual(statusEvents, [{ id: handle.childId, running: true }]);
+  assert.equal(handle.isTurnOpen(), true);
+
+  handle.endTurn({ text: "Done turn 1" });
+  assert.deepEqual(statusEvents, [
+    { id: handle.childId, running: true },
+    { id: handle.childId, running: false }
+  ]);
+  assert.equal(handle.isTurnOpen(), false);
+
+  // Multi-turn reuse re-emits running=true then false on close.
+  handle.appendUserMessage("Follow-up");
+  assert.deepEqual(statusEvents.at(-1), { id: handle.childId, running: true });
+  await handle.close({ text: "Done turn 2" });
+  assert.deepEqual(statusEvents.at(-1), { id: handle.childId, running: false });
+});
+
+test("mapToolResult includes kind=activation in subagent meta for DSH 0.3 subagentDetails", () => {
+  const mapped = mapToolCall({
+    toolCallId: "tc-sub-1",
+    name: "invoke_subagent",
+    rawInput: { role: "Protocol Reviewer", prompt: "Audit protocol layer" }
+  });
+  assert.equal(mapped.name, "subagent");
+
+  const withId = mapToolResult({
+    status: "completed",
+    subagentId: "child-uuid-1",
+    activationName: "agent-1"
+  }, mapped);
+  assert.deepEqual(withId.meta, {
+    kind: "activation",
+    subagentId: "child-uuid-1",
+    name: "agent-1"
+  });
+
+  const nameOnly = mapToolResult({
+    status: "completed",
+    activationName: "agent-2"
+  }, mapped);
+  assert.deepEqual(nameOnly.meta, {
+    kind: "activation",
+    name: "agent-2"
+  });
+});
+
+test("TurnMachine keeps async Antigravity invoke_subagent mirrors running until parent turn settles", async () => {
+  const { created, service } = createFakeSessions();
+  const statusEvents = [];
+  const ctx = {
+    sessions: service,
+    emit(event, id, running) {
+      if (event === "api-session/status") statusEvents.push({ id, running });
+    }
+  };
+  let emitEvent;
+  let resolvePrompt;
+  const host = {
+    agentId: "agy",
+    sessionId: "acp-root-1",
+    prompt(_input, _cwd, hooks) {
+      emitEvent = hooks.onEvent;
+      return new Promise((resolve) => { resolvePrompt = resolve; });
+    }
+  };
+  const parentEvents = [];
+  const agent = {
+    id: "dsh-root",
+    session: {
+      id: "dsh-root",
+      header: { cwd: "/tmp/ws", delegationDepth: 0 },
+      append(type, data) { parentEvents.push({ type, data }); return { seq: parentEvents.length }; }
+    }
+  };
+
+  const turn = new TurnMachine({
+    host,
+    sessionId: "dsh-root",
+    agent,
+    ctx,
+    label: "Antigravity",
+    prompt: [{ type: "text", text: "review codebase" }],
+    cwd: "/tmp/ws",
+    weakSubagentGuardMs: 0
+  });
+
+  emitEvent({
+    type: "tool",
+    sessionId: "acp-root-1",
+    toolCallId: "call-sub-1",
+    name: "invoke_subagent",
+    title: "invoke_subagent",
+    status: "in_progress",
+    rawInput: { Role: "Protocol Reviewer", Prompt: "Review src/protocol" }
+  });
+  assert.equal(created.length, 1);
+  const childId = created[0].id;
+  assert.deepEqual(statusEvents, [{ id: childId, running: true }]);
+
+  // Antigravity immediately completes invoke_subagent with empty output while subagent runs in background.
+  emitEvent({
+    type: "tool",
+    sessionId: "acp-root-1",
+    toolCallId: "call-sub-1",
+    status: "completed"
+  });
+  const node = turn.subagentRouter.getByToolCallId("call-sub-1");
+  assert.equal(node.status, "running", "async invoke_subagent must stay running while parent turn is active");
+  assert.equal(node.mirror.isTurnOpen(), true);
+  assert.deepEqual(statusEvents, [{ id: childId, running: true }]);
+
+  // Once the parent turn finishes, the async subagent mirror cleanly ends and emits running=false.
+  resolvePrompt({ stopReason: "end_turn" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(node.status, "done");
+  assert.equal(node.mirror.isTurnOpen(), false);
+  assert.deepEqual(statusEvents, [
+    { id: childId, running: true },
+    { id: childId, running: false }
+  ]);
+  await turn.cleanup();
+});
+
+test("decisionFromApproval and resolveElicitationViaUserQuestions fall back to agent.ctx services", async () => {
+  const approvalCalls = [];
+  const questionCalls = [];
+  const agent = {
+    id: "dsh-fallback",
+    session: { id: "dsh-fallback", append() {} },
+    ctx: {
+      approval: {
+        async request(req) {
+          approvalCalls.push(req);
+          return "allowed-once";
+        }
+      },
+      userQuestions: {
+        async ask(req) {
+          questionCalls.push(req);
+          return { answers: [{ id: "choice", selected: ["Yes"] }] };
+        }
+      }
+    }
+  };
+
+  const approved = await decisionFromApproval(
+    {},
+    agent,
+    { title: "Run shell", options: [{ optionId: "allow", kind: "allow_once" }] },
+    undefined,
+    "bash"
+  );
+  assert.equal(approved, "allow-once");
+  assert.equal(approvalCalls.length, 1);
+
+  const elic = await resolveElicitationViaUserQuestions(
+    {},
+    agent,
+    {
+      id: "elic-1",
+      form: {
+        mode: "form",
+        message: "Pick",
+        fields: [{ name: "choice", kind: "select", title: "Confirm", required: true, options: [{ value: "Yes", label: "Yes" }] }]
+      }
+    }
+  );
+  assert.equal(questionCalls.length, 1);
+  assert.deepEqual(JSON.parse(elic.reply), { choice: "Yes" });
 });

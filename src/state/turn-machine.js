@@ -11,19 +11,13 @@
  *   call re-opens the next turn seamlessly.
  */
 
-import { serviceOf, trimmed } from "../util.js";
+import { redact, serviceOf, trimmed } from "../util.js";
 import {
-  isCancelledError,
-  kindOfOptionId,
-  pickAllowOptionId,
-  pickRejectOptionId,
-  decisionNameForKind,
   answerFromQuestions,
-  questionKey,
-  elicitationToUserQuestions,
-  elicitationValuesFromAnswers
+  isCancelledError,
+  questionKey
 } from "../protocol/permission.js";
-import { WorkspaceError, explainAgentError } from "../protocol/runtime.js";
+import { WorkspaceError } from "../protocol/runtime-helpers.js";
 import { explainUnknownModelError, isUnknownModelError } from "../dsh/models.js";
 import { SessionLoadError } from "../protocol/session-store.js";
 import { ToolCallStore, isToolReady } from "./tool-store.js";
@@ -47,216 +41,50 @@ import {
 } from "../dsh/tool-mapper.js";
 import { startMirroredSubagent } from "../dsh/subagent-mirror.js";
 import { normalizeMappedCallForAgent } from "../dsh/tool-executor.js";
-import { recordQuestionReply } from "../dsh/question-reply.js";
 import { attachBackgroundJobs, ensureAcpJobController } from "../dsh/background-jobs.js";
 import { createFileLinkNormalizer } from "../dsh/file-links.js";
 import { combineUsage, estimateOutputTokens, scaleUsageOutput, usageWithOccupancy } from "../dsh/usage.js";
 import {
   CONTINUATION_RETRY_PROMPT,
   MAX_NOTICE_CHARS,
-  NO_WORKSPACE_MESSAGE,
-  isHarnessSnapshot,
   isRetryableUpstreamNotice,
   startsWithNoticeStart,
   upstreamFailureFromError,
   upstreamFailureMessage,
   upstreamFailureNotice
 } from "../dsh/prompt.js";
-import { redact } from "../util.js";
+import {
+  CODEBUDDY_STEP1_USAGE_GRACE_MS,
+  DEFAULT_RETRY_BACKOFF_MS,
+  MAX_LEADING_WHITESPACE_HOLD,
+  MAX_PROMPT_ATTEMPTS,
+  MAX_TERMINAL_OUTPUTS,
+  MIN_DECODE_SHARE,
+  PREFILL_TTFT_ESTIMATE_MS,
+  SIBLING_TOOL_COALESCE_MS,
+  STREAMING_ARGS_GUARD_MS,
+  TAIL_TEXT_CAP,
+  WEAK_SUBAGENT_GUARD_MS,
+  decisionFromApproval,
+  errorCodeOf,
+  errorMessageOf,
+  finishAborted,
+  finishError,
+  finishStop,
+  finishToolCalls,
+  hasPendingHumanSteer,
+  resolveElicitationViaUserQuestions,
+  usageSignature
+} from "./turn-helpers.js";
 
-const TAIL_TEXT_CAP = MAX_NOTICE_CHARS * 2;
-const MAX_PROMPT_ATTEMPTS = 1;
-const DEFAULT_RETRY_BACKOFF_MS = 800;
-const MAX_LEADING_WHITESPACE_HOLD = 64;
-/** Tiny micro-batching window only for concurrent sibling root tool calls. */
-const SIBLING_TOOL_COALESCE_MS = 30;
-/** Conditional guard ONLY for split-frame weak-titled subagent tool calls (0ms when title/input is rich). */
-const WEAK_SUBAGENT_GUARD_MS = 150;
-/** Idle fallback for streaming tool-call arguments (e.g. CodeBuddy partial JSON); resets on every update. */
-const STREAMING_ARGS_GUARD_MS = 2_500;
-/** Conservative prefill TTFT allowance used when estimating hidden decode time on buffered/thinking steps. */
-const PREFILL_TTFT_ESTIMATE_MS = 1_500;
-/** Brief grace on CodeBuddy handoffs so debounced Step-1 usage can land before tool execution begins. */
-export const CODEBUDDY_STEP1_USAGE_GRACE_MS = 300;
-export const FULL_ACCESS_PRESET = "danger-full-access";
-
-function usageSignature(usage) {
-  if (!usage || typeof usage !== "object") return "";
-  const keys = ["inputTokens", "outputTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"];
-  const parts = [];
-  for (const k of keys) {
-    const v = usage[k];
-    if (typeof v === "number" && Number.isFinite(v)) parts.push(`${k}:${v}`);
-  }
-  return parts.length > 0 ? parts.join(",") : "";
-}
-
-export function failureOf(message, code = "PROVIDER") {
-  return { message: String(message), code: String(code) };
-}
-export function finishStop() {
-  return { type: "finish", reason: { kind: "stop" } };
-}
-export function finishToolCalls() {
-  return { type: "finish", reason: { kind: "tool-calls" } };
-}
-export function finishError(message, code = "PROVIDER") {
-  return { type: "finish", reason: { kind: "error", failure: failureOf(message, code) } };
-}
-export function finishAborted(message = "cancelled", code = "ABORTED") {
-  return { type: "finish", reason: { kind: "aborted", failure: failureOf(message, code) } };
-}
-
-export function hasPendingHumanSteer(agent) {
-  const list = agent && agent.inbox && Array.isArray(agent.inbox.nextStep) ? agent.inbox.nextStep : [];
-  return list.some((m) => m && typeof m === "object" && m.role === "user" && !isHarnessSnapshot(m));
-}
-
-function isFullAccessSession(ctx, agent) {
-  const session = agent && typeof agent === "object" ? agent.session : undefined;
-  if (!session) return false;
-  const presets = serviceOf(ctx, "permissionPresets");
-  if (presets && typeof presets.current === "function") {
-    try { return presets.current(session) === FULL_ACCESS_PRESET; } catch { return false; }
-  }
-  return false;
-}
-
-function allowDecision(options, fallback = "allow-once") {
-  const id = pickAllowOptionId(options);
-  return id === undefined ? fallback : (decisionNameForKind(kindOfOptionId(options, id)) || fallback);
-}
-
-function rejectDecision(options, fallback = "reject") {
-  const id = pickRejectOptionId(options);
-  return id === undefined ? fallback : (decisionNameForKind(kindOfOptionId(options, id)) || fallback);
-}
-
-function toUserQuestionItems(questions) {
-  return questions.map((q, index) => {
-    const item = { id: questionKey(q, index), question: q.question };
-    if (trimmed(q.header) !== "") item.header = trimmed(q.header);
-    if (q.multiSelect === true) item.multiSelect = true;
-    if (Array.isArray(q.options) && q.options.length > 0) {
-      item.options = q.options.map((opt) => ({
-        label: opt.label,
-        ...(trimmed(opt.description) !== "" ? { description: trimmed(opt.description) } : {})
-      }));
-    }
-    return item;
-  });
-}
-
-function answersMapFromUserQuestions(result) {
-  const map = {};
-  const list = result && Array.isArray(result.answers) ? result.answers : [];
-  for (const item of list) {
-    if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
-    const vals = Array.isArray(item.selected)
-      ? item.selected.map((v) => String(v).trim()).filter(Boolean)
-      : [];
-    if (trimmed(item.custom) !== "") vals.push(trimmed(item.custom));
-    if (vals.length > 0) map[item.id] = vals;
-  }
-  return map;
-}
-
-export async function decisionFromApproval(ctx, agent, event, signal, toolName, subagentLabel = "") {
-  const options = event && Array.isArray(event.options) ? event.options : [];
-  if (signal && signal.aborted) return "cancelled";
-  if (!agent) return rejectDecision(options);
-
-  if (event && Array.isArray(event.questions) && event.questions.length > 0) {
-    const userQuestions = serviceOf(ctx, "userQuestions");
-    if (!userQuestions || typeof userQuestions.ask !== "function") return "cancelled";
-    try {
-      const answer = await userQuestions.ask({
-        agent,
-        questions: toUserQuestionItems(event.questions),
-        signal
-      });
-      recordQuestionReply(agent, {
-        callId: event.toolCallId || event.id,
-        questions: event.questions.map((q, index) => ({
-          id: questionKey(q, index),
-          question: q.question,
-          header: q.header
-        })),
-        answers: answer && answer.answers
-      });
-      return answerFromQuestions(event, answersMapFromUserQuestions(answer));
-    } catch {
-      return "cancelled";
-    }
-  }
-
-  if (isFullAccessSession(ctx, agent)) return allowDecision(options);
-
-  const approval = serviceOf(ctx, "approval");
-  if (!approval || typeof approval.request !== "function") return rejectDecision(options);
-
-  const reasonParts = [];
-  if (trimmed(subagentLabel) !== "") reasonParts.push(`[Subagent: ${trimmed(subagentLabel)}]`);
-  if (trimmed(event && event.title) !== "") reasonParts.push(trimmed(event.title));
-  if (trimmed(event && event.description) !== "") reasonParts.push(trimmed(event.description));
-
-  const req = {
-    agent,
-    toolName: trimmed(toolName) || trimmed(event && event.title) || "tool",
-    ...(event && event.toolCallId ? { callId: String(event.toolCallId) } : {}),
-    ...(reasonParts.length > 0 ? { reason: reasonParts.join(" — ") } : {}),
-    ...(signal !== undefined ? { signal } : {})
-  };
-  try {
-    const outcome = await approval.request(req);
-    if (outcome === "allowed-once") return allowDecision(options, "allow-once");
-    if (outcome === "cancelled") return "cancelled";
-    return rejectDecision(options, "reject");
-  } catch (err) {
-    if (isCancelledError(err, signal)) return "cancelled";
-    return rejectDecision(options, "reject");
-  }
-}
-
-export async function resolveElicitationViaUserQuestions(ctx, agent, event, signal) {
-  if (signal && signal.aborted) return { decision: "cancelled" };
-  const userQuestions = serviceOf(ctx, "userQuestions");
-  const form = event && event.form;
-  const questions = elicitationToUserQuestions(form);
-  if (!agent || !userQuestions || typeof userQuestions.ask !== "function" || questions.length === 0) {
-    return { decision: "cancelled" };
-  }
-  try {
-    const answer = await userQuestions.ask({ agent, questions, signal });
-    recordQuestionReply(agent, {
-      callId: event.id,
-      questions,
-      answers: answer && answer.answers
-    });
-    const values = elicitationValuesFromAnswers(form, answer);
-    return { reply: JSON.stringify(values) };
-  } catch {
-    return { decision: "cancelled" };
-  }
-}
-
-export function errorMessageOf(err, command, loginName) {
-  if (err instanceof WorkspaceError) {
-    if (err.code === "cwd-required" || err.code === "cwd-missing" || err.code === "cwd-not-absolute" || err.code === "cwd-not-directory") {
-      return NO_WORKSPACE_MESSAGE;
-    }
-    return redact(err.message);
-  }
-  return explainAgentError(err, command, loginName);
-}
-
-export function errorCodeOf(err) {
-  if (err instanceof WorkspaceError) return "INVALID_ARGS";
-  const text = err && err.message ? String(err.message) : String(err ?? "");
-  if (/auth|login|unauthoriz|未登录/i.test(text)) return "AUTH";
-  if (err && err.code === "ENOENT") return "AUTH";
-  return "PROVIDER";
-}
+export {
+  CODEBUDDY_STEP1_USAGE_GRACE_MS,
+  decisionFromApproval,
+  finishAborted,
+  finishError,
+  finishStop,
+  resolveElicitationViaUserQuestions
+};
 
 export class TurnMachine {
   constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow, modelCatalog }) {
@@ -288,6 +116,7 @@ export class TurnMachine {
     this.terminalOutputs = new Map();
 
     const mirrorFactory = (info) => this.#createChildMirror(info);
+    this._mirrorFactory = mirrorFactory;
     if (subagentRouter) {
       this.subagentRouter = subagentRouter;
       this.ownsSubagentRouter = false;
@@ -300,6 +129,10 @@ export class TurnMachine {
       });
       this.ownsSubagentRouter = true;
     }
+    if (typeof this.subagentRouter.rootTodoSnapshot !== "string") {
+      this.subagentRouter.rootTodoSnapshot = "";
+    }
+    this.lastTodoSnapshot = this.subagentRouter.rootTodoSnapshot;
     if (!this.subagentRouter.rootTaskBoard) {
       this.subagentRouter.rootTaskBoard = createTaskBoard();
     } else if (
@@ -325,15 +158,21 @@ export class TurnMachine {
     this.upstreamNotice = undefined;
 
     this.settled = false;
+    this.finalized = false;
+    this._cleanupPromise = undefined;
     this.steerPreempted = false;
     this.endError = undefined;
     this.usage = undefined;
     this.usageSingleRequest = false;
     this.context = undefined;
     this.stepUsages = [];
+    this.stepUsageSigBySample = new WeakMap();
     this.stepUsagesEmitted = 0;
     this.recentStepUsageSignatures = [];
     this.unbilledDecodeMs = 0;
+    this.activePermissionCount = 0;
+    this.permissionWaitStartedAt = 0;
+    this.permissionWaitMs = 0;
     this.turnPromptSentAt = undefined;
     this.seedAttempted = false;
     this.usageEmitted = false;
@@ -375,7 +214,8 @@ export class TurnMachine {
     this.backgroundJobs = attachBackgroundJobs(host, {
       jobs: serviceOf(agent && agent.ctx, "jobs") || serviceOf(ctx, "jobs"),
       owner: ownerId,
-      logger: (ctx && ctx.logger) || (agent && agent.ctx && agent.ctx.logger)
+      logger: (ctx && ctx.logger) || (agent && agent.ctx && agent.ctx.logger),
+      ...(trimmed(cwd) !== "" ? { allowedRoots: [trimmed(cwd)] } : {})
     });
 
     this._onAbort = () => this.abort("cancelled");
@@ -399,6 +239,7 @@ export class TurnMachine {
     const parentSession = agent && agent.session;
     const resolvedCwd = trimmed(cwd) || (parentSession && parentSession.header && parentSession.header.cwd) || this.promptCwd || "";
     return startMirroredSubagent({
+      ctx: this.ctx || agentCtx,
       sessions,
       sessionData,
       sessionPersistence,
@@ -530,6 +371,46 @@ export class TurnMachine {
     const shouldContinue = this.rootTools.size > 0 || this.hasEmittedText;
     if (this.rootTools.size > 0) {
       this.rootTools.finalizeAll({ cancelled: false, failed: true });
+      this.#clearAllWeakSubagentTimers();
+      const suffix = `#attempt${this.attempts}`;
+      const remapped = new Map();
+      const openToClose = [];
+      for (const [oldKey, track] of [...this.rootTools.tracks.entries()]) {
+        if (oldKey.includes("#attempt")) continue;
+        const newKey = `${oldKey}${suffix}`;
+        this.rootTools.tracks.delete(oldKey);
+        track.callId = newKey;
+        track.entry.toolCallId = newKey;
+        this.rootTools.tracks.set(newKey, track);
+        remapped.set(oldKey, newKey);
+        if (this.subagentRouter) {
+          if (typeof this.subagentRouter.remapToolCallId === "function") {
+            this.subagentRouter.remapToolCallId(oldKey, newKey);
+          } else if (this.subagentRouter.byToolCallId instanceof Map) {
+            const node = this.subagentRouter.byToolCallId.get(oldKey);
+            if (node) {
+              this.subagentRouter.byToolCallId.delete(oldKey);
+              if (node.parentToolCallId === oldKey) node.parentToolCallId = newKey;
+              this.subagentRouter.byToolCallId.set(newKey, node);
+            }
+          }
+        }
+        if (track.startEmitted && !track.enqueued) {
+          openToClose.push({ track, oldKey, newKey });
+        }
+      }
+      if (remapped.size > 0) {
+        for (const item of this.streamQueue) {
+          if ((item.type === "tool" || item.type === "tool_start") && remapped.has(item.callId)) {
+            item.callId = remapped.get(item.callId);
+          }
+        }
+      }
+      for (const { track, oldKey, newKey } of openToClose) {
+        track.streamingArgs = false;
+        track.enqueued = true;
+        this.#enqueueItem({ type: "tool", callId: newKey, openKey: oldKey });
+      }
     }
     this.heldText = "";
     this.tailText = "";
@@ -560,27 +441,31 @@ export class TurnMachine {
   }
 
   #clearWeakSubagentTimer(callId) {
-    const timer = this.weakSubagentTimers.get(callId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
+    const entry = this.weakSubagentTimers.get(callId);
+    if (entry !== undefined) {
+      clearTimeout(entry.timer);
       this.weakSubagentTimers.delete(callId);
     }
   }
 
   #clearAllWeakSubagentTimers() {
-    for (const timer of this.weakSubagentTimers.values()) clearTimeout(timer);
+    for (const entry of this.weakSubagentTimers.values()) clearTimeout(entry.timer);
     this.weakSubagentTimers.clear();
   }
 
   #scheduleWeakSubagentEnqueue(track, { reset = false, delayMs = this.weakSubagentGuardMs } = {}) {
     if (!track || track.enqueued) return;
     if (delayMs <= 0) {
+      this.#clearWeakSubagentTimer(track.callId);
       track.streamingArgs = false;
       this.#enqueueRootTool(track);
       return;
     }
-    if (reset) this.#clearWeakSubagentTimer(track.callId);
-    if (this.weakSubagentTimers.has(track.callId)) return;
+    const existing = this.weakSubagentTimers.get(track.callId);
+    if (existing !== undefined) {
+      if (!reset && existing.delayMs <= delayMs) return;
+      this.#clearWeakSubagentTimer(track.callId);
+    }
     const timer = setTimeout(() => {
       this.weakSubagentTimers.delete(track.callId);
       if (!track.enqueued && !this.settled) {
@@ -594,7 +479,7 @@ export class TurnMachine {
       }
     }, delayMs);
     if (typeof timer.unref === "function") timer.unref();
-    this.weakSubagentTimers.set(track.callId, timer);
+    this.weakSubagentTimers.set(track.callId, { timer, delayMs });
   }
 
   #enqueueRootTool(track) {
@@ -608,7 +493,9 @@ export class TurnMachine {
     if (detectOfficialName(track.entry) === "todo_write") {
       const todos = extractTodosFromCall(track.entry);
       if (todos !== undefined) {
-        this.lastTodoSnapshot = todos.length > 0 ? JSON.stringify(todos) : "";
+        const snap = todos.length > 0 ? JSON.stringify(todos) : "";
+        this.lastTodoSnapshot = snap;
+        this.subagentRouter.rootTodoSnapshot = snap;
       }
     }
     track.enqueued = true;
@@ -681,6 +568,31 @@ export class TurnMachine {
     }
   }
 
+  #beginPermissionWait() {
+    if (this.activePermissionCount === 0) this.permissionWaitStartedAt = Date.now();
+    this.activePermissionCount += 1;
+  }
+
+  #endPermissionWait() {
+    this.activePermissionCount = Math.max(0, this.activePermissionCount - 1);
+    if (this.activePermissionCount === 0 && this.permissionWaitStartedAt > 0) {
+      this.permissionWaitMs += Math.max(0, Date.now() - this.permissionWaitStartedAt);
+      this.permissionWaitStartedAt = 0;
+    }
+  }
+
+  totalPermissionWaitMs(now = Date.now()) {
+    const active = this.activePermissionCount > 0 && this.permissionWaitStartedAt > 0
+      ? Math.max(0, now - this.permissionWaitStartedAt)
+      : 0;
+    return this.permissionWaitMs + active;
+  }
+
+  #prunePermissionTask(task) {
+    const idx = this.permissionTasks.indexOf(task);
+    if (idx !== -1) this.permissionTasks.splice(idx, 1);
+  }
+
   #resolvePermission(event) {
     const owner = this.subagentRouter.resolveOwner(event, this.rootAcpSessionId);
     const toolStore = owner.kind === "child" ? owner.node.tools : this.rootTools;
@@ -691,7 +603,9 @@ export class TurnMachine {
       : this.subagentRouter.labelForSession(event && event.sessionId, this.rootAcpSessionId);
 
     const { state, signal, dispose } = this.#createInteractionController(event && event.id);
-    const task = (async () => {
+    this.#beginPermissionWait();
+    let task;
+    task = (async () => {
       try {
         let result = signal.aborted
           ? "cancelled"
@@ -716,7 +630,9 @@ export class TurnMachine {
           try { await this.host.resolvePermission({ id: event.id, decision: "cancelled" }); } catch {}
         }
       } finally {
+        this.#endPermissionWait();
         dispose();
+        this.#prunePermissionTask(task);
       }
     })();
     this.permissionTasks.push(task);
@@ -724,7 +640,9 @@ export class TurnMachine {
 
   #resolveElicitation(event) {
     const { state, signal, dispose } = this.#createInteractionController(event && event.id);
-    const task = (async () => {
+    this.#beginPermissionWait();
+    let task;
+    task = (async () => {
       try {
         const result = await resolveElicitationViaUserQuestions(this.ctx, this.agent, event, signal);
         if (state.closedExternally) return;
@@ -738,7 +656,9 @@ export class TurnMachine {
           try { await this.host.resolveElicitation({ id: event.id, decision: "cancelled" }); } catch {}
         }
       } finally {
+        this.#endPermissionWait();
         dispose();
+        this.#prunePermissionTask(task);
       }
     })();
     this.permissionTasks.push(task);
@@ -746,9 +666,47 @@ export class TurnMachine {
 
   onEvent(event) {
     if (!event || typeof event !== "object") return;
-    if (!this.rootAcpSessionId && this.host && this.host.sessionId) {
-      this.rootAcpSessionId = String(this.host.sessionId);
-      this.subagentRouter.setRootSessionId(this.rootAcpSessionId);
+    const liveRoot = this.host && this.host.sessionId ? String(this.host.sessionId) : "";
+    if (liveRoot !== "" && liveRoot !== this.rootAcpSessionId) {
+      this.rootAcpSessionId = liveRoot;
+      this.subagentRouter.setRootSessionId(liveRoot);
+    }
+
+    if (this.finalized) {
+      if (event.type === "interaction_closed") {
+        this.#closeInteraction(event.id, event.reason);
+      } else if (event.type === "permission") {
+        if (this.host && typeof this.host.resolvePermission === "function") {
+          Promise.resolve(this.host.resolvePermission({ id: event.id, decision: "cancelled" })).catch(() => {});
+        }
+      } else if (event.type === "elicitation") {
+        if (this.host && typeof this.host.resolveElicitation === "function") {
+          Promise.resolve(this.host.resolveElicitation({ id: event.id, decision: "cancelled" })).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (this.settled) {
+      if (event.type === "interaction_closed") {
+        this.#closeInteraction(event.id, event.reason);
+        return;
+      }
+      if (event.type === "permission") {
+        if (this.host && typeof this.host.resolvePermission === "function") {
+          Promise.resolve(this.host.resolvePermission({ id: event.id, decision: "cancelled" })).catch(() => {});
+        }
+        return;
+      }
+      if (event.type === "elicitation") {
+        if (this.host && typeof this.host.resolveElicitation === "function") {
+          Promise.resolve(this.host.resolveElicitation({ id: event.id, decision: "cancelled" })).catch(() => {});
+        }
+        return;
+      }
+      if (event.type !== "usage" && event.type !== "step_usage" && event.type !== "context") {
+        return;
+      }
     }
 
     if (event.type === "interaction_closed") { this.#closeInteraction(event.id, event.reason); return; }
@@ -759,27 +717,37 @@ export class TurnMachine {
       const tid = trimmed(event.terminalId);
       const output = typeof event.output === "string" ? event.output : "";
       if (tid !== "" && output !== "") {
-        this.terminalOutputs.set(`${sid}::${tid}`, output);
+        const tKey = `${sid}::${tid}`;
+        if (this.terminalOutputs.has(tKey)) this.terminalOutputs.delete(tKey);
+        this.terminalOutputs.set(tKey, output);
+        while (this.terminalOutputs.size > MAX_TERMINAL_OUTPUTS) {
+          const oldest = this.terminalOutputs.keys().next().value;
+          if (oldest === undefined) break;
+          this.terminalOutputs.delete(oldest);
+        }
         const owner = this.subagentRouter.resolveOwner(event, this.rootAcpSessionId);
         this.#applyTerminalToStore(owner.kind === "child" ? owner.node.tools : this.rootTools, tid, output);
       }
       return;
     }
     if (event.type === "usage") {
-      if (event.usage) {
+      if (event.usage && !this.finalized) {
         this.usage = event.usage;
         this.usageSingleRequest = event.singleRequest === true;
       }
       return;
     }
     if (event.type === "step_usage") {
-      if (event.usage) {
-        const sig = usageSignature(event.usage);
+      if (event.usage && !this.finalized) {
+        const sig = usageSignature(event.usage, event);
         const duplicate = sig !== "" && (
           this.recentStepUsageSignatures.includes(sig)
-          || this.stepUsages.some((sample) => usageSignature(sample) === sig)
+          || this.stepUsages.some((sample) => (this.stepUsageSigBySample.get(sample) || usageSignature(sample)) === sig)
         );
         if (!duplicate) {
+          if (sig !== "" && typeof event.usage === "object") {
+            this.stepUsageSigBySample.set(event.usage, sig);
+          }
           this.stepUsages.push(event.usage);
           this.#wakeStepUsage();
         }
@@ -883,14 +851,19 @@ export class TurnMachine {
     if (event.type === "plan") {
       const isRemove = event.action === "remove";
       const todos = isRemove ? [] : normalizeTodos(event.plan && event.plan.entries);
-      const prevSnap = owner.kind === "child" ? (owner.node.lastTodoSnapshot || "") : this.lastTodoSnapshot;
-      if (todos.length === 0) {
+      const prevSnap = owner.kind === "child"
+        ? (owner.node.lastTodoSnapshot || "")
+        : (this.subagentRouter.rootTodoSnapshot || this.lastTodoSnapshot || "");
+      if (todos.length === 0 && !isRemove) {
         if (prevSnap === "") return;
       }
       const nextSnap = todos.length > 0 ? JSON.stringify(todos) : "";
-      if (nextSnap === prevSnap) return;
+      if (!isRemove && nextSnap === prevSnap) return;
       if (owner.kind === "child") owner.node.lastTodoSnapshot = nextSnap;
-      else this.lastTodoSnapshot = nextSnap;
+      else {
+        this.subagentRouter.rootTodoSnapshot = nextSnap;
+        this.lastTodoSnapshot = nextSnap;
+      }
 
       this.planSeq += 1;
       const callId = `plan:${event.planId || "default"}:${this.planSeq}`;
@@ -919,7 +892,25 @@ export class TurnMachine {
     }
   }
 
+  #endChildNodeTurn(node, { text, failed = false, cancelled = false } = {}) {
+    if (!node) return;
+    if (this.subagentRouter && typeof this.subagentRouter.endTurn === "function") {
+      this.subagentRouter.endTurn(node, { text, failed, cancelled });
+      return;
+    }
+    node.asyncPending = false;
+    if (node.mirror && typeof node.mirror.endTurn === "function") {
+      node.mirror.endTurn({ text: text !== undefined ? text : node.summary, failed, cancelled });
+    }
+  }
+
   #onRootToolEvent(event) {
+    const existingKey = event && event.toolCallId !== undefined && event.toolCallId !== null
+      ? String(event.toolCallId).trim()
+      : "";
+    const prevTrack = existingKey !== "" ? this.rootTools.get(existingKey) : undefined;
+    const wasStreamingArgs = Boolean(prevTrack && prevTrack.streamingArgs);
+
     const { track, inputChanged, newlyLinkedSessionIds } = this.rootTools.upsert(event);
     const entry = track.entry;
     this.#enrichTerminalContent(entry, event.sessionId);
@@ -949,6 +940,16 @@ export class TurnMachine {
         label: subagentDescription(entry),
         prompt: subagentPrompt(entry)
       });
+      const syntheticId = `subagent:${explicitChildSid}`;
+      if (track.callId !== syntheticId) {
+        const syntheticTrack = this.rootTools.get(syntheticId);
+        if (syntheticTrack && !syntheticTrack.settled) {
+          this.rootTools.upsert({
+            toolCallId: syntheticId,
+            status: isTerminalStatus(entry.status) ? entry.status : "completed"
+          });
+        }
+      }
       if (node) {
         this.#attachNodeToTrack(track, node);
       }
@@ -978,33 +979,68 @@ export class TurnMachine {
       this.#enqueueItem({ type: "tool_start", callId: track.callId });
     }
 
-    if (isToolReady(entry) && !track.enqueued) {
+    const streamingCompleted = !track.streamingArgs && (
+      track.startEmitted
+      || (
+        wasStreamingArgs
+        && !isIncrementalTodoTool(entry)
+        && detectOfficialName(entry) !== "todo_write"
+        && (trimmed(entry.name) !== "" || trimmed(entry.title) !== "")
+      )
+    );
+    const ready = isToolReady(entry) || streamingCompleted;
+    if (ready && !track.enqueued) {
       if (track.streamingArgs) {
         this.#scheduleWeakSubagentEnqueue(track, {
           delayMs: this.streamingArgsGuardMs,
           reset: Boolean(inputChanged || (Array.isArray(event.content) && event.content.length > 0))
         });
       } else if (isWeakSubagentEntry(entry)) {
-        this.#scheduleWeakSubagentEnqueue(track, { delayMs: this.weakSubagentGuardMs });
+        this.#scheduleWeakSubagentEnqueue(track, {
+          delayMs: this.weakSubagentGuardMs,
+          reset: wasStreamingArgs
+        });
       } else {
         this.#enqueueRootTool(track);
       }
     }
 
-    // If this root tool IS a subagent card and just reached terminal status, close its current mirror turn.
+    // If this root tool IS a subagent card and just reached terminal status, close its current mirror turn
+    // unless it is an async launcher (e.g. Antigravity `invoke_subagent`) whose background child keeps running.
     if (isTerminalStatus(entry.status)) {
       const node = this.subagentRouter.getByToolCallId(track.callId);
       if (node) {
         const outText = extractOutputText(entry) || node.summary;
         const failed = entry.status === "failed" || entry.status === "rejected";
         const cancelled = entry.status === "cancelled";
-        node.status = cancelled ? "cancelled" : (failed ? "failed" : "done");
-        if (outText) node.summary = outText;
-        if (node.mirror) {
-          node.mirror.endTurn({ text: outText, failed, cancelled });
+        if (!failed && !cancelled && this.#isAsyncSubagentLaunch(entry, outText, node)) {
+          node.asyncPending = true;
+          node.status = "running";
+        } else {
+          node.asyncPending = false;
+          node.status = cancelled ? "cancelled" : (failed ? "failed" : "done");
+          if (outText) node.summary = outText;
+          this.#endChildNodeTurn(node, { text: outText, failed, cancelled });
         }
       }
     }
+  }
+
+  #isAsyncSubagentLaunch(entry, outText, node) {
+    if (!entry || entry.status !== "completed" || this.settled || !node || !node.mirror) return false;
+    if (typeof node.mirror.hasActivity === "function" && node.mirror.hasActivity()) return false;
+    const text = trimmed(outText);
+    if (text !== "") {
+      return /(?:created the following subagent|the subagent will send you a message|started (?:background )?subagent)/i.test(text);
+    }
+    if (trimmed(node.acpSessionId) !== "") return false;
+    const agentId = trimmed(this.host && this.host.agentId).toLowerCase();
+    if (agentId === "agy") return true;
+    const rawName = trimmed(entry.name || entry.title)
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .replace(/-/g, "_")
+      .toLowerCase();
+    return /^(?:invoke|spawn|dispatch|create)_?subagent$/.test(rawName);
   }
 
   #onChildToolEvent(node, event) {
@@ -1091,13 +1127,11 @@ export class TurnMachine {
     }
 
     if (hasStateUpdate && (node.status === "done" || node.status === "failed" || node.status === "cancelled")) {
-      if (node.mirror) {
-        node.mirror.endTurn({
-          text: node.summary,
-          failed: node.status === "failed",
-          cancelled: node.status === "cancelled"
-        });
-      }
+      this.#endChildNodeTurn(node, {
+        text: node.summary,
+        failed: node.status === "failed",
+        cancelled: node.status === "cancelled"
+      });
     }
   }
 
@@ -1111,14 +1145,7 @@ export class TurnMachine {
     if (event.error) node.error = event.error;
 
     if (event.status === "done" || event.status === "failed" || event.status === "cancelled") {
-      if (node.mirror) {
-        node.mirror.endTurn({
-          text: node.summary,
-          failed: event.status === "failed",
-          cancelled: event.status === "cancelled"
-        });
-      }
-      if (node.parentToolCallId === `subagent:${childSid}`) {
+      if (node.parentToolCallId === `subagent:${childSid}` && this.rootTools.get(node.parentToolCallId)) {
         this.rootTools.upsert({
           toolCallId: node.parentToolCallId,
           status: event.status === "done" ? "completed" : event.status,
@@ -1126,10 +1153,16 @@ export class TurnMachine {
           ...(event.error ? { error: event.error } : {})
         });
       }
+      this.#endChildNodeTurn(node, {
+        text: node.summary,
+        failed: event.status === "failed",
+        cancelled: event.status === "cancelled"
+      });
     }
   }
 
   #onSessionMessage(event) {
+    if (this.rootAcpSessionId === "") return;
     const sender = trimmed(event.senderSessionId);
     const recipient = trimmed(event.recipientSessionId);
     const text = typeof event.text === "string" ? event.text : "";
@@ -1188,6 +1221,17 @@ export class TurnMachine {
     this.rootTools.finalizeAll({ cancelled, failed });
     for (const track of this.rootTools.values()) {
       if (!cancelled && !track.enqueued) this.#enqueueRootTool(track);
+    }
+    for (const node of this.subagentRouter.allNodes()) {
+      if (!node.asyncPending) continue;
+      if (node.status === "running") {
+        node.status = cancelled ? "cancelled" : (failed ? "failed" : "done");
+      }
+      this.#endChildNodeTurn(node, {
+        text: node.summary,
+        failed: failed || node.status === "failed",
+        cancelled: cancelled || node.status === "cancelled"
+      });
     }
     this.settled = true;
     this.#wakeStepUsage();
@@ -1300,7 +1344,7 @@ export class TurnMachine {
       contextUsed,
       contextSize,
       contextPercent,
-      hasExactUsage: Boolean(this.usage || this.stepUsagesEmitted > 0),
+      hasExactUsage: Boolean(this.usage || this.stepUsagesEmitted > 0 || (this.stepUsages && this.stepUsages.length > 0)),
       updatedAt: now
     };
   }
@@ -1329,6 +1373,7 @@ export class TurnMachine {
   }
 
   hasPendingOutput() {
+    if (this.finalized) return false;
     if (this.streamQueue.length > 0) return true;
     if (this.upstreamNotice !== undefined || upstreamFailureNotice(this.tailText) !== undefined) return true;
     if (!this.usageEmitted) {
@@ -1355,12 +1400,19 @@ export class TurnMachine {
     });
   }
 
-  async cleanup() {
+  cleanup() {
+    if (this._cleanupPromise !== undefined) return this._cleanupPromise;
+    this._cleanupPromise = this.#runCleanup();
+    return this._cleanupPromise;
+  }
+
+  async #runCleanup() {
     this.#clearRetryTimer();
     this.#clearAllWeakSubagentTimers();
     if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
-    if (this.permissionTasks.length > 0) await Promise.allSettled(this.permissionTasks);
+    if (this.permissionTasks.length > 0) await Promise.allSettled([...this.permissionTasks]);
     try { await this.promptPromise; } catch {}
+    this.finalized = true;
 
     const cancelled = isCancelledError(this.endError, this.turnSignal);
     const failed = Boolean(this.endError && !cancelled);
@@ -1372,8 +1424,15 @@ export class TurnMachine {
       }
       await this.subagentRouter.flushAll();
     }
+    if (this.subagentRouter && typeof this.subagentRouter.clearMirrorFactory === "function") {
+      this.subagentRouter.clearMirrorFactory(this._mirrorFactory);
+    }
     if (this.registry) {
-      if (typeof this.registry.rememberStats === "function") {
+      if (
+        typeof this.registry.rememberStats === "function"
+        && typeof this.registry.get === "function"
+        && this.registry.get(this.sessionId) === this
+      ) {
         this.registry.rememberStats(this.sessionId, this.liveStatsSnapshot());
       }
       this.registry.delete(this.sessionId, this);
@@ -1388,7 +1447,7 @@ function* emitStepUsage(turn, state) {
   const count = turn.stepUsages.length;
   const rawSamples = turn.stepUsages.splice(0, count);
   for (const sample of rawSamples) {
-    const sig = usageSignature(sample);
+    const sig = (turn.stepUsageSigBySample && turn.stepUsageSigBySample.get(sample)) || usageSignature(sample);
     if (sig === "" || !Array.isArray(turn.recentStepUsageSignatures)) continue;
     if (!turn.recentStepUsageSignatures.includes(sig)) {
       turn.recentStepUsageSignatures.push(sig);
@@ -1409,7 +1468,11 @@ function* emitStepUsage(turn, state) {
     trueDecodeMs = estDecodeMs;
   }
   if (rawDecodeMs > 0 && trueDecodeMs > rawDecodeMs) {
-    usage = scaleUsageOutput(usage, rawDecodeMs / trueDecodeMs);
+    const share = Math.max(MIN_DECODE_SHARE, rawDecodeMs / trueDecodeMs);
+    if (share < 1) {
+      const scaled = scaleUsageOutput(usage, share);
+      usage = usage.outputTokens > 0 && scaled && scaled.outputTokens === 0 ? usage : scaled;
+    }
   }
   turn.unbilledDecodeMs = 0;
   turn.stepUsagesEmitted += 1;
@@ -1437,16 +1500,33 @@ function* emitStaleContextSeed(turn) {
   return true;
 }
 
+function snapshotStepEnd(turn, state) {
+  if (!state || state.stepEndedAt !== undefined) return;
+  const now = Date.now();
+  state.stepEndedAt = now;
+  state.stepPermissionWaitEnd = turn && typeof turn.totalPermissionWaitMs === "function"
+    ? turn.totalPermissionWaitMs(now)
+    : (typeof state.stepPermissionWaitStart === "number" ? state.stepPermissionWaitStart : 0);
+}
+
 function stepDecodeWindowMs(state) {
   if (!state || state.firstTokenAt === undefined) return 0;
-  return Math.max(1, Date.now() - state.firstTokenAt);
+  const endAt = state.stepEndedAt !== undefined ? state.stepEndedAt : Date.now();
+  return Math.max(1, endAt - state.firstTokenAt);
 }
 
 function stepWallWindowMs(turn, state) {
   if (!state || state.stepStartedAt === undefined) return 0;
+  const now = state.stepEndedAt !== undefined ? state.stepEndedAt : Date.now();
   const promptSentAt = turn && typeof turn.turnPromptSentAt === "number" ? turn.turnPromptSentAt : 0;
   const startedAt = Math.max(state.stepStartedAt, promptSentAt);
-  return Math.max(0, Date.now() - startedAt);
+  const rawWall = Math.max(0, now - startedAt);
+  const permStart = typeof state.stepPermissionWaitStart === "number" ? state.stepPermissionWaitStart : 0;
+  const permNow = state.stepPermissionWaitEnd !== undefined
+    ? state.stepPermissionWaitEnd
+    : (turn && typeof turn.totalPermissionWaitMs === "function" ? turn.totalPermissionWaitMs(now) : permStart);
+  const permWait = Math.max(0, permNow - permStart);
+  return Math.max(0, rawWall - permWait);
 }
 
 function stepEffectiveDecodeMs(turn, state, rawDecodeMs) {
@@ -1473,11 +1553,11 @@ function* emitTurnUsage(turn, state) {
     }
   }
   const decodeShare = !turn.usageSingleRequest && rawDecodeMs > 0 && trueDecodeMs > rawDecodeMs
-    ? rawDecodeMs / trueDecodeMs
+    ? Math.max(MIN_DECODE_SHARE, rawDecodeMs / trueDecodeMs)
     : undefined;
   const u = usageWithOccupancy(turn.usage, turn.context, {
     singleRequest: turn.usageSingleRequest,
-    decodeShare
+    decodeShare: decodeShare !== undefined && decodeShare < 1 ? decodeShare : undefined
   });
   if (!u) return false;
   turn.usageEmitted = true;
@@ -1546,7 +1626,30 @@ function* emitPlainText(state, text, turn) {
   }
 }
 
-async function* flushHandoffUsage(turn, state) {
+function* closeOpenTools(state, turn) {
+  if (!state || !state.openTools || state.openTools.size === 0) return;
+  for (const [callId, open] of [...state.openTools.entries()]) {
+    state.openTools.delete(callId);
+    const track = turn && turn.rootTools ? turn.rootTools.get(callId) : undefined;
+    let id = open.id;
+    let name = open.name;
+    let args = "{}";
+    if (track) {
+      track.emitted = true;
+      const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
+      id = mapped.id || id;
+      name = mapped.name || name;
+      args = typeof mapped.arguments === "string" && mapped.arguments !== "" ? mapped.arguments : "{}";
+    }
+    yield {
+      type: "block-end",
+      index: open.index,
+      block: { type: "tool-call", id, name, arguments: args }
+    };
+  }
+}
+
+async function* flushHandoffUsage(turn, state, { allowNonEmptyQueue = false, signal } = {}) {
   if (
     (!turn.stepUsages || turn.stepUsages.length === 0)
     && (!turn.streamQueue || turn.streamQueue.length === 0)
@@ -1557,10 +1660,13 @@ async function* flushHandoffUsage(turn, state) {
   ) {
     await turn.waitForStepUsage(turn.stepUsageGraceMs);
   }
+  if ((signal && signal.aborted) || turn.steerPreempted || (turn.settled && isCancelledError(turn.endError, signal))) {
+    return;
+  }
   // Sibling tool/text frames that arrived while waiting for the debounced usage
   // belong to the same provider response; let drainTurnStep continue with them
   // instead of finalizing this step prematurely.
-  if (turn.streamQueue && turn.streamQueue.length > 0) return;
+  if (!allowNonEmptyQueue && turn.streamQueue && turn.streamQueue.length > 0) return;
   yield* emitHandoffUsage(turn, state);
   if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
 }
@@ -1573,188 +1679,220 @@ export async function* drainTurnStep(turn, signal, label) {
     thought: undefined,
     openTools: new Map(),
     stepStartedAt: Date.now(),
+    stepEndedAt: undefined,
+    stepPermissionWaitStart: typeof turn.totalPermissionWaitMs === "function" ? turn.totalPermissionWaitMs() : 0,
+    stepPermissionWaitEnd: undefined,
     firstTokenAt: undefined,
     streamedContent: false
   };
   let emittedTools = 0;
   let emittedTodoWrite = false;
+  let handedOffToTools = false;
+  let cleanedUp = false;
+  const isStopped = () => Boolean(
+    (signal && signal.aborted)
+    || turn.steerPreempted
+    || (turn.settled && isCancelledError(turn.endError, signal))
+  );
 
-  while (true) {
-    if (!(signal && signal.aborted) && !turn.steerPreempted && hasPendingHumanSteer(turn.agent)) {
-      if (typeof turn.requestSteerPreempt === "function") turn.requestSteerPreempt();
-    }
-    if ((signal && signal.aborted) || turn.steerPreempted || (turn.settled && isCancelledError(turn.endError, signal))) break;
+  try {
+    while (true) {
+      if (!(signal && signal.aborted) && !turn.steerPreempted && hasPendingHumanSteer(turn.agent)) {
+        if (typeof turn.requestSteerPreempt === "function") turn.requestSteerPreempt();
+      }
+      if (isStopped()) break;
 
-    if (turn.streamQueue.length === 0) {
-      if (state.openTools.size > 0 && !turn.settled) {
+      if (turn.streamQueue.length === 0) {
+        if (state.openTools.size > 0 && !turn.settled) {
+          await turn.waitForQueue();
+          continue;
+        }
+        if (emittedTools > 0) {
+          if (!turn.settled) await turn.waitForQueue(SIBLING_TOOL_COALESCE_MS);
+          if (isStopped()) break;
+          if (turn.streamQueue.length > 0) continue;
+          yield* closeBlock(state, "all", turn);
+          if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
+          if (isStopped()) break;
+          if (turn.streamQueue.length > 0) continue;
+          yield* flushHandoffUsage(turn, state, { allowNonEmptyQueue: false, signal });
+          if (isStopped()) break;
+          if (turn.streamQueue.length > 0) continue;
+          handedOffToTools = true;
+          yield finishToolCalls();
+          return;
+        }
+        if (turn.settled) break;
         await turn.waitForQueue();
         continue;
       }
-      if (emittedTools > 0) {
-        if (!turn.settled) await turn.waitForQueue(SIBLING_TOOL_COALESCE_MS);
-        if (turn.streamQueue.length > 0) continue;
+
+      const next = turn.streamQueue[0];
+      if (emittedTools > 0 && state.openTools.size === 0 && next.type !== "tool" && next.type !== "tool_start") {
         yield* closeBlock(state, "all", turn);
-        if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
-        if (turn.streamQueue.length > 0) continue;
-        yield* flushHandoffUsage(turn, state);
-        if (turn.streamQueue.length > 0) continue;
+        yield* flushHandoffUsage(turn, state, { allowNonEmptyQueue: true, signal });
+        if (isStopped()) break;
+        handedOffToTools = true;
         yield finishToolCalls();
         return;
       }
-      if (turn.settled) break;
-      await turn.waitForQueue();
-      continue;
-    }
+      if (emittedTodoWrite && next.type === "tool") {
+        const peek = turn.rootTools.get(next.callId);
+        if (peek && !peek.emitted && detectOfficialName(peek.entry) === "todo_write") {
+          yield* closeBlock(state, "all", turn);
+          yield* flushHandoffUsage(turn, state, { allowNonEmptyQueue: true, signal });
+          if (isStopped()) break;
+          handedOffToTools = true;
+          yield finishToolCalls();
+          return;
+        }
+      }
 
-    const next = turn.streamQueue[0];
-    if (emittedTools > 0 && state.openTools.size === 0 && next.type !== "tool" && next.type !== "tool_start") {
-      yield* closeBlock(state, "all", turn);
-      yield* flushHandoffUsage(turn, state);
-      yield finishToolCalls();
-      return;
-    }
-    if (emittedTodoWrite && next.type === "tool") {
-      const peek = turn.rootTools.get(next.callId);
-      if (peek && !peek.emitted && detectOfficialName(peek.entry) === "todo_write") {
+      turn.streamQueue.shift();
+
+      if (next.type === "thought") {
+        yield* closeBlock(state, "text", turn);
+        if (state.thought === undefined) {
+          state.thought = { index: state.nextIndex++, text: "" };
+          yield { type: "block-start", index: state.thought.index, blockType: "reasoning" };
+        }
+        state.thought.text += next.text;
+        if (next.text !== "") {
+          state.streamedContent = true;
+          noteFirstToken(state);
+          if (typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(next.text);
+        }
+        yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
+        continue;
+      }
+
+      if (next.type === "text") {
+        yield* emitPlainText(state, next.text, turn);
+        continue;
+      }
+
+      if (next.type === "tool_start") {
+        const track = turn.rootTools.get(next.callId);
+        if (!track || track.emitted || state.openTools.has(next.callId)) continue;
         yield* closeBlock(state, "all", turn);
-        yield* flushHandoffUsage(turn, state);
-        yield finishToolCalls();
-        return;
-      }
-    }
-
-    turn.streamQueue.shift();
-
-    if (next.type === "thought") {
-      yield* closeBlock(state, "text", turn);
-      if (state.thought === undefined) {
-        state.thought = { index: state.nextIndex++, text: "" };
-        yield { type: "block-start", index: state.thought.index, blockType: "reasoning" };
-      }
-      state.thought.text += next.text;
-      if (next.text !== "") {
-        state.streamedContent = true;
-        noteFirstToken(state);
-        if (typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(next.text);
-      }
-      yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
-      continue;
-    }
-
-    if (next.type === "text") {
-      yield* emitPlainText(state, next.text, turn);
-      continue;
-    }
-
-    if (next.type === "tool_start") {
-      const track = turn.rootTools.get(next.callId);
-      if (!track || track.emitted || state.openTools.has(next.callId)) continue;
-      yield* closeBlock(state, "all", turn);
-      const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
-      const index = state.nextIndex++;
-      state.openTools.set(next.callId, { index, id: mapped.id, name: mapped.name });
-      state.streamedContent = true;
-      yield { type: "block-start", index, blockType: "tool-call" };
-      noteFirstToken(state);
-      yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: "" };
-      continue;
-    }
-
-    if (next.type === "tool") {
-      const track = turn.rootTools.get(next.callId);
-      if (!track || track.emitted) continue;
-      yield* closeBlock(state, "all", turn);
-      const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
-      const open = state.openTools.get(next.callId);
-      track.emitted = true;
-      emittedTools += 1;
-      if (mapped.name === "todo_write") emittedTodoWrite = true;
-      if (open !== undefined) {
-        state.openTools.delete(next.callId);
-        if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
-        yield {
-          type: "tool-call-delta",
-          index: open.index,
-          id: mapped.id,
-          ...(mapped.name !== open.name ? { name: mapped.name } : {}),
-          argumentsDelta: mapped.arguments
-        };
-        yield { type: "block-end", index: open.index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
-      } else {
+        const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
         const index = state.nextIndex++;
+        state.openTools.set(next.callId, { index, id: mapped.id, name: mapped.name });
+        state.streamedContent = true;
         yield { type: "block-start", index, blockType: "tool-call" };
         noteFirstToken(state);
-        if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
-        yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
-        yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+        yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: "" };
+        continue;
       }
-    }
-  }
 
-  if (turn.steerPreempted && !(signal && signal.aborted)) {
-    if (state.openTools.size > 0) {
-      for (const open of state.openTools.values()) {
-        yield { type: "tool-call-delta", index: open.index, id: open.id, argumentsDelta: "{}" };
-        yield { type: "block-end", index: open.index, block: { type: "tool-call", id: open.id, name: open.name, arguments: "{}" } };
+      if (next.type === "tool") {
+        const track = turn.rootTools.get(next.callId);
+        if (!track || track.emitted) continue;
+        yield* closeBlock(state, "all", turn);
+        const mapped = normalizeMappedCallForAgent(mapToolCall(track.entry), turn.agent);
+        let openKey = next.callId;
+        let open = state.openTools.get(openKey);
+        if (open === undefined && next.openKey !== undefined) {
+          openKey = next.openKey;
+          open = state.openTools.get(openKey);
+        }
+        track.emitted = true;
+        emittedTools += 1;
+        if (mapped.name === "todo_write") emittedTodoWrite = true;
+        if (open !== undefined) {
+          state.openTools.delete(openKey);
+          if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
+          yield {
+            type: "tool-call-delta",
+            index: open.index,
+            id: mapped.id,
+            ...(mapped.name !== open.name ? { name: mapped.name } : {}),
+            argumentsDelta: mapped.arguments
+          };
+          yield { type: "block-end", index: open.index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+        } else {
+          const index = state.nextIndex++;
+          yield { type: "block-start", index, blockType: "tool-call" };
+          noteFirstToken(state);
+          if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
+          yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
+          yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
+        }
       }
-      state.openTools.clear();
-      emittedTools += 1;
     }
-    yield* closeBlock(state, "all", turn);
-    if (emittedTools > 0) {
-      yield* flushHandoffUsage(turn, state);
-      yield finishToolCalls();
+
+    if (turn.steerPreempted && !(signal && signal.aborted)) {
+      yield* closeOpenTools(state, turn);
+      yield* closeBlock(state, "all", turn);
+      snapshotStepEnd(turn, state);
+      if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
+      cleanedUp = true;
+      await turn.cleanup();
+      if (!turn.usageEmitted) {
+        const stepEmitted = yield* emitStepUsage(turn, state);
+        if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
+          yield* emitStaleContextSeed(turn);
+        }
+      }
+      turn.finalized = true;
+      yield finishStop();
       return;
     }
+
+    if ((signal && signal.aborted) && !turn.settled && typeof turn.abort === "function") {
+      try { turn.abort("cancelled"); } catch {}
+    }
+    if (turn.endError instanceof SessionLoadError) {
+      yield* emitPlainText(state, turn.endError.userMessage("zh"), turn);
+    }
+    yield* closeOpenTools(state, turn);
+    yield* closeBlock(state, "all", turn);
+    snapshotStepEnd(turn, state);
+    if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
+
+    cleanedUp = true;
     await turn.cleanup();
+
     if (!turn.usageEmitted) {
       const stepEmitted = yield* emitStepUsage(turn, state);
       if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
         yield* emitStaleContextSeed(turn);
       }
     }
-    if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
+    turn.finalized = true;
+
+    if (isCancelledError(turn.endError, signal)) {
+      const rawReason = turn.endError && turn.endError.message ? String(turn.endError.message) : "cancelled";
+      yield finishAborted(rawReason === "disposed" ? "ACP 会话已释放，请重试" : redact(rawReason));
+      return;
+    }
+    if (turn.endError instanceof SessionLoadError) {
+      yield finishError(turn.endError.userMessage("zh"), "PROVIDER");
+      return;
+    }
+    if (turn.endError) {
+      const modelMessage = explainUnknownModelError(turn.endError, {
+        label,
+        modelId: turn.liveMetrics && turn.liveMetrics.model,
+        catalog: turn.modelCatalog
+      });
+      yield finishError(modelMessage || errorMessageOf(turn.endError, turn.host.command, turn.host.loginName || label), errorCodeOf(turn.endError));
+      return;
+    }
+    const upstream = turn.upstreamNotice || upstreamFailureNotice(turn.tailText);
+    if (upstream) {
+      yield finishError(upstreamFailureMessage(label, upstream, turn.attempts), "PROVIDER");
+      return;
+    }
     yield finishStop();
-    return;
-  }
-
-  await turn.cleanup();
-
-  if (turn.endError instanceof SessionLoadError) {
-    yield* emitPlainText(state, turn.endError.userMessage("zh"), turn);
-  }
-  yield* closeBlock(state, "all", turn);
-
-  if (!turn.usageEmitted) {
-    const stepEmitted = yield* emitStepUsage(turn, state);
-    if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
-      yield* emitStaleContextSeed(turn);
+  } finally {
+    if (!handedOffToTools && !cleanedUp) {
+      cleanedUp = true;
+      if (!turn.settled && typeof turn.abort === "function") {
+        try { turn.abort("cancelled"); } catch {}
+      }
+      try { await turn.cleanup(); } catch {}
+      turn.finalized = true;
     }
   }
-  if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
-
-  if (isCancelledError(turn.endError, signal)) {
-    const rawReason = turn.endError && turn.endError.message ? String(turn.endError.message) : "cancelled";
-    yield finishAborted(rawReason === "disposed" ? "ACP 会话已释放，请重试" : redact(rawReason));
-    return;
-  }
-  if (turn.endError instanceof SessionLoadError) {
-    yield finishError(turn.endError.userMessage("zh"), "PROVIDER");
-    return;
-  }
-  if (turn.endError) {
-    const modelMessage = explainUnknownModelError(turn.endError, {
-      label,
-      modelId: turn.liveMetrics && turn.liveMetrics.model,
-      catalog: turn.modelCatalog
-    });
-    yield finishError(modelMessage || errorMessageOf(turn.endError, turn.host.command, turn.host.loginName || label), errorCodeOf(turn.endError));
-    return;
-  }
-  const upstream = turn.upstreamNotice || upstreamFailureNotice(turn.tailText);
-  if (upstream) {
-    yield finishError(upstreamFailureMessage(label, upstream, turn.attempts), "PROVIDER");
-    return;
-  }
-  yield finishStop();
 }

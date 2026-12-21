@@ -4,10 +4,12 @@
 
 import { textOf, trimmed } from "../util.js";
 
-export const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+export const MAX_IMAGE_PAYLOAD_BYTES = 12 * 1024 * 1024;
 export const MAX_NOTICE_CHARS = 600;
 export const NO_WORKSPACE_MESSAGE = "当前会话没有工作区，请先打开一个项目目录。";
 export const IMAGE_READ_ERROR = "无法读取用户图片，已中止本轮。请重新添加后再试。";
+export const IMAGE_TOO_LARGE_ERROR = "图片总大小超过限制，已中止本轮。请压缩或减少图片后再试。";
 
 export function noPromptMessage(label = "ACP") {
   const who = trimmed(label) || "ACP";
@@ -27,7 +29,7 @@ export class ImagePromptError extends Error {
   }
 }
 
-export function messageText(content) {
+function messageText(content) {
   if (content === undefined || content === null) return "";
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -82,7 +84,7 @@ export function isHarnessSnapshot(message) {
     if (typeof kind === "string" && kind !== "") return true;
   }
   const t = messageText(message.content).trim();
-  return t !== "" && /^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder\s*>$/i.test(t);
+  return t !== "" && /^<system-reminder\b[^>]*>(?:(?!<\/system-reminder\b)[\s\S])*<\/system-reminder\s*>$/i.test(t);
 }
 
 function contentSignature(content) {
@@ -138,7 +140,7 @@ export function userTurnContent(messages) {
   return mergeAdjacentText(joined);
 }
 
-export function userPromptOf(messages) {
+function userPromptOf(messages) {
   return messageText(userTurnContent(messages)).trim();
 }
 
@@ -161,7 +163,7 @@ export function isToolContinuation(messages) {
   return false;
 }
 
-export function textOnlyImageText(ref) {
+function textOnlyImageText(ref) {
   const id = ref && ref.attachmentId !== undefined && ref.attachmentId !== null ? String(ref.attachmentId) : "";
   const digest = id.startsWith("sha256:") ? id.slice(7, 15) : id.slice(0, 8);
   return `[image omitted because this model accepts text only; attachment sha256:${digest}]`;
@@ -171,7 +173,11 @@ export async function acpPromptFromContent(content, opts = {}) {
   const blocks = Array.isArray(content) ? content : [];
   const attachments = opts.attachments;
   const signal = opts.signal;
+  const maxBytes = Number.isFinite(opts.maxImageBytes) && opts.maxImageBytes > 0
+    ? Number(opts.maxImageBytes)
+    : MAX_IMAGE_PAYLOAD_BYTES;
   const prompt = [];
+  let totalImageBytes = 0;
   for (const b of blocks) {
     if (!b || typeof b !== "object") continue;
     if (b.type === "text") {
@@ -188,10 +194,25 @@ export async function acpPromptFromContent(content, opts = {}) {
       throw new ImagePromptError(IMAGE_READ_ERROR);
     }
     let stored;
-    try { stored = await attachments.readImage(b.attachment, signal); } catch { throw new ImagePromptError(IMAGE_READ_ERROR); }
+    try {
+      stored = await attachments.readImage(b.attachment, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw new ImagePromptError(IMAGE_READ_ERROR);
+    }
     const mediaType = stored && stored.ref && IMAGE_MEDIA_TYPES.includes(stored.ref.mediaType) ? stored.ref.mediaType : undefined;
     if (!mediaType || stored.data === undefined || stored.data === null) throw new ImagePromptError(IMAGE_READ_ERROR);
-    const data = (Buffer.isBuffer(stored.data) ? stored.data : Buffer.from(stored.data)).toString("base64");
+    let buf;
+    try {
+      buf = Buffer.isBuffer(stored.data) ? stored.data : Buffer.from(stored.data);
+    } catch {
+      throw new ImagePromptError(IMAGE_READ_ERROR);
+    }
+    if (buf.length === 0) throw new ImagePromptError(IMAGE_READ_ERROR);
+    const data = buf.toString("base64");
+    if (data === "") throw new ImagePromptError(IMAGE_READ_ERROR);
+    totalImageBytes += data.length;
+    if (totalImageBytes > maxBytes) throw new ImagePromptError(IMAGE_TOO_LARGE_ERROR);
     prompt.push({ type: "image", data, mimeType: mediaType });
   }
   return prompt;
@@ -232,9 +253,9 @@ export const CONTINUATION_RETRY_PROMPT = Object.freeze([
 
 const HEADER_LINE = /^\(?\s*agent execution terminated due to error\s*\)?\.?$/i;
 const ERROR_ID_LINE = /^error\s*id\s*:\s*\S+$/i;
-const NOTICE_LINE = /^(?:(?:\u26A0\uFE0F?|\u25B3)\s*)?(?:([A-Z][A-Z0-9_]{2,})\s*\(\s*code\s+(\d{3})\s*\)|HTTP\s+(\d{3}))\s*:?[ \t]*(.+)$/;
+const NOTICE_LINE = /^(?:(\u26A0\uFE0F?|\u25B3)\s*)?(?:([A-Z][A-Z0-9_]{2,})\s*\(\s*code\s+(\d{3})\s*\)|HTTP\s+([45]\d{2}))(?:(\s*:)[ \t]*|[ \t]+)(.+)$/;
 const INLINE_REASON_CODE = /\b([A-Z][A-Z0-9_]{2,})\s*\(\s*code\s+(\d{3})\s*\)\s*:?[ \t]*([^\r\n]+)/;
-const INLINE_HTTP_ERROR = /\btransport\s+error\s*\(([^,)]+),\s*HTTP\s+(\d{3})\)\s*:?[ \t]*([^\r\n]+)|\bHTTP\s+(\d{3})\b\s*:?[ \t]*([^\r\n]+)/i;
+const INLINE_HTTP_ERROR = /\btransport\s+error\s*\(([^,)]+),\s*HTTP\s+([45]\d{2})\)\s*:?[ \t]*([^\r\n]+)|\bHTTP\s+([45]\d{2})\b\s*:[ \t]*([^\r\n]+)/i;
 
 const RETRYABLE_UPSTREAM_STATUS = new Set(["404", "408", "429", "500", "502", "503", "504", "529"]);
 const RETRYABLE_UPSTREAM_REASON = new Set([
@@ -268,15 +289,21 @@ export function upstreamFailureNotice(text) {
   if (raw === "" || raw.length > MAX_NOTICE_CHARS) return undefined;
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length === 0 || lines.length > 4) return undefined;
+  let seenHeader = false;
   let notice;
   for (const line of lines) {
-    if (HEADER_LINE.test(line) || ERROR_ID_LINE.test(line)) continue;
+    if (HEADER_LINE.test(line)) { seenHeader = true; continue; }
+    if (ERROR_ID_LINE.test(line)) continue;
     const m = NOTICE_LINE.exec(line);
     if (!m) return undefined;
-    const message = m[4].trim();
+    const hasPrefix = Boolean(m[1]);
+    const isHttp = typeof m[4] === "string";
+    const hasColon = Boolean(m[5]);
+    if (isHttp && !hasPrefix && !seenHeader && !hasColon) return undefined;
+    const message = m[6].trim();
     if (message === "") return undefined;
     if (!notice) {
-      notice = { status: String(m[2] || m[3] || ""), reason: typeof m[1] === "string" ? m[1] : "", message };
+      notice = { status: String(m[3] || m[4] || ""), reason: typeof m[2] === "string" ? m[2] : "", message };
     }
   }
   return notice;
@@ -325,11 +352,11 @@ export function upstreamFailureMessage(label, notice, attempts = 1) {
   return `${who} 上游请求失败（${summary}），${tail}`;
 }
 
-export function startsWithNoticeMarker(text) {
+function startsWithNoticeMarker(text) {
   return typeof text === "string" && /^\s*(?:\u26A0|\u25B3)/.test(text);
 }
 
-export function startsWithNoticeHeader(text) {
+function startsWithNoticeHeader(text) {
   return typeof text === "string" && /^\s*\(?\s*agent execution terminated due to error/i.test(text);
 }
 
@@ -337,7 +364,7 @@ export function startsWithNoticeStart(text) {
   if (typeof text !== "string") return false;
   return startsWithNoticeMarker(text)
     || startsWithNoticeHeader(text)
-    || /^\s*(?:[A-Z][A-Z0-9_]{2,}\s*\(\s*code\s+\d{3}\s*\)|HTTP\s+\d{3})\b/.test(text);
+    || /^\s*(?:[A-Z][A-Z0-9_]{2,}\s*\(\s*code\s+\d{3}\s*\)|HTTP\s+[45]\d{2}(?:\s*:|$))/.test(text);
 }
 
 // ── Session title generation ─────────────────────────────────────────────

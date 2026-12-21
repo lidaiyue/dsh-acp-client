@@ -3,20 +3,18 @@
  * and atomic disk cache for DSH `/` trigger integration.
  */
 
-import { readFileSync } from "node:fs";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { isObject, trimmed } from "../util.js";
+import { join } from "node:path";
+import { isObject, readJsonObjectSync, trimmed, writeJsonAtomic } from "../util.js";
 
-export const COMMAND_CACHE_TTL_MS = 5 * 60 * 1000;
-export const COMMAND_RETRY_INTERVAL_MS = 30 * 1000;
+const COMMAND_CACHE_TTL_MS = 5 * 60 * 1000;
+const COMMAND_RETRY_INTERVAL_MS = 30 * 1000;
 export const DEFAULT_COMMANDS_GRACE_MS = 1500;
-export const MAX_COMMAND_CACHE_ENTRIES = 120;
+const MAX_COMMAND_CACHE_ENTRIES = 120;
 const MAX_COMMAND_NAME_LEN = 120;
 const MAX_COMMANDS_PER_AGENT = 500;
 
-export function defaultCommandCachePath() {
+function defaultCommandCachePath() {
   return join(homedir(), ".dsh", "dsh-acp-client", "commands.json");
 }
 
@@ -101,43 +99,19 @@ function cloneCommand(cmd) {
   };
 }
 
-export function sameCommandList(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b)) return false;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const x = a[i];
-    const y = b[i];
-    if (!x || !y) return false;
-    if (x.name !== y.name || (x.description || "") !== (y.description || "")) return false;
-    const hx = x.input && x.input.hint ? x.input.hint : "";
-    const hy = y.input && y.input.hint ? y.input.hint : "";
-    if (hx !== hy || (x.kind || "command") !== (y.kind || "command")) return false;
-  }
-  return true;
-}
-
-function readCacheFile(file) {
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8"));
-    return isObject(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 function normalizeCwdKey(cwd) {
   const s = trimmed(cwd);
   if (s === "") return "";
   return s.length > 1 ? s.replace(/[\\/]+$/, "") : s;
 }
 
-export function workspaceCacheKey(agentId, cwd = "") {
+function workspaceCacheKey(agentId, cwd = "") {
   const id = trimmed(agentId);
   const dir = normalizeCwdKey(cwd);
   return dir === "" ? id : `${id}\0${dir}`;
 }
 
-export function sessionCommandKey(sessionId, agentId) {
+function sessionCommandKey(sessionId, agentId) {
   const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId).trim();
   const id = trimmed(agentId);
   return sid === "" || id === "" ? "" : `${sid}::${id}`;
@@ -146,11 +120,14 @@ export function sessionCommandKey(sessionId, agentId) {
 export function createCommandCacheStore({ path, maxEntries = MAX_COMMAND_CACHE_ENTRIES } = {}) {
   const file = trimmed(path) || defaultCommandCachePath();
   const limit = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : MAX_COMMAND_CACHE_ENTRIES;
-  const data = readCacheFile(file);
+  const rawData = readJsonObjectSync(file);
+  const data = Object.create(null);
+  for (const k of Object.keys(rawData)) {
+    if (Object.hasOwn(rawData, k)) data[k] = rawData[k];
+  }
   let writeChain = Promise.resolve();
   let dirty = false;
   let scheduled = false;
-  let seq = 0;
 
   const prune = () => {
     const keys = Object.keys(data);
@@ -168,25 +145,14 @@ export function createCommandCacheStore({ path, maxEntries = MAX_COMMAND_CACHE_E
     if (!dirty) return;
     dirty = false;
     prune();
-    const payload = JSON.stringify(data, null, 2) + "\n";
-    seq += 1;
-    const tmp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
-    writeChain = writeChain.then(async () => {
-      try {
-        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-        await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmp, file);
-      } catch {
-        try { await unlink(tmp); } catch {}
-      }
-    });
+    writeChain = writeChain.then(() => writeJsonAtomic(file, data));
   };
 
   return {
     path: file,
     get(key) {
       const k = trimmed(key);
-      if (k === "") return undefined;
+      if (k === "" || !Object.hasOwn(data, k)) return undefined;
       const entry = data[k];
       if (!isObject(entry) || !Array.isArray(entry.commands)) return undefined;
       const parsed = parseAvailableCommands({ availableCommands: entry.commands });
@@ -219,18 +185,29 @@ export function createCommandCacheStore({ path, maxEntries = MAX_COMMAND_CACHE_E
 }
 
 export class AcpCommandStore {
-  constructor({ loader, cache, ttlMs = COMMAND_CACHE_TTL_MS, retryIntervalMs = COMMAND_RETRY_INTERVAL_MS, graceMs = DEFAULT_COMMANDS_GRACE_MS } = {}) {
+  constructor({ loader, cache, ttlMs = COMMAND_CACHE_TTL_MS, retryIntervalMs = COMMAND_RETRY_INTERVAL_MS, graceMs = DEFAULT_COMMANDS_GRACE_MS, maxEntries = MAX_COMMAND_CACHE_ENTRIES } = {}) {
     this.loader = typeof loader === "function" ? loader : undefined;
     this.cache = cache && typeof cache.get === "function" && typeof cache.save === "function" ? cache : undefined;
     this.ttlMs = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : COMMAND_CACHE_TTL_MS;
     this.retryIntervalMs = Number.isFinite(retryIntervalMs) && retryIntervalMs >= 0 ? retryIntervalMs : COMMAND_RETRY_INTERVAL_MS;
     this.graceMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : DEFAULT_COMMANDS_GRACE_MS;
+    this.maxEntries = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : MAX_COMMAND_CACHE_ENTRIES;
 
     this.bySession = new Map(); // `${sessionId}::${agentId}` -> { commands, updatedAt, cwd }
     this.byWorkspace = new Map(); // `${agentId}\0${cwd}` or `${agentId}` -> { commands, updatedAt }
     this.lastAttempts = new Map(); // key -> timestamp
     this.inflight = new Map(); // key -> Promise
     this.disposed = false;
+  }
+
+  #setBounded(map, key, value) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > this.maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
   }
 
   #readEntry(key) {
@@ -240,7 +217,7 @@ export class AcpCommandStore {
     if (this.cache) {
       const persisted = this.cache.get(key);
       if (persisted) {
-        this.byWorkspace.set(key, persisted);
+        this.#setBounded(this.byWorkspace, key, persisted);
         return persisted;
       }
     }
@@ -250,7 +227,7 @@ export class AcpCommandStore {
   #saveEntry(key, commands, updatedAt = Date.now()) {
     if (key === "") return;
     const cloned = commands.map(cloneCommand);
-    this.byWorkspace.set(key, { commands: cloned, updatedAt });
+    this.#setBounded(this.byWorkspace, key, { commands: cloned, updatedAt });
     if (this.cache) {
       try { this.cache.save(key, cloned, updatedAt); } catch {}
     }
@@ -267,14 +244,18 @@ export class AcpCommandStore {
     const skey = sessionCommandKey(sessionId, id);
     const dir = normalizeCwdKey(cwd);
     if (skey !== "") {
-      this.bySession.set(skey, { commands: list, updatedAt: now, cwd: dir });
+      this.#setBounded(this.bySession, skey, { commands: list, updatedAt: now, cwd: dir });
     }
     if (dir !== "") {
-      this.#saveEntry(workspaceCacheKey(id, dir), list, now);
+      const wsKey = workspaceCacheKey(id, dir);
+      const existingWs = this.#readEntry(wsKey);
+      if (list.length > 0 || !existingWs || existingWs.commands.length === 0) {
+        this.#saveEntry(wsKey, list, now);
+      }
     }
     const agentKey = workspaceCacheKey(id, "");
     const existingAgent = this.#readEntry(agentKey);
-    if (list.length > 0 || !existingAgent) {
+    if (list.length > 0 || !existingAgent || existingAgent.commands.length === 0) {
       this.#saveEntry(agentKey, list, now);
     }
     return true;
@@ -352,14 +333,23 @@ export class AcpCommandStore {
       return { commands: current.commands || [], source: current.source, updatedAt: current.updatedAt, stale: current.stale };
     }
 
-    this.lastAttempts.set(key, Date.now());
+    this.#setBounded(this.lastAttempts, key, Date.now());
     const waitMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : this.graceMs;
     const job = Promise.resolve()
       .then(() => this.loader(dir, id, { graceMs: waitMs }))
       .then((result) => {
         if (this.disposed) return { commands: [], source: "none", updatedAt: 0, stale: false };
         if (Array.isArray(result)) {
-          this.record({ agentId: id, cwd: dir, commands: result });
+          const existingEntry = this.#readEntry(workspaceCacheKey(id, dir));
+          if (result.length > 0 || !existingEntry || existingEntry.commands.length === 0) {
+            this.record({ agentId: id, cwd: dir, commands: result });
+            const suffix = `::${id}`;
+            for (const [skey, sentry] of [...this.bySession.entries()]) {
+              if (skey.endsWith(suffix) && (sentry.cwd === dir || sentry.cwd === "")) {
+                this.bySession.delete(skey);
+              }
+            }
+          }
           return this.get({ agentId: id, cwd: dir });
         }
         const cur = this.get({ agentId: id, cwd: dir });
@@ -399,6 +389,9 @@ export class AcpCommandStore {
   dispose() {
     this.disposed = true;
     this.inflight.clear();
+    this.bySession.clear();
+    this.byWorkspace.clear();
+    this.lastAttempts.clear();
     if (this.cache && typeof this.cache.flush === "function") {
       try { void this.cache.flush(); } catch {}
     }

@@ -10,10 +10,12 @@ function toTokens(v) {
   return Math.round(v);
 }
 
-const BUCKETS = [
+const REQUIRED_BUCKETS = [
   "inputTokens",
   "outputTokens",
-  "totalTokens",
+  "totalTokens"
+];
+const OPTIONAL_BUCKETS = [
   "cacheReadTokens",
   "cacheWriteTokens",
   "reasoningTokens"
@@ -75,10 +77,14 @@ export function extractPromptUsage(result, agentId = "") {
   // alongside the whole-turn (including subagent) rollup in _meta.usage.
   // Prefer the single-request fields so context occupancy and decode tok/s stay exact.
   if (isFiniteNonNeg(rawInput) && isFiniteNonNeg(rawOutput) && (toTokens(rawInput) > 0 || toTokens(rawOutput) > 0)) {
+    const rawTotal = meta.totalTokens ?? meta.total_tokens;
+    const foldedIdentity = isFiniteNonNeg(rawTotal)
+      && toTokens(rawInput) + toTokens(rawOutput) === toTokens(rawTotal);
+    const shouldForceSubtract = agentId === "grok" || foldedIdentity;
     return {
       raw: meta,
       perTurn: true,
-      forceSubtractFoldedCache: true,
+      ...(shouldForceSubtract ? { forceSubtractFoldedCache: true } : {}),
       singleRequest: true,
       ...(occupancy === undefined ? {} : { occupancy })
     };
@@ -95,7 +101,7 @@ export function extractPromptUsage(result, agentId = "") {
   return null;
 }
 
-export function readRequestUsage(raw) {
+export function readRequestUsage(raw, opts = {}) {
   if (!raw || typeof raw !== "object") return null;
   if (!isFiniteNonNeg(raw.prompt_tokens) || !isFiniteNonNeg(raw.completion_tokens)) return null;
   const usage = { inputTokens: toTokens(raw.prompt_tokens), outputTokens: toTokens(raw.completion_tokens) };
@@ -103,15 +109,23 @@ export function readRequestUsage(raw) {
   const details = raw.prompt_tokens_details && typeof raw.prompt_tokens_details === "object" ? raw.prompt_tokens_details : null;
   const rawCached = raw.prompt_cache_hit_tokens ?? raw.cached_tokens ?? (details ? details.cached_tokens : undefined) ?? raw.cache_read_input_tokens;
   if (isFiniteNonNeg(rawCached)) usage.cacheReadTokens = toTokens(rawCached);
+  const rawCacheWrite = raw.cache_creation_input_tokens ?? raw.cache_creation_tokens ?? (details ? details.cache_creation_input_tokens : undefined);
+  if (isFiniteNonNeg(rawCacheWrite)) usage.cacheWriteTokens = toTokens(rawCacheWrite);
   const compDetails = raw.completion_tokens_details && typeof raw.completion_tokens_details === "object" ? raw.completion_tokens_details : null;
   const rawReasoning = raw.reasoning_tokens ?? (compDetails ? compDetails.reasoning_tokens : undefined);
   if (isFiniteNonNeg(rawReasoning)) {
     const reasoning = toTokens(rawReasoning);
     if (reasoning <= usage.outputTokens) usage.reasoningTokens = reasoning;
   }
-  const cached = usage.cacheReadTokens ?? 0;
-  if (cached > 0 && usage.inputTokens >= cached && (usage.totalTokens === undefined || usage.inputTokens + usage.outputTokens === usage.totalTokens)) {
-    usage.inputTokens -= cached;
+  const folded = opts && opts.folded !== undefined
+    ? opts.folded === true
+    : usage.totalTokens === undefined;
+  const foldedIdentity = usage.totalTokens !== undefined && usage.inputTokens + usage.outputTokens === usage.totalTokens;
+  const subtractable = foldedIdentity
+    ? (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+    : (usage.cacheReadTokens ?? 0);
+  if (subtractable > 0 && usage.inputTokens >= subtractable && (foldedIdentity || folded)) {
+    usage.inputTokens -= subtractable;
   }
   return usage;
 }
@@ -149,8 +163,11 @@ export function combineUsage(samples) {
 }
 
 function isMonotonic(prev, cur) {
-  for (const k of BUCKETS) {
+  for (const k of REQUIRED_BUCKETS) {
     if (prev[k] !== undefined && cur[k] === undefined) return false;
+    if (prev[k] !== undefined && cur[k] !== undefined && cur[k] < prev[k]) return false;
+  }
+  for (const k of OPTIONAL_BUCKETS) {
     if (prev[k] !== undefined && cur[k] !== undefined && cur[k] < prev[k]) return false;
   }
   return true;
@@ -173,7 +190,13 @@ export function settleUsage(previousCumulative, incoming, opts = {}) {
   if (opts && opts.perTurn === true) return { baseline: previousCumulative ?? null, sample: current, reason: "per-turn" };
   if (!previousCumulative) return { baseline: current, sample: current, reason: "first" };
   if (!isMonotonic(previousCumulative, current)) return { baseline: previousCumulative, sample: null, reason: "not-monotonic" };
-  return { baseline: current, sample: diffUsage(previousCumulative, current), reason: "diff" };
+  const nextBaseline = { ...current };
+  for (const k of OPTIONAL_BUCKETS) {
+    if (previousCumulative[k] !== undefined && current[k] === undefined) {
+      nextBaseline[k] = previousCumulative[k];
+    }
+  }
+  return { baseline: nextBaseline, sample: diffUsage(previousCumulative, current), reason: "diff" };
 }
 
 export function readUsageUpdate(update) {
@@ -225,6 +248,9 @@ export function usageWithOccupancy(billing, context, opts = {}) {
     }
     inputTokens = Math.max(0, used - (cacheReadTokens ?? 0) - (cacheWriteTokens ?? 0));
     scaled = true;
+  } else if (used !== undefined && used > 0 && billingPrompt === 0) {
+    inputTokens = used;
+    scaled = true;
   }
 
   let outputTokens = toTokens(billing.outputTokens);
@@ -265,7 +291,9 @@ export function scaleUsageOutput(usage, decodeShare) {
     out.reasoningTokens = Math.min(outputTokens, Math.max(0, Math.round(toTokens(usage.reasoningTokens) * decodeShare)));
   }
   if (isFiniteNonNeg(usage.totalTokens) && isFiniteNonNeg(usage.inputTokens)) {
-    const promptTotal = toTokens(usage.inputTokens) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    const promptTotal = toTokens(usage.inputTokens)
+      + (isFiniteNonNeg(usage.cacheReadTokens) ? toTokens(usage.cacheReadTokens) : 0)
+      + (isFiniteNonNeg(usage.cacheWriteTokens) ? toTokens(usage.cacheWriteTokens) : 0);
     out.totalTokens = promptTotal + outputTokens;
   }
   return out;

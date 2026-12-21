@@ -4,11 +4,11 @@
 
 import { isObject, str, trimmed } from "../util.js";
 
-export const ALLOW_ONCE = "allow_once";
-export const ALLOW_ALWAYS = "allow_always";
+const ALLOW_ONCE = "allow_once";
+const ALLOW_ALWAYS = "allow_always";
 export const REJECT_ONCE = "reject_once";
 export const REJECT_ALWAYS = "reject_always";
-export const DECLINE = "decline";
+const DECLINE = "decline";
 
 const ALLOW_KINDS = [ALLOW_ONCE, ALLOW_ALWAYS];
 const REJECT_KINDS = [REJECT_ONCE, REJECT_ALWAYS];
@@ -30,7 +30,7 @@ export function isCancelledError(err, signal) {
 
 // ── AskUserQuestion helpers ──────────────────────────────────────────────
 
-export function questionOption(item) {
+function questionOption(item) {
   if (!isObject(item)) return null;
   const label = trimmed(item.label) || trimmed(item.name) || trimmed(item.value);
   if (label === "") return null;
@@ -77,7 +77,7 @@ function metaOfPermission(params) {
   };
 }
 
-export function askedQuestions(params) {
+function askedQuestions(params) {
   const meta = metaOfPermission(params);
   const qwen = questionsFrom(meta.qwenQuestions);
   if (qwen.length > 0) return { questions: qwen, byIndex: true, protocol: "qwen" };
@@ -107,13 +107,25 @@ export function questionKey(question, index) {
   return String(index);
 }
 
+function setOwn(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true
+  });
+}
+
 export function answerFromQuestions(view, answers) {
   const questions = Array.isArray(view && view.questions) ? view.questions : [];
   if (questions.length === 0) return { decision: "cancelled" };
-  const record = {};
+  const record = Object.create(null);
+  const hasAnswers = isObject(answers);
   for (let i = 0; i < questions.length; i += 1) {
     const key = questionKey(questions[i], i);
-    const val = answers && answers[key] !== undefined ? answers[key] : (answers && answers[String(i)]);
+    const val = hasAnswers && Object.hasOwn(answers, key)
+      ? answers[key]
+      : (hasAnswers && Object.hasOwn(answers, String(i)) ? answers[String(i)] : undefined);
     if (Array.isArray(val)) {
       const items = val.map((x) => String(x).trim()).filter(Boolean);
       if (items.length > 0) record[key] = items;
@@ -126,7 +138,11 @@ export function answerFromQuestions(view, answers) {
     const options = Array.isArray(view.options) ? view.options : [];
     const submit = options.find((o) => o && o.kind === ALLOW_ONCE)
       || options.find((o) => o && o.kind === ALLOW_ALWAYS)
-      || options.find((o) => o && o.kind !== REJECT_ONCE && o.kind !== REJECT_ALWAYS && o.kind !== "cancelled");
+      || options.find((o) => {
+        if (!o || typeof o.optionId !== "string" || o.optionId.trim() === "") return false;
+        const k = normalizeDecisionKind(o.kind);
+        return k !== REJECT_ONCE && k !== REJECT_ALWAYS && k !== "cancelled" && trimmed(o.kind).toLowerCase() !== DECLINE;
+      });
     const optionId = view.questionProtocol === "codebuddy-ext"
       ? "submit"
       : (submit && typeof submit.optionId === "string" ? submit.optionId : "");
@@ -134,10 +150,11 @@ export function answerFromQuestions(view, answers) {
     const mapped = {};
     questions.forEach((q, idx) => {
       const k = questionKey(q, idx);
+      if (!Object.hasOwn(record, k)) return;
       const items = record[k];
       if (!items) return;
       const outKey = view.byIndex ? String(idx) : k;
-      mapped[outKey] = Array.isArray(items) ? items.join(", ") : String(items);
+      setOwn(mapped, outKey, Array.isArray(items) ? items.join(", ") : String(items));
     });
     return { optionId, answers: mapped };
   }
@@ -146,7 +163,7 @@ export function answerFromQuestions(view, answers) {
 
 // ── Permission views & options ───────────────────────────────────────────
 
-export function permissionOption(item) {
+function permissionOption(item) {
   if (!isObject(item)) return null;
   const optionId = trimmed(item.optionId) || trimmed(item.id) || undefined;
   const name = trimmed(item.name) || str(item.label);
@@ -233,9 +250,9 @@ export function normalizeDecisionKind(decision) {
   const key = decision.trim().replace(/-/g, "_").toLowerCase();
   if (key === "allow_once" || key === "allow") return ALLOW_ONCE;
   if (key === "allow_always" || key === "always") return ALLOW_ALWAYS;
-  if (key === "reject_once" || key === "reject") return REJECT_ONCE;
-  if (key === "reject_always") return REJECT_ALWAYS;
-  if (key === "cancel" || key === "cancelled") return "cancelled";
+  if (key === "reject_once" || key === "reject" || key === "deny" || key === "deny_once") return REJECT_ONCE;
+  if (key === "reject_always" || key === "deny_always") return REJECT_ALWAYS;
+  if (key === "cancel" || key === "cancelled" || key === "canceled") return "cancelled";
   return undefined;
 }
 
@@ -245,14 +262,16 @@ function optionIdOfKind(options, kind) {
   return found && trimmed(found.optionId) !== "" ? found.optionId : undefined;
 }
 
-export function optionForDecision(options, decision, optionId) {
+export function optionForDecision(options, decision, optionId, { allowJsonOption = false } = {}) {
   const list = Array.isArray(options) ? options : [];
   if (typeof optionId === "string" && optionId.trim() !== "") {
     const found = list.find((o) => o && o.optionId === optionId);
     if (found && typeof found.optionId === "string") return found.optionId;
-    const t = optionId.trim();
-    if (t.startsWith("{") || t.startsWith("[")) {
-      try { JSON.parse(t); return t; } catch { return undefined; }
+    if (allowJsonOption) {
+      const t = optionId.trim();
+      if (t.startsWith("{") || t.startsWith("[")) {
+        try { JSON.parse(t); return t; } catch { return undefined; }
+      }
     }
     return undefined;
   }
@@ -413,7 +432,7 @@ export function formOf(params) {
  * pairing `<base>_other` onto `<base>` avoids showing a duplicate manual-input
  * step and routes custom answers back into `<base>_other`.
  */
-export function groupElicitationFields(form) {
+function groupElicitationFields(form) {
   const fields = Array.isArray(form && form.fields) ? form.fields : [];
   const byName = new Map(fields.map((f) => [f.name, f]));
   const pairedOtherByBase = new Map();
@@ -476,24 +495,28 @@ export function elicitationValuesFromAnswers(form, answer) {
     };
     if (otherField) {
       if (entry.selected.length > 0) {
-        values[field.name] = field.kind === "choices"
-          ? entry.selected.map(toVal)
-          : toVal(entry.selected[0]);
+        setOwn(
+          values,
+          field.name,
+          field.kind === "choices"
+            ? entry.selected.map(toVal)
+            : toVal(entry.selected[0])
+        );
       }
       if (entry.custom !== "") {
-        values[otherField.name] = entry.custom;
+        setOwn(values, otherField.name, entry.custom);
       }
       continue;
     }
     if (field.kind === "choices") {
       const combined = entry.custom !== "" ? [...entry.selected, entry.custom] : entry.selected;
-      if (combined.length > 0) values[field.name] = combined.map(toVal);
+      if (combined.length > 0) setOwn(values, field.name, combined.map(toVal));
     } else if (field.kind === "choice" || field.kind === "boolean") {
       const chosen = entry.selected.length > 0 ? entry.selected[0] : entry.custom;
-      if (chosen !== "") values[field.name] = toVal(chosen);
+      if (chosen !== "") setOwn(values, field.name, toVal(chosen));
     } else {
       const chosen = entry.custom !== "" ? entry.custom : (entry.selected[0] || "");
-      if (chosen !== "") values[field.name] = chosen;
+      if (chosen !== "") setOwn(values, field.name, chosen);
     }
   }
   return values;
@@ -512,37 +535,61 @@ export function answerForm(form, reply) {
   const shown = [];
   const fields = Array.isArray(form && form.fields) ? form.fields : [];
   for (const field of fields) {
-    const raw = values[field.name];
+    const raw = Object.hasOwn(values, field.name) ? values[field.name] : undefined;
     const given = Array.isArray(raw)
       ? raw.map((x) => String(x).trim()).filter(Boolean)
       : (raw === undefined || raw === null ? [] : [String(raw).trim()].filter(Boolean));
-    if (given.length === 0) continue;
+    if (given.length === 0) {
+      if (field.required === true) return { response: { action: "cancel" }, chosen: "Cancelled" };
+      continue;
+    }
     const first = given[0];
+    const allowedValues = Array.isArray(field.options) && field.options.length > 0
+      ? new Set(field.options.map((o) => o.value))
+      : null;
     let val;
+    let invalid = false;
     if (field.kind === "number") {
       const n = Number(first);
-      if (!Number.isFinite(n)) continue;
-      val = n;
+      if (!Number.isFinite(n) || (field.min !== undefined && n < field.min) || (field.max !== undefined && n > field.max)) invalid = true;
+      else val = n;
     } else if (field.kind === "integer") {
       const n = Number(first);
-      if (!Number.isInteger(n)) continue;
-      val = n;
+      if (!Number.isInteger(n) || (field.min !== undefined && n < field.min) || (field.max !== undefined && n > field.max)) invalid = true;
+      else val = n;
     } else if (field.kind === "boolean") {
-      val = first === "true";
+      if (first === "true") val = true;
+      else if (first === "false") val = false;
+      else invalid = true;
     } else if (field.kind === "choices") {
-      val = given;
+      const picked = allowedValues ? given.filter((v) => allowedValues.has(v)) : given;
+      if (picked.length === 0 || (field.min !== undefined && picked.length < field.min) || (field.max !== undefined && picked.length > field.max)) invalid = true;
+      else val = picked;
+    } else if (field.kind === "choice") {
+      if (allowedValues && !allowedValues.has(first)) invalid = true;
+      else val = first;
     } else {
-      val = first;
+      if ((field.min !== undefined && first.length < field.min) || (field.max !== undefined && first.length > field.max)) invalid = true;
+      else val = first;
+    }
+    if (invalid) {
+      if (field.required === true) return { response: { action: "cancel" }, chosen: "Cancelled" };
+      continue;
     }
     const labelOf = (v) => {
       const opt = (field.options || []).find((e) => e.value === v);
       return opt && opt.label ? opt.label : v;
     };
     const text = field.kind === "boolean"
-      ? (first === "true" ? "yes" : "no")
-      : (field.kind === "choices" ? given.map(labelOf).join(", ") : labelOf(first));
+      ? (val === true ? "yes" : "no")
+      : (field.kind === "choices" ? val.map(labelOf).join(", ") : labelOf(first));
     shown.push(`${field.title}: ${text}`);
-    content[field.name] = val;
+    Object.defineProperty(content, field.name, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
   }
   return {
     response: { action: "accept", content },

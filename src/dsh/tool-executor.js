@@ -38,12 +38,39 @@ export const ACP_BRIDGED_TOOL_NAMES = Object.freeze([
 
 const ACP_BRIDGED_TOOL_NAME_SET = new Set(ACP_BRIDGED_TOOL_NAMES);
 const ROOT_REGISTRY_AGENTS = new WeakSet();
+const MAX_INTERRUPTED = 256;
+const MAX_GENERATIONS = 512;
+
+function canUseWeakKey(key) {
+  return (key !== null && (typeof key === "object" || typeof key === "function"))
+    || (typeof key === "symbol" && Symbol.keyFor(key) === undefined);
+}
+
+function shouldTearDownTurnOnAbort(turn, signal) {
+  if (!turn || !signal || !signal.aborted) return false;
+  // Distinguish per-tool timeout abort from whole-turn abort: if the turn has
+  // its own signal and it is still alive, keep the turn active.
+  if (turn.signal && !turn.signal.aborted) return false;
+  return true;
+}
+
+async function teardownTurn(turn, turnRegistry, sessionId, abortBeforeCleanup = false) {
+  if (!turn) return;
+  try {
+    if (abortBeforeCleanup && !turn.settled && typeof turn.abort === "function") {
+      try { turn.abort("cancelled"); } catch {}
+    }
+    if (typeof turn.cleanup === "function") await turn.cleanup();
+  } finally {
+    if (turnRegistry && sessionId !== "") turnRegistry.delete(sessionId, turn);
+  }
+}
 
 export function markRootRegistryAgent(agent) {
   if (agent && typeof agent === "object") ROOT_REGISTRY_AGENTS.add(agent);
 }
 
-export function isRootRegistryAgent(agent) {
+function isRootRegistryAgent(agent) {
   return Boolean(agent && typeof agent === "object" && ROOT_REGISTRY_AGENTS.has(agent));
 }
 
@@ -75,7 +102,8 @@ class AcpToolExecutionError extends HarnessError {
   }
 }
 
-function buildToolResultMessage({ callId, content, isError }) {
+export function buildToolResultMessage({ callId, content, isError }) {
+  const blocks = Array.isArray(content) && content.length > 0 ? content : (Array.isArray(content) ? content : []);
   if (typeof dshCreateToolResultMessage === "function") {
     return dshCreateToolResultMessage({ callId, content, isError });
   }
@@ -83,7 +111,7 @@ function buildToolResultMessage({ callId, content, isError }) {
     role: "tool",
     source: { kind: "tool", callId },
     toolCallId: callId,
-    content,
+    content: blocks,
     isError: Boolean(isError),
     id: randomUUID()
   };
@@ -94,12 +122,16 @@ export class TurnRegistry {
     this.turns = new Map();
     this.interrupted = new Map();
     this.lastStats = new Map();
+    this.released = new Set();
+    this.generations = new Map();
+    this._genSeq = 0;
   }
 
   get(sessionId) { return this.turns.get(String(sessionId)); }
 
   set(sessionId, handle) {
     const key = String(sessionId);
+    this.released.delete(key);
     this.interrupted.delete(key);
     this.turns.set(key, handle);
   }
@@ -109,9 +141,28 @@ export class TurnRegistry {
     if (handle === undefined || this.turns.get(key) === handle) this.turns.delete(key);
   }
 
+  nextGeneration(sessionId) {
+    const key = String(sessionId);
+    this._genSeq += 1;
+    const gen = this._genSeq;
+    if (this.generations.has(key)) this.generations.delete(key);
+    this.generations.set(key, gen);
+    while (this.generations.size > MAX_GENERATIONS) {
+      const oldest = this.generations.keys().next().value;
+      if (oldest === undefined) break;
+      this.generations.delete(oldest);
+    }
+    return gen;
+  }
+
+  isCurrentGeneration(sessionId, gen) {
+    return this.generations.get(String(sessionId)) === gen;
+  }
+
   rememberStats(sessionId, snapshot) {
     if (!snapshot || typeof snapshot !== "object") return;
     const key = String(sessionId);
+    if (this.released.has(key)) return;
     if (this.lastStats.has(key)) this.lastStats.delete(key);
     this.lastStats.set(key, { ...snapshot, running: false });
     while (this.lastStats.size > 64) {
@@ -142,24 +193,50 @@ export class TurnRegistry {
     return undefined;
   }
 
+  #markInterrupted(key, signal, reason = "disposed") {
+    if (this.interrupted.has(key)) this.interrupted.delete(key);
+    this.interrupted.set(key, { signal, reason });
+    while (this.interrupted.size > MAX_INTERRUPTED) {
+      const oldest = this.interrupted.keys().next().value;
+      if (oldest === undefined) break;
+      this.interrupted.delete(oldest);
+    }
+  }
+
+  #markReleased(key) {
+    if (this.released.has(key)) this.released.delete(key);
+    this.released.add(key);
+    while (this.released.size > MAX_INTERRUPTED) {
+      const oldest = this.released.values().next().value;
+      if (oldest === undefined) break;
+      this.released.delete(oldest);
+    }
+  }
+
   release(sessionId) {
     const key = String(sessionId);
     const handle = this.turns.get(key);
+    this.#markReleased(key);
+    this.generations.delete(key);
     this.turns.delete(key);
     this.lastStats.delete(key);
     if (handle) {
-      if (handle.signal !== undefined) this.interrupted.set(key, { signal: handle.signal, reason: "disposed" });
+      if (handle.signal !== undefined) this.#markInterrupted(key, handle.signal, "disposed");
       if (typeof handle.abort === "function") { try { handle.abort("disposed"); } catch {} }
+      if (typeof handle.cleanup === "function") { try { Promise.resolve(handle.cleanup()).catch(() => {}); } catch {} }
     }
   }
 
   clear() {
     for (const [key, handle] of this.turns.entries()) {
-      if (handle && handle.signal !== undefined) this.interrupted.set(key, { signal: handle.signal, reason: "disposed" });
+      this.#markReleased(key);
+      if (handle && handle.signal !== undefined) this.#markInterrupted(key, handle.signal, "disposed");
       if (handle && typeof handle.abort === "function") { try { handle.abort("disposed"); } catch {} }
+      if (handle && typeof handle.cleanup === "function") { try { Promise.resolve(handle.cleanup()).catch(() => {}); } catch {} }
     }
     this.turns.clear();
     this.lastStats.clear();
+    this.generations.clear();
   }
 }
 
@@ -177,58 +254,61 @@ export async function executeAcpToolBatch(input, turnRegistry) {
   const session = agent && agent.session;
   const canLog = Boolean(log && session && typeof session.append === "function");
 
-  const callSeqs = calls.map((block) => {
-    if (!canLog) return undefined;
-    return session.append("tool/call", {
-      turn: log.turn,
-      step: log.step,
-      callId: block.id,
-      name: block.name,
-      arguments: block.arguments
-    }).seq;
-  });
-
-  const settledEntries = await Promise.all(calls.map(async (block) => {
-    if (turn && typeof turn.awaitTool === "function") {
-      return turn.awaitTool(block.id, signal);
-    }
-    return { status: signal && signal.aborted ? "cancelled" : "completed" };
-  }));
-
   const results = [];
-  for (let i = 0; i < calls.length; i += 1) {
-    const block = calls[i];
-    const outcome = mapToolResult(settledEntries[i], block);
-    if (canLog) {
-      if (block.name === "todo_write" && !outcome.isError) {
-        const todos = extractTodosFromCall(settledEntries[i], block);
-        if (todos !== undefined) {
-          session.append("todo/write", { todos });
-        }
-      }
-      session.append("tool/result", {
+  try {
+    const callSeqs = calls.map((block) => {
+      if (!canLog) return undefined;
+      return session.append("tool/call", {
         turn: log.turn,
         step: log.step,
-        message: buildToolResultMessage({ callId: block.id, content: outcome.content, isError: outcome.isError }),
-        ...(outcome.error && outcome.error.info ? { error: outcome.error.info } : {}),
-        ...(outcome.meta !== undefined ? { meta: outcome.meta } : {})
-      }, {
-        surfaceOp: "append",
-        ...(callSeqs[i] !== undefined ? { sourceEventSeqs: [callSeqs[i]] } : {})
-      });
+        callId: block.id,
+        name: block.name,
+        arguments: block.arguments
+      }).seq;
+    });
+
+    const settledEntries = await Promise.all(calls.map(async (block) => {
+      if (turn && typeof turn.awaitTool === "function") {
+        return turn.awaitTool(block.id, signal);
+      }
+      return { status: signal && signal.aborted ? "cancelled" : "completed" };
+    }));
+
+    for (let i = 0; i < calls.length; i += 1) {
+      const block = calls[i];
+      const outcome = mapToolResult(settledEntries[i], block);
+      if (canLog) {
+        if (block.name === "todo_write" && !outcome.isError) {
+          const todos = extractTodosFromCall(settledEntries[i], block);
+          if (todos !== undefined) {
+            session.append("todo/write", { todos });
+          }
+        }
+        session.append("tool/result", {
+          turn: log.turn,
+          step: log.step,
+          message: buildToolResultMessage({ callId: block.id, content: outcome.content, isError: outcome.isError }),
+          ...(outcome.error && outcome.error.info ? { error: outcome.error.info } : {}),
+          ...(outcome.meta !== undefined ? { meta: outcome.meta } : {})
+        }, {
+          surfaceOp: "append",
+          ...(callSeqs[i] !== undefined ? { sourceEventSeqs: [callSeqs[i]] } : {})
+        });
+      }
+      results.push({ callId: block.id, result: outcome });
     }
-    results.push({ callId: block.id, result: outcome });
+
+    const aborted = Boolean(signal && signal.aborted);
+    const concluded = Boolean(turn && turn.settled && !turn.hasPendingOutput() && !turn.endError && !aborted);
+    return { results, additionalContexts: [], concluded };
+  } finally {
+    const aborted = Boolean(signal && signal.aborted);
+    const turnAborted = shouldTearDownTurnOnAbort(turn, signal);
+    const concluded = Boolean(turn && turn.settled && !turn.hasPendingOutput() && !turn.endError && !aborted);
+    if ((turnAborted || concluded) && turn) {
+      await teardownTurn(turn, turnRegistry, sessionId, turnAborted);
+    }
   }
-
-  const aborted = Boolean(signal && signal.aborted);
-  const concluded = Boolean(turn && turn.settled && !turn.hasPendingOutput() && !turn.endError && !aborted);
-
-  if ((aborted || concluded) && turn) {
-    if (typeof turn.cleanup === "function") await turn.cleanup();
-    if (turnRegistry && sessionId !== "") turnRegistry.delete(sessionId, turn);
-  }
-
-  return { results, additionalContexts: [], concluded };
 }
 
 export function createAcpToolExecutor({ agent, turnRegistry, rootTools, agentPresets, config }) {
@@ -303,17 +383,41 @@ export async function cleanupAcpTurn(agent, turnRegistry, { force = false } = {}
  * DSH tools. If a blank session switches away to a non-ACP preset, lookups
  * transparently delegate to the registrations `ctx.tools.setRoot()` included.
  */
-export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, config, failedOutcomes = new WeakMap() }) {
+export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, config, failedOutcomes = new WeakMap(), fallbackRoot } = {}) {
+  const agentFromScope = (scope) => (
+    scope && typeof scope === "object" && (scope.id !== undefined || scope.session !== undefined || scope.ctx !== undefined)
+      ? scope
+      : agent
+  );
+
   const isAcpActive = (targetAgent = agent) => {
-    const target = targetAgent || agent;
+    const target = agentFromScope(targetAgent);
     const id = sessionIdOf(target);
     if (id !== "" && turnRegistry && turnRegistry.get(id) !== undefined) return true;
     const preset = presetOf(target, typeof agentPresets === "function" ? agentPresets() : agentPresets);
     return isAcpPreset(preset, config);
   };
 
+  const resolveFallbackScope = (scope, target) => {
+    if (scope !== undefined && scope !== target) return scope;
+    const presets = typeof agentPresets === "function" ? agentPresets() : agentPresets;
+    if (presets && typeof presets.generationFor === "function" && target && target.ctx) {
+      try {
+        const gen = presets.generationFor(target.ctx);
+        if (gen && gen.key !== undefined) return gen.key;
+      } catch {}
+    }
+    return scope;
+  };
+
+  const resolveFallbackRoot = () => {
+    const fb = typeof fallbackRoot === "function" ? fallbackRoot() : fallbackRoot;
+    return fb && typeof fb === "object" ? fb : undefined;
+  };
+
   const own = new Map();
   const sources = [];
+  const concludedTurns = new WeakSet();
 
   const makeDefinition = (toolName) => ({
     name: toolName,
@@ -338,9 +442,16 @@ export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, confi
       const signal = exec && exec.signal;
       const sessionId = sessionIdOf(target);
       const turn = turnRegistry && sessionId !== "" ? turnRegistry.get(sessionId) : undefined;
-      const settled = turn && typeof turn.awaitTool === "function"
-        ? await turn.awaitTool(callId, signal)
-        : { status: signal && signal.aborted ? "cancelled" : "completed" };
+      let settled;
+      try {
+        settled = turn && typeof turn.awaitTool === "function"
+          ? await turn.awaitTool(callId, signal)
+          : { status: signal && signal.aborted ? "cancelled" : "completed" };
+      } finally {
+        if (shouldTearDownTurnOnAbort(turn, signal)) {
+          await teardownTurn(turn, turnRegistry, sessionId, true);
+        }
+      }
 
       const serializedArgs = typeof args === "string"
         ? args
@@ -358,12 +469,14 @@ export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, confi
         }
       }
 
+      const aborted = Boolean(signal && signal.aborted);
+
       if (outcome.isError) {
         const errInfo = outcome.error && outcome.error.info;
         const errMsg = (outcome.error && outcome.error.message)
           || (outcome.content && outcome.content[0] && outcome.content[0].text)
           || "Tool execution failed";
-        if (exec && exec.token !== undefined && failedOutcomes) {
+        if (exec && canUseWeakKey(exec.token) && failedOutcomes) {
           failedOutcomes.set(exec.token, {
             isError: true,
             content: outcome.content,
@@ -378,9 +491,9 @@ export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, confi
         );
       }
 
-      const aborted = Boolean(signal && signal.aborted);
       const concluded = Boolean(turn && turn.settled && !turn.hasPendingOutput() && !turn.endError && !aborted);
-      if (concluded && exec && typeof exec.concludeTurn === "function") {
+      if (concluded && exec && typeof exec.concludeTurn === "function" && !concludedTurns.has(turn)) {
+        concludedTurns.add(turn);
         exec.concludeTurn();
       }
 
@@ -418,23 +531,46 @@ export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, confi
       };
     },
     get(name, scope) {
-      if (isAcpActive(scope || agent)) {
+      const target = agentFromScope(scope);
+      if (isAcpActive(target)) {
         return bridgedByName.get(name);
+      }
+      const effectiveScope = resolveFallbackScope(scope, target);
+      const fb = resolveFallbackRoot();
+      if (fb && typeof fb.get === "function") {
+        return fb.get(name, effectiveScope);
       }
       if (own.has(name)) return own.get(name);
       for (const source of sources) {
-        const found = source.get(name, scope);
+        const found = source.get(name, effectiveScope);
         if (found !== undefined) return found;
       }
       return undefined;
     },
     getAll(scope) {
-      if (isAcpActive(scope || agent)) {
+      const target = agentFromScope(scope);
+      if (isAcpActive(target)) {
         return bridgedList.slice();
       }
-      const list = [...own.values()];
+      const effectiveScope = resolveFallbackScope(scope, target);
+      const fb = resolveFallbackRoot();
+      if (fb && typeof fb.getAll === "function") {
+        return fb.getAll(effectiveScope);
+      }
+      const list = [];
+      const seen = new Set();
+      for (const tool of own.values()) {
+        if (tool && typeof tool.name === "string") seen.add(tool.name);
+        list.push(tool);
+      }
       for (const source of sources) {
-        list.push(...source.getAll(scope));
+        for (const tool of source.getAll(effectiveScope)) {
+          if (tool && typeof tool.name === "string") {
+            if (seen.has(tool.name)) continue;
+            seen.add(tool.name);
+          }
+          list.push(tool);
+        }
       }
       return list;
     }

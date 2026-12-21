@@ -38,7 +38,7 @@ function replyAnswers(answers) {
     const id = trimmed(item && item.id);
     if (id === "") continue;
     const selected = Array.isArray(item.selected)
-      ? item.selected.map((value) => String(value).trim()).filter(Boolean)
+      ? item.selected.filter((value) => typeof value === "string").map((value) => value.trim()).filter(Boolean)
       : [];
     const custom = trimmed(item.custom);
     if (selected.length > 0 || custom !== "") answered = true;

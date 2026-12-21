@@ -6,7 +6,7 @@ import { agentByPreset, listAgents } from "./agents.js";
 import { DUMMY_MODEL } from "./models.js";
 import { isObject, serviceOf, trimmed } from "../util.js";
 
-export const OUT_OF_SCOPE_CODE = "session/model-unavailable";
+const OUT_OF_SCOPE_CODE = "session/model-unavailable";
 export const AGENT_PRESET_SETTINGS_NS = "agent-preset-registry";
 const GUARDED = Symbol.for("dsh-acp-client.model-select-guard");
 const PRESET_GUARDED = Symbol.for("dsh-acp-client.preset-default-guard");
@@ -16,7 +16,7 @@ function providerMap(config = {}) {
   return Object.fromEntries(listAgents(config).map((a) => [a.id, a.provider]));
 }
 
-export function isAcpProvider(provider, config = {}) {
+function isAcpProvider(provider, config = {}) {
   return typeof provider === "string" && Object.hasOwn(providerMap(config), provider);
 }
 
@@ -32,7 +32,7 @@ export function scopeForPreset(presetId, config = {}) {
   return { type: "standard" };
 }
 
-export function isSelectionInScope(selection, scope, config = {}) {
+function isSelectionInScope(selection, scope, config = {}) {
   if (!isObject(selection)) return false;
   const provider = trimmed(selection.provider);
   if (provider === "") return false;
@@ -40,7 +40,7 @@ export function isSelectionInScope(selection, scope, config = {}) {
   return !isAcpProvider(provider, config);
 }
 
-export function assertSelectionInScope(selection, presetId, config = {}) {
+function assertSelectionInScope(selection, presetId, config = {}) {
   const scope = scopeForPreset(presetId, config);
   if (isSelectionInScope(selection, scope, config)) return selection;
   const provider = trimmed(selection && selection.provider);
@@ -109,17 +109,23 @@ export function workspaceOf(agent) {
 export function guardAgentModelSelect(agent, presetOfFn, config = {}) {
   if (!agent || !agent.model || typeof agent.model.select !== "function") return () => {};
   if (agent.model[GUARDED]) return () => {};
-  const original = agent.model.select.bind(agent.model);
-  const guarded = (selection) => {
+  const hadOwn = Object.prototype.hasOwnProperty.call(agent.model, "select");
+  const original = agent.model.select;
+  const guarded = function (selection) {
     const preset = typeof presetOfFn === "function" ? presetOfFn() : undefined;
     assertSelectionInScope(selection, preset, config);
-    return original(selection);
+    return original.call(this, selection);
   };
   guarded[GUARDED] = true;
   agent.model.select = guarded;
   agent.model[GUARDED] = true;
   return () => {
-    try { agent.model.select = original; } catch {}
+    try {
+      if (agent.model.select === guarded) {
+        if (hadOwn) agent.model.select = original;
+        else delete agent.model.select;
+      }
+    } catch {}
     try { delete agent.model[GUARDED]; } catch {}
   };
 }
@@ -244,7 +250,10 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
         if (cancelled || !sel || !trimmed(sel.provider) || !trimmed(sel.model) || isAcpProvider(sel.provider, config)) return;
         cancelRun = deferSelect(() => {
           cancelRun = undefined;
-          if (!cancelled) agent.model.select(sel);
+          if (cancelled) return;
+          const latest = typeof agent.model.current === "function" ? agent.model.current() : undefined;
+          if (latest && trimmed(latest.provider) !== "" && !isAcpProvider(latest.provider, config)) return;
+          agent.model.select(sel);
         });
       }).catch(() => {});
     }
@@ -344,9 +353,11 @@ export async function reconcileDefaultPreset(ctx, config = {}) {
 export function guardDefaultPresetResolution(agentPresets, { onFallback, config = {} } = {}) {
   if (!agentPresets || typeof agentPresets !== "object") return () => {};
   if (agentPresets[PRESET_GUARDED]) return () => {};
-  const origResolve = typeof agentPresets.resolve === "function" ? agentPresets.resolve.bind(agentPresets) : undefined;
-  const origMount = typeof agentPresets.mount === "function" ? agentPresets.mount.bind(agentPresets) : undefined;
+  const origResolve = typeof agentPresets.resolve === "function" ? agentPresets.resolve : undefined;
+  const origMount = typeof agentPresets.mount === "function" ? agentPresets.mount : undefined;
   if (!origResolve && !origMount) return () => {};
+  const hadOwnResolve = origResolve ? Object.prototype.hasOwnProperty.call(agentPresets, "resolve") : false;
+  const hadOwnMount = origMount ? Object.prototype.hasOwnProperty.call(agentPresets, "mount") : false;
 
   const fallbackIdOf = async () => {
     if (typeof agentPresets.list !== "function") return undefined;
@@ -364,38 +375,52 @@ export function guardDefaultPresetResolution(agentPresets, { onFallback, config 
     }
   };
 
+  let wrappedResolve;
   if (origResolve) {
-    agentPresets.resolve = async (id) => {
+    wrappedResolve = async function (id) {
       try {
-        return await origResolve(id);
+        return await origResolve.call(this, id);
       } catch (err) {
         if (id !== undefined || !isRecoverablePresetError(err)) throw err;
         const fallbackId = await fallbackIdOf();
         if (!fallbackId) throw err;
         notifyFallback();
-        return await origResolve(fallbackId);
+        return await origResolve.call(this, fallbackId);
       }
     };
+    agentPresets.resolve = wrappedResolve;
   }
 
+  let wrappedMount;
   if (origMount) {
-    agentPresets.mount = async (agentCtx, id) => {
+    wrappedMount = async function (agentCtx, id) {
       try {
-        return await origMount(agentCtx, id);
+        return await origMount.call(this, agentCtx, id);
       } catch (err) {
         if (id !== undefined || !isRecoverablePresetError(err)) throw err;
         const fallbackId = await fallbackIdOf();
         if (!fallbackId) throw err;
         notifyFallback();
-        return await origMount(agentCtx, fallbackId);
+        return await origMount.call(this, agentCtx, fallbackId);
       }
     };
+    agentPresets.mount = wrappedMount;
   }
 
   agentPresets[PRESET_GUARDED] = true;
   return () => {
-    try { if (origResolve) agentPresets.resolve = origResolve; } catch {}
-    try { if (origMount) agentPresets.mount = origMount; } catch {}
+    try {
+      if (wrappedResolve && agentPresets.resolve === wrappedResolve) {
+        if (hadOwnResolve) agentPresets.resolve = origResolve;
+        else delete agentPresets.resolve;
+      }
+    } catch {}
+    try {
+      if (wrappedMount && agentPresets.mount === wrappedMount) {
+        if (hadOwnMount) agentPresets.mount = origMount;
+        else delete agentPresets.mount;
+      }
+    } catch {}
     try { delete agentPresets[PRESET_GUARDED]; } catch {}
   };
 }
@@ -413,9 +438,9 @@ export function guardDefaultPresetResolution(agentPresets, { onFallback, config 
 export function guardAcpCompaction(ctx, config = {}) {
   const engine = serviceOf(ctx, "compaction");
   if (!engine || typeof engine !== "object" || engine[COMPACTION_GUARDED]) return () => {};
-  const agentPresets = serviceOf(ctx, "agentPresets");
   const isAcpAgent = (agent) => {
     if (!agent || typeof agent !== "object") return false;
+    const agentPresets = serviceOf(ctx, "agentPresets");
     return isAcpPreset(presetOf(agent, agentPresets), config);
   };
   const patches = [];
@@ -430,7 +455,7 @@ export function guardAcpCompaction(ctx, config = {}) {
     };
     try {
       engine[name] = wrapped;
-      patches.push({ name, original, hadOwn });
+      patches.push({ name, original, hadOwn, wrapped });
     } catch {}
   }
   if (patches.length === 0) return () => {};
@@ -438,8 +463,10 @@ export function guardAcpCompaction(ctx, config = {}) {
   return () => {
     for (const patch of patches) {
       try {
-        if (patch.hadOwn) engine[patch.name] = patch.original;
-        else delete engine[patch.name];
+        if (engine[patch.name] === patch.wrapped) {
+          if (patch.hadOwn) engine[patch.name] = patch.original;
+          else delete engine[patch.name];
+        }
       } catch {}
     }
     try { delete engine[COMPACTION_GUARDED]; } catch {}

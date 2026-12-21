@@ -459,9 +459,8 @@ test("web client registers composer live stats, settings updates & header badge 
     registered.map((r) => `${r.meta.name}:${r.meta.id || r.meta.key}`),
     [
       "conversation.composer.dock:acp-live-stats",
-      "settings.section:acp-updates",
-      "settings.section.icon:acp-updates",
       "plugins.bundle.config:dsh-acp-client",
+      "conversation.session.header.utilities:acp-quota",
       "conversation.session.header.utilities:acp-update-badge"
     ]
   );

@@ -51,7 +51,7 @@ try {
 
 const DEFAULT_PLAN_ID = "default";
 
-export const PARENT_TOOL_CALL_KEYS = Object.freeze([
+const PARENT_TOOL_CALL_KEYS = Object.freeze([
   "codebuddy.ai/parentToolCallId",
   "parentToolCallId",
   "parent_tool_call_id",
@@ -93,7 +93,7 @@ function hasOwn(obj, key) {
   return isObject(obj) && Object.hasOwn(obj, key);
 }
 
-function toolField(update, key) {
+export function toolField(update, key) {
   const nested = isObject(update) && isObject(update.toolCall) ? update.toolCall : undefined;
   if (isObject(update) && Object.hasOwn(update, key)) return update[key];
   if (nested && Object.hasOwn(nested, key)) return nested[key];
@@ -141,11 +141,13 @@ function parseToolContentItem(item) {
 }
 
 function recoverToolContent(raw, parsedContent, contentExplicit) {
-  if (contentExplicit && parsedContent === null) return null;
   const rawContent = toolField(raw, "content");
+  if (contentExplicit && (parsedContent === null || rawContent === null)) return null;
   if (Array.isArray(rawContent)) return rawContent.map(parseToolContentItem);
   if (Array.isArray(parsedContent)) return parsedContent.map(parseToolContentItem);
-  return parsedContent;
+  if (isObject(rawContent)) return parseToolContentItem(rawContent);
+  if (isObject(parsedContent)) return parseToolContentItem(parsedContent);
+  return parsedContent !== undefined ? parsedContent : rawContent;
 }
 
 /**
@@ -190,8 +192,19 @@ export function extractParentToolCallId(meta) {
 export function collectMeta(...sources) {
   const objs = sources.filter((m) => isObject(m));
   if (objs.length === 0) return undefined;
-  if (objs.length === 1) return objs[0];
-  return Object.assign({}, ...objs);
+  const out = {};
+  for (const src of objs) {
+    for (const key of Object.keys(src)) {
+      if (key === "__proto__") continue;
+      Object.defineProperty(out, key, {
+        value: src[key],
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
+    }
+  }
+  return out;
 }
 
 function isUnknownKind(kind, parsed, raw) {
@@ -215,11 +228,29 @@ function isUnknownKind(kind, parsed, raw) {
   return true;
 }
 
+const FAST_TEXT_CHUNK_KINDS = new Set([
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "user_message_chunk"
+]);
+
+function isFastTextContent(content) {
+  if (typeof content === "string") return true;
+  if (isObject(content)) return content.type === "text" && typeof content.text === "string";
+  if (Array.isArray(content)) {
+    return content.every((item) => isObject(item) && item.type === "text" && typeof item.text === "string");
+  }
+  return false;
+}
+
 export function parseSessionUpdate(update) {
   if (!isObject(update)) {
     return { kind: "", parsed: null, raw: update, source: null, ignored: true };
   }
   const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+  if (FAST_TEXT_CHUNK_KINDS.has(kind) && isFastTextContent(update.content)) {
+    return { kind, parsed: update, raw: update, source: "fast-chunk", ignored: false };
+  }
   const v2 = v2Schema.zSessionUpdate.safeParse(update);
   let parsed = null;
   let source = null;
@@ -240,14 +271,32 @@ export function parseSessionUpdate(update) {
   }
 
   if (kind === "tool_call" || kind === "tool_call_update") {
-    const contentExplicit = (isObject(parsed) && Object.hasOwn(parsed, "content"))
-      || Object.hasOwn(update, "content")
-      || (isObject(update.toolCall) && Object.hasOwn(update.toolCall, "content"));
+    const hasTopParsed = isObject(parsed) && Object.hasOwn(parsed, "content");
+    const hasNestedParsed = isObject(parsed) && isObject(parsed.toolCall) && Object.hasOwn(parsed.toolCall, "content");
+    const hasTopRaw = Object.hasOwn(update, "content");
+    const hasNestedRaw = isObject(update.toolCall) && Object.hasOwn(update.toolCall, "content");
+    const contentExplicit = hasTopParsed || hasNestedParsed || hasTopRaw || hasNestedRaw;
     if (contentExplicit) {
-      parsed = {
-        ...parsed,
-        content: recoverToolContent(update, parsed.content, Object.hasOwn(parsed, "content") && parsed.content === null)
-      };
+      const parsedContent = hasTopParsed
+        ? parsed.content
+        : (hasNestedParsed ? parsed.toolCall.content : undefined);
+      const recovered = recoverToolContent(update, parsedContent, true);
+      if (recovered !== undefined) {
+        if (!hasTopRaw && !hasTopParsed && (hasNestedRaw || hasNestedParsed)) {
+          parsed = {
+            ...parsed,
+            toolCall: {
+              ...(isObject(parsed.toolCall) ? parsed.toolCall : (isObject(update.toolCall) ? update.toolCall : {})),
+              content: recovered
+            }
+          };
+        } else {
+          parsed = {
+            ...parsed,
+            content: recovered
+          };
+        }
+      }
     }
   }
 
@@ -339,7 +388,11 @@ function toolEventFromUpdate(update, kind) {
     event.content = item !== undefined ? [item] : [];
   } else if (hasOwn(update, "content") || (isObject(update) && isObject(update.toolCall) && hasOwn(update.toolCall, "content"))) {
     const content = toolField(update, "content");
-    event.content = content === null ? null : (Array.isArray(content) ? content.map(parseToolContentItem) : content);
+    event.content = content === null
+      ? null
+      : (Array.isArray(content)
+        ? content.map(parseToolContentItem)
+        : (isObject(content) ? parseToolContentItem(content) : content));
   }
 
   const linked = extractLinkedSessionIds(event.content);
@@ -480,7 +533,7 @@ export function mergeToolContent(target, event) {
     changed = true;
   }
   if (Object.hasOwn(event, "rawOutput")) {
-    const val = typeof event.rawOutput === "string" ? tailOutput(event.rawOutput) : event.rawOutput;
+    const val = tailOutput(event.rawOutput);
     if (target.rawOutput !== val) {
       target.rawOutput = val;
       changed = true;

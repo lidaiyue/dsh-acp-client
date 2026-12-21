@@ -6,8 +6,6 @@
 
 `dsh-acp-client` 通过官方 [ACP](https://agentclientprotocol.com)（stdio）把本机 CodeBuddy、Claude、Codex、Grok、Antigravity、Kimi、GLM、MiniMax、Qwen CLI 接入 DeepSeek Harness Web。
 
-![在 DSH Web 中使用 Codex 预设](https://raw.githubusercontent.com/lidaiyue/dsh-acp-client/main/screenshots/acp-codex.png)
-
 ## 前提
 
 先在终端用对应官方 CLI 登录一次；会话需指定工作区目录。
@@ -51,6 +49,8 @@ dsh plugin --profile web add dsh-acp-client@latest
 - **会话恢复**：刷新或重启后自动恢复原 ACP 会话（支持的前提下）。
 - **一键更新**：可在 **设置 → ACP 更新** 检查并更新插件及各 CLI / 适配器。
 - **安全**：仅在会话为 `danger-full-access` 时跳过普通工具确认；不记录 `env` 值。
+- **订阅额度卡片**：会话标题栏为每个已启用的 ACP 预设显示一张额度/用量芯片，禁用的预设不显示。
+
 
 ## 配置
 

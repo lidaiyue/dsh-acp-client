@@ -2,8 +2,35 @@
  * Shared pure utilities and output-size guards.
  */
 
-export const MAX_OUTPUT = 64 * 1024;
-export const MAX_CONTENT_ITEMS = 256;
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+const MAX_OUTPUT = 64 * 1024;
+const MAX_CONTENT_ITEMS = 256;
+const MAX_PINNED_ITEMS = 32;
+
+export function readJsonObjectSync(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return isObject(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function writeJsonAtomic(file, obj) {
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    const payload = JSON.stringify(obj, null, 2) + "\n";
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(tmp, file);
+  } catch {
+    try { await unlink(tmp); } catch {}
+  }
+}
 
 export function isObject(value) {
   return value !== undefined && value !== null && typeof value === "object" && !Array.isArray(value);
@@ -77,9 +104,13 @@ export function isAbs(path) {
 
 export function redact(text) {
   return String(text ?? "")
-    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/[A-Za-z0-9-_]{24,}\.[A-Za-z0-9-_]{10,}\.[A-Za-z0-9-_]{10,}/g, "[redacted-token]")
-    .replace(/(api[_-]?key|token|secret|authorization)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/\b(Bearer|Basic)\s+[^\s"',;]+/gi, "$1 [redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted-token]")
+    .replace(/[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[redacted-token]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{8,})/g, "[redacted-key]")
+    .replace(/([?&](?:api[_-]?key|access_token|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")
+    .replace(/("(?:api[_-]?key|access[_-]?token|token|secret|password|authorization)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
+    .replace(/("?(?:api[_-]?key|access[_-]?token|token|secret|password|authorization)"?\s*[:=]\s*)(?!Bearer \[redacted\]|Basic \[redacted\]|"\[redacted\]"|\[redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)/gi, "$1[redacted]")
     .slice(0, 400);
 }
 
@@ -93,23 +124,28 @@ export function tailText(text, max = MAX_OUTPUT) {
   const buf = Buffer.from(value, "utf8");
   if (buf.length <= limit) return value;
   const mark = Buffer.from("…", "utf8");
-  let start = Math.max(0, buf.length - limit);
+  if (limit < mark.length) return "";
+  if (limit === mark.length) return "…";
+  const keepMax = limit - mark.length;
+  let start = Math.max(0, buf.length - keepMax);
   while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
-  const tail = buf.subarray(start);
-  const keep = limit > mark.length ? tail.subarray(Math.max(0, tail.length - (limit - mark.length))) : tail;
-  let cut = 0;
-  while (cut < keep.length && (keep[cut] & 0xc0) === 0x80) cut += 1;
-  return "…" + keep.subarray(cut).toString("utf8");
+  return "…" + buf.subarray(start).toString("utf8");
 }
 
 function itemTextBytes(item) {
   if (typeof item === "string") return Buffer.byteLength(item, "utf8");
+  if (Array.isArray(item)) {
+    let total = 0;
+    for (const child of item) total += itemTextBytes(child);
+    return total;
+  }
   if (!isObject(item)) return 0;
   let total = 0;
-  for (const key of ["text", "output", "rawOutput"]) {
+  for (const key of ["text", "output", "rawOutput", "oldText", "newText", "old_text", "new_text", "path"]) {
     if (typeof item[key] === "string") total += Buffer.byteLength(item[key], "utf8");
   }
   if (item.content !== undefined) total += itemTextBytes(item.content);
+  if (Array.isArray(item.changes)) total += itemTextBytes(item.changes);
   return total;
 }
 
@@ -125,12 +161,23 @@ export function tailOutput(value, max = MAX_OUTPUT) {
   if (Array.isArray(value)) {
     const limit = typeof max === "number" && Number.isFinite(max) && max >= 0 ? Math.floor(max) : MAX_OUTPUT;
     const trimmedItems = value.map((item) => tailOutput(item, limit));
-    const pinned = [];
+    const pinnedRaw = [];
     const others = [];
     for (let i = 0; i < trimmedItems.length; i += 1) {
-      if (isProtectedContentItem(trimmedItems[i])) pinned.push({ i, item: trimmedItems[i] });
+      if (isProtectedContentItem(trimmedItems[i])) pinnedRaw.push({ i, item: trimmedItems[i] });
       else others.push({ i, item: trimmedItems[i] });
     }
+    const pinned = [];
+    let pinnedBytes = 0;
+    for (let idx = pinnedRaw.length - 1; idx >= 0; idx -= 1) {
+      if (pinned.length >= MAX_PINNED_ITEMS) break;
+      const entry = pinnedRaw[idx];
+      const size = itemTextBytes(entry.item);
+      if (pinned.length > 0 && pinnedBytes + size > limit) break;
+      pinnedBytes += size;
+      pinned.push(entry);
+    }
+    pinned.reverse();
     const kept = [];
     let bytes = 0;
     const maxOthers = Math.max(1, MAX_CONTENT_ITEMS - pinned.length);

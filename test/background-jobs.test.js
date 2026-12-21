@@ -817,3 +817,49 @@ test("ensureAcpJobController falls back to inject when jobs is not immediately r
   assert.equal(injected, 1);
   assert.equal(attached, 1);
 });
+
+test("BackgroundJobs preserves numeric exitCode on JobOutcome, avoids echoing label into progress, and passes allowedRoots", async () => {
+  await withTempDir(async (workspaceDir) => {
+    const jobs = createMemoryJobs();
+    const host = { agentId: "grok", sessionId: "root" };
+    const bridge = attachBackgroundJobs(host, {
+      jobs,
+      owner: "dsh-1",
+      allowedRoots: [workspaceDir]
+    });
+
+    // Non-zero terminal exit code must be exposed as outcome.exitCode so DSH renders failed status.
+    feed(bridge, { sessionUpdate: "terminal_update", terminalId: "t-fail", command: "npm run lint" });
+    feed(bridge, { sessionUpdate: "state_update", state: "running", background: [{ type: "terminal", terminalId: "t-fail" }] });
+    const termRec = [...jobs.records.values()][0];
+    assert.equal(termRec.progress, "", "terminal start should not duplicate label into progress");
+
+    feed(bridge, { sessionUpdate: "terminal_update", terminalId: "t-fail", exitStatus: { exitCode: 2 } });
+    await flush();
+    assert.equal(termRec.status, "completed");
+    assert.equal(termRec.outcome.exitCode, 2);
+    assert.equal(termRec.outcome.detail, "exit code: 2");
+
+    // Grok task with workspace-local output_file tails via allowedRoots and exposes exitCode.
+    const wsOut = join(workspaceDir, "bg.log");
+    writeFileSync(wsOut, "line1\n", "utf8");
+    feed(bridge, {
+      sessionUpdate: "task_backgrounded",
+      task_id: "g-fail",
+      command: "pytest",
+      output_file: wsOut
+    });
+    const grokRec = [...jobs.records.values()][1];
+    assert.equal(grokRec.progress, "");
+    assert.equal(grokRec.chunks.map((c) => c.text).join(""), "line1\n");
+
+    feed(bridge, {
+      sessionUpdate: "task_completed",
+      task_snapshot: { task_id: "g-fail", command: "pytest", exit_code: 1, completed: true }
+    });
+    await flush();
+    assert.equal(grokRec.status, "completed");
+    assert.equal(grokRec.outcome.exitCode, 1);
+    assert.equal(grokRec.outcome.detail, "exit code: 1");
+  });
+});

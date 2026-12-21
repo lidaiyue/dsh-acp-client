@@ -43,11 +43,53 @@ export function isWeakSubagentLabel(value) {
   return WEAK_SUBAGENT_LABELS.has(t.toLowerCase()) || WEAK_SUBAGENT_LABEL_RE.test(t);
 }
 
-export function firstUsefulLine(text, max = 80) {
+const MAX_DIFF_TEXT_CHARS = 256 * 1024;
+const RAW_HEAD_MATCH_CHARS = 4096;
+
+function capDiffText(value, max = MAX_DIFF_TEXT_CHARS) {
+  if (typeof value !== "string" || value.length <= max) return value;
+  let end = max;
+  const code = value.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return `${value.slice(0, end)}\n…[truncated]`;
+}
+
+function extractRawOutputHead(entry, maxChars = RAW_HEAD_MATCH_CHARS) {
+  if (!isObject(entry)) return "";
+  if (typeof entry.rawOutput === "string" && entry.rawOutput.trim() !== "") return entry.rawOutput.slice(0, maxChars);
+  if (isObject(entry.rawOutput)) {
+    const direct = firstString(entry.rawOutput, ["output", "Output", "stdout", "text", "result", "Result", "message", "Message"]);
+    if (direct !== "") return direct.slice(0, maxChars);
+  }
+  const content = Array.isArray(entry.content) ? entry.content : [];
+  const parts = [];
+  let total = 0;
+  for (const item of content) {
+    if (!isObject(item) || item.type === "diff" || item.type === "session") continue;
+    let part = "";
+    if (typeof item.text === "string") part = item.text;
+    else if (item.type === "terminal" && typeof item.output === "string" && item.output !== "") part = item.output;
+    else if (isObject(item.content) && typeof item.content.text === "string") part = item.content.text;
+    if (part !== "") {
+      parts.push(part);
+      total += part.length;
+      if (total >= maxChars) break;
+    }
+  }
+  return parts.join("\n").slice(0, maxChars);
+}
+
+function firstUsefulLine(text, max = 80) {
   if (typeof text !== "string") return "";
   const line = text.trim().split(/\r?\n/, 1)[0].trim();
   if (line === "") return "";
-  return line.length <= max ? line : line.slice(0, Math.max(1, max - 1)).trimEnd() + "…";
+  if (line.length <= max) return line;
+  let end = Math.max(1, max - 1);
+  if (end < line.length) {
+    const code = line.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end = Math.max(1, end - 1);
+  }
+  return line.slice(0, end).trimEnd() + "…";
 }
 
 export function looksLikeToolName(value) {
@@ -133,7 +175,7 @@ export function extractTodosFromCall(entry, mappedCall) {
   return undefined;
 }
 
-export function formatTodoSummary(todos) {
+function formatTodoSummary(todos) {
   const list = Array.isArray(todos) ? todos : [];
   let pending = 0;
   let inProgress = 0;
@@ -146,7 +188,7 @@ export function formatTodoSummary(todos) {
   return `Updated todo list: ${pending} pending, ${inProgress} in progress, ${completed} completed.`;
 }
 
-export function incrementalTodoKind(entry) {
+function incrementalTodoKind(entry) {
   if (!isObject(entry)) return "";
   const name = trimmed(entry.name);
   const title = trimmed(entry.title);
@@ -167,15 +209,25 @@ export function createTaskBoard() {
   return { items: new Map(), nextId: 1 };
 }
 
+function firstTaskId(obj, keys) {
+  if (!isObject(obj)) return "";
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim() !== "") return val.trim();
+    if (typeof val === "number" && Number.isFinite(val)) return String(val);
+  }
+  return "";
+}
+
 export function applyIncrementalTodo(board, entry) {
   const kind = incrementalTodoKind(entry);
   if (!board || !board.items || kind === "") return [];
   const input = isObject(entry && entry.rawInput) ? entry.rawInput : {};
-  const outText = extractOutputText(entry);
+  const outText = extractRawOutputHead(entry);
 
   if (kind === "create") {
     const outIdMatch = outText.match(/Task\s*#([A-Za-z0-9_-]+)/i);
-    const id = firstString(input, ["taskId", "task_id", "id"])
+    const id = firstTaskId(input, ["taskId", "task_id", "id"])
       || (outIdMatch ? outIdMatch[1] : "")
       || String(board.nextId);
     const num = Number(id);
@@ -188,7 +240,7 @@ export function applyIncrementalTodo(board, entry) {
     if (content !== "") board.items.set(id, { id, content, status });
   } else if (kind === "update") {
     const outIdMatch = outText.match(/(?:Updated\s+)?task\s*#([A-Za-z0-9_-]+)/i);
-    const id = firstString(input, ["taskId", "task_id", "id"]) || (outIdMatch ? outIdMatch[1] : "");
+    const id = firstTaskId(input, ["taskId", "task_id", "id"]) || (outIdMatch ? outIdMatch[1] : "");
     const rawStatus = trimmed(input.status).toLowerCase();
     if (rawStatus === "deleted" || rawStatus === "removed" || rawStatus === "delete") {
       if (id !== "") board.items.delete(id);
@@ -204,7 +256,7 @@ export function applyIncrementalTodo(board, entry) {
     }
   } else if (kind === "delete") {
     const outIdMatch = outText.match(/task\s*#([A-Za-z0-9_-]+)/i);
-    const id = firstString(input, ["taskId", "task_id", "id"]) || (outIdMatch ? outIdMatch[1] : "");
+    const id = firstTaskId(input, ["taskId", "task_id", "id"]) || (outIdMatch ? outIdMatch[1] : "");
     if (id !== "") board.items.delete(id);
   }
 
@@ -416,10 +468,16 @@ export function mapToolCall(entry) {
     : "acp-tool";
   const name = isOfficialSubagentTool(entry) ? "subagent" : detectOfficialName(entry || {});
   const args = buildOfficialArgs(name, entry || {});
-  return { id, name, arguments: JSON.stringify(args) };
+  let serialized = "{}";
+  try {
+    serialized = JSON.stringify(args);
+  } catch {
+    serialized = "{}";
+  }
+  return { id, name, arguments: serialized };
 }
 
-export function extractOfficialDiffs(content) {
+function extractOfficialDiffs(content) {
   const items = Array.isArray(content) ? content : [];
   const diffs = [];
   for (const item of items) {
@@ -433,8 +491,8 @@ export function extractOfficialDiffs(content) {
         if (path === "" && typeof newText !== "string") continue;
         diffs.push({
           path: path || "file",
-          oldText: typeof oldText === "string" ? oldText : null,
-          newText: typeof newText === "string" ? newText : ""
+          oldText: typeof oldText === "string" ? capDiffText(oldText) : null,
+          newText: typeof newText === "string" ? capDiffText(newText) : ""
         });
       }
       continue;
@@ -448,8 +506,8 @@ export function extractOfficialDiffs(content) {
     if (typeof newText !== "string" && typeof oldText !== "string") continue;
     diffs.push({
       path: path || "file",
-      oldText: typeof oldText === "string" ? oldText : null,
-      newText: typeof newText === "string" ? newText : ""
+      oldText: typeof oldText === "string" ? capDiffText(oldText) : null,
+      newText: typeof newText === "string" ? capDiffText(newText) : ""
     });
   }
   return diffs;
@@ -508,11 +566,16 @@ export function mapToolResult(entry, mappedCall) {
   if (diffs.length > 0) meta.diffs = diffs;
 
   // Link subagent tool card to its mirrored DSH child session (read-only subagentchat).
+  // DSH 0.3 `subagentDetails()` requires `meta.kind === "activation"` with `name` or `subagentId`.
   const subagentId = trimmed(entry && entry.subagentId);
+  const activationName = trimmed(entry && entry.activationName);
   if (subagentId !== "") {
+    meta.kind = "activation";
     meta.subagentId = subagentId;
-    const name = trimmed(entry && entry.activationName);
-    if (name !== "") meta.name = name;
+    if (activationName !== "") meta.name = activationName;
+  } else if (mappedCall && mappedCall.name === "subagent" && activationName !== "") {
+    meta.kind = "activation";
+    meta.name = activationName;
   }
 
   if (Object.keys(meta).length > 0) result.meta = meta;

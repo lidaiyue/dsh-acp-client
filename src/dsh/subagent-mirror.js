@@ -20,12 +20,14 @@
 import { randomUUID } from "node:crypto";
 import { isAbs, str, trimmed } from "../util.js";
 import { extractTodosFromCall } from "./tool-mapper.js";
+import { buildToolResultMessage as createToolResultMessage } from "./tool-executor.js";
 
-export const SUBAGENT_DESCRIPTOR_VERSION = 3;
+const SUBAGENT_DESCRIPTOR_VERSION = 3;
 const PERSIST_WAIT_MS = 2000;
 const DEFAULT_STREAM_FLUSH_INTERVAL_MS = 1500;
 const STREAM_FLUSH_TEXT_MIN_CHARS = 120;
 const STREAM_FLUSH_THOUGHT_MIN_CHARS = 240;
+const MAX_EMITTED_TEXT_TRACK_CHARS = 64 * 1024;
 
 const SURFACE_TYPES = new Set([
   "system/message",
@@ -51,13 +53,17 @@ function textBlock(text) {
   return { type: "text", text: str(text) };
 }
 
+const SESSION_APPEND_LISTENERS = new WeakMap();
+
 function appendSafe(session, type, data, opts, warn) {
   if (!session || typeof session.append !== "function") return undefined;
   try {
-    if (SURFACE_TYPES.has(type)) {
-      return session.append(type, data, opts && typeof opts === "object" ? opts : { surfaceOp: "append" });
-    }
-    return session.append(type, data);
+    const res = SURFACE_TYPES.has(type)
+      ? session.append(type, data, opts && typeof opts === "object" ? opts : { surfaceOp: "append" })
+      : session.append(type, data);
+    const listener = SESSION_APPEND_LISTENERS.get(session);
+    if (listener) listener(res, type);
+    return res;
   } catch (err) {
     if (typeof warn === "function") warn(`subagent mirror append "${type}" failed: ${err && err.message ? err.message : String(err)}`);
     return undefined;
@@ -141,16 +147,6 @@ async function readStoredCount(file) {
   }
 }
 
-export function preferFinalText(primary, streamed) {
-  const a = trimmed(primary);
-  const b = trimmed(streamed);
-  if (a === "") return b;
-  if (b === "") return a;
-  if (a === b || a.includes(b)) return a;
-  if (b.includes(a)) return b;
-  return a;
-}
-
 function buildAssistantMessage(thought, text, toolCalls) {
   const content = [];
   if (trimmed(thought) !== "") content.push({ type: "reasoning", text: thought });
@@ -183,14 +179,7 @@ function buildUserMessage(text) {
 
 function buildToolResultMessage(callId, content, isError) {
   const blocks = Array.isArray(content) && content.length > 0 ? content : [textBlock("")];
-  return {
-    id: randomUUID(),
-    role: "tool",
-    source: { kind: "tool", callId },
-    toolCallId: callId,
-    content: blocks,
-    isError: Boolean(isError)
-  };
+  return createToolResultMessage({ callId, content: blocks, isError });
 }
 
 export function startMirroredSubagent(options = {}) {
@@ -221,6 +210,8 @@ export function startMirroredSubagent(options = {}) {
 
     const parentAgent = options.parentAgent;
     const parentSession = (parentAgent && parentAgent.session) || options.parentSession || undefined;
+    const statusCtx = options.ctx || (parentAgent && parentAgent.ctx) || undefined;
+    const onStatusChange = typeof options.onStatusChange === "function" ? options.onStatusChange : undefined;
     const name = trimmed(options.name) || "agent";
     const label = trimmed(options.label) || name;
     const agentLabel = trimmed(options.agentLabel);
@@ -247,7 +238,20 @@ export function startMirroredSubagent(options = {}) {
     let detachSession = null;
     let initReady = false;
     let initFailed = false;
+    let runningEmitted = false;
     const pendingOps = [];
+
+    function emitStatus(running) {
+      const next = Boolean(running);
+      if (next === runningEmitted) return;
+      runningEmitted = next;
+      if (onStatusChange) {
+        try { onStatusChange(resolvedId, next); } catch {}
+      }
+      if (statusCtx && typeof statusCtx.emit === "function") {
+        try { statusCtx.emit("api-session/status", resolvedId, next); } catch {}
+      }
+    }
 
     function emitDescriptorAndCatalog(targetSession, id) {
       // Official v3 one-shot descriptor on child + v1 one-shot catalog fact on parent.
@@ -306,6 +310,7 @@ export function startMirroredSubagent(options = {}) {
         } catch (err) {
           initFailed = true;
           pendingOps.length = 0;
+          emitStatus(false);
           if (typeof detach === "function") {
             try { detach(); } catch {}
           }
@@ -331,6 +336,31 @@ export function startMirroredSubagent(options = {}) {
     let persistScheduled = false;
     let persistClosed = false;
     let persistChain = Promise.resolve();
+    let pendingPersistEvents = [];
+    let pendingBaseCount = 0;
+
+    const recordPending = (event) => {
+      if (!persistence || persistClosed || !event || typeof event !== "object" || !event.type || event.type === "session") return;
+      pendingPersistEvents.push(event);
+    };
+
+    if (persistence && session && typeof session === "object") {
+      // Capture any descriptor already appended during synchronous legacy setup.
+      pendingPersistEvents = eventLogOf(session);
+      pendingBaseCount = 0;
+      const targetSession = session;
+      SESSION_APPEND_LISTENERS.set(targetSession, (res, type) => {
+        if (!persistence || persistClosed || pendingPersistEvents === null) return;
+        if (res && typeof res === "object" && res.type) {
+          recordPending(res);
+        } else if (Array.isArray(targetSession.events) && targetSession.events.length > 0) {
+          const last = targetSession.events[targetSession.events.length - 1];
+          if (last && last.type === type) recordPending(last);
+        } else {
+          pendingPersistEvents = null;
+        }
+      });
+    }
 
     async function acquireFile() {
       if (persistFile && !persistClosed) return persistFile;
@@ -342,10 +372,12 @@ export function startMirroredSubagent(options = {}) {
       try {
         persistFile = await persistence.create(header, opts);
         persistedCount = 0;
+        pendingBaseCount = 0;
       } catch (err) {
         if (!isAlreadyExists(err) || typeof persistence.open !== "function") throw err;
         persistFile = await persistence.open(header.id, "write");
         persistedCount = await readStoredCount(persistFile);
+        pendingPersistEvents = null;
       }
       return persistFile;
     }
@@ -356,16 +388,28 @@ export function startMirroredSubagent(options = {}) {
         if (persistClosed) return;
         file = await acquireFile();
         if (file) {
-          const events = eventLogOf(session);
-          const batch = events.slice(persistedCount);
+          let batch;
+          if (Array.isArray(pendingPersistEvents)) {
+            const skip = Math.max(0, persistedCount - pendingBaseCount);
+            batch = skip > 0 ? pendingPersistEvents.slice(skip) : pendingPersistEvents;
+            pendingPersistEvents = [];
+            pendingBaseCount = persistedCount + batch.length;
+          } else {
+            const events = eventLogOf(session);
+            batch = events.slice(persistedCount);
+            pendingPersistEvents = [];
+            pendingBaseCount = events.length;
+          }
           if (batch.length > 0 && typeof file.append === "function") {
             await file.append(batch);
             persistedCount += batch.length;
+            pendingBaseCount = persistedCount;
           }
           if (typeof file.flush === "function") await file.flush();
         }
       } catch {
         // Best-effort persistence: never stall parent turn.
+        pendingPersistEvents = null;
       } finally {
         if (closeFile && !persistClosed) {
           persistClosed = true;
@@ -419,13 +463,54 @@ export function startMirroredSubagent(options = {}) {
     let closePromise = null;
     let pendingThought = "";
     let pendingText = "";
-    let emittedAssistantTextInTurn = "";
+    let emittedAssistantTail = "";
+    let emittedAssistantChars = 0;
+    let emittedAssistantTruncated = false;
     let turnHasActivity = false;
     let streamFlushTimer = null;
     const streamFlushIntervalMs = Number.isFinite(options.streamFlushIntervalMs)
       ? Math.max(0, Number(options.streamFlushIntervalMs))
       : DEFAULT_STREAM_FLUSH_INTERVAL_MS;
     const toolCalls = new Map();
+
+    function recordEmittedAssistantText(text) {
+      if (typeof text !== "string" || text === "") return;
+      emittedAssistantChars += text.length;
+      if (emittedAssistantTail.length + text.length <= MAX_EMITTED_TEXT_TRACK_CHARS) {
+        emittedAssistantTail += text;
+      } else {
+        emittedAssistantTruncated = true;
+        const combined = emittedAssistantTail + text;
+        emittedAssistantTail = combined.slice(combined.length - MAX_EMITTED_TEXT_TRACK_CHARS);
+      }
+    }
+
+    function unemittedDeltaFromText(rawText) {
+      if (typeof rawText !== "string" || rawText === "") return "";
+      if (emittedAssistantChars === 0) return rawText;
+      const tText = trimmed(rawText);
+      if (tText === "") return "";
+
+      if (!emittedAssistantTruncated) {
+        const emitted = emittedAssistantTail;
+        if (rawText.startsWith(emitted)) return rawText.slice(emitted.length);
+        const tEmitted = trimmed(emitted);
+        if (tEmitted !== "") {
+          if (tEmitted === tText || emitted.includes(tText)) return "";
+          if (tText.startsWith(tEmitted)) return tText.slice(tEmitted.length);
+        }
+        return rawText;
+      }
+
+      if (rawText.length >= emittedAssistantChars) {
+        const tailStart = emittedAssistantChars - emittedAssistantTail.length;
+        if (rawText.slice(tailStart, emittedAssistantChars) === emittedAssistantTail) {
+          return rawText.slice(emittedAssistantChars);
+        }
+      }
+      if (emittedAssistantTail.includes(tText)) return "";
+      return rawText;
+    }
 
     function clearStreamFlushTimer() {
       if (streamFlushTimer !== null) {
@@ -453,7 +538,9 @@ export function startMirroredSubagent(options = {}) {
       step = 1;
       pendingThought = "";
       pendingText = "";
-      emittedAssistantTextInTurn = "";
+      emittedAssistantTail = "";
+      emittedAssistantChars = 0;
+      emittedAssistantTruncated = false;
       turnHasActivity = false;
       toolCalls.clear();
       clearStreamFlushTimer();
@@ -467,6 +554,7 @@ export function startMirroredSubagent(options = {}) {
           appendSafe(session, "user/message", buildUserMessage(promptBody), { surfaceOp: "append" }, logWarn);
         }
         appendSafe(session, "step/start", { turn: openTurn, step: openStep }, undefined, logWarn);
+        emitStatus(true);
       });
       kickPersist();
     }
@@ -481,7 +569,7 @@ export function startMirroredSubagent(options = {}) {
       const msg = buildAssistantMessage(thought, text);
       if (!msg) return;
       turnHasActivity = true;
-      if (text !== "") emittedAssistantTextInTurn += text;
+      if (text !== "") recordEmittedAssistantText(text);
       const curTurn = turn;
       const curStep = step;
       const stream = buildAssistantStream(text);
@@ -507,6 +595,14 @@ export function startMirroredSubagent(options = {}) {
       ready: initPromise,
       get session() {
         return session;
+      },
+
+      isTurnOpen() {
+        return turnOpen;
+      },
+
+      hasActivity() {
+        return turnHasActivity || pendingText !== "" || pendingThought !== "" || toolCalls.size > 0;
       },
 
       appendUserMessage(text, { append = false } = {}) {
@@ -559,7 +655,7 @@ export function startMirroredSubagent(options = {}) {
           const text = pendingText;
           pendingThought = "";
           pendingText = "";
-          if (text !== "") emittedAssistantTextInTurn += text;
+          if (text !== "") recordEmittedAssistantText(text);
           turnHasActivity = true;
 
           const toolName = trimmed(mappedCall.name) || "unknown";
@@ -627,22 +723,41 @@ export function startMirroredSubagent(options = {}) {
         if (closed || !turnOpen) return;
         const curTurn = turn;
         const curStep = step;
-        const finalBody = preferFinalText(text, pendingText);
-        // Avoid duplicating text already flushed earlier in the same turn.
-        const shouldEmitText = finalBody !== "" && (!emittedAssistantTextInTurn || !emittedAssistantTextInTurn.includes(finalBody));
+        const rawText = typeof text === "string" ? text : "";
+        const failureMessage = trimmed(rawText) || trimmed(pendingText);
+        const delta = unemittedDeltaFromText(rawText);
+        const tDelta = trimmed(delta);
+        const tPending = trimmed(pendingText);
+
+        let finalEmitText = "";
+        if (tPending === "") {
+          finalEmitText = tDelta !== "" ? delta : "";
+        } else if (tDelta === "") {
+          finalEmitText = pendingText;
+        } else if (delta.includes(tPending) || tDelta.includes(tPending)) {
+          finalEmitText = delta;
+        } else if (pendingText.includes(tDelta) || tPending.includes(tDelta)) {
+          finalEmitText = pendingText;
+        } else {
+          finalEmitText = `${pendingText.trimEnd()}\n\n${delta.trimStart()}`;
+        }
+
+        const shouldEmitText = trimmed(finalEmitText) !== "";
         let assistantEvent = null;
         if (shouldEmitText || trimmed(pendingThought) !== "") {
           const thought = pendingThought;
           pendingThought = "";
           pendingText = "";
-          const msg = buildAssistantMessage(thought, shouldEmitText ? finalBody : "");
+          const emitBody = shouldEmitText ? finalEmitText : "";
+          const msg = buildAssistantMessage(thought, emitBody);
           if (msg) {
             turnHasActivity = true;
+            if (emitBody !== "") recordEmittedAssistantText(emitBody);
             assistantEvent = {
               turn: curTurn,
               step: curStep,
               message: msg,
-              stream: buildAssistantStream(shouldEmitText ? finalBody : "")
+              stream: buildAssistantStream(emitBody)
             };
           }
         } else {
@@ -673,7 +788,7 @@ export function startMirroredSubagent(options = {}) {
         const reason = cancelled
           ? { kind: "aborted", reason: { kind: "parent" } }
           : failed
-            ? { kind: "error", error: { message: finalBody || "subagent failed", code: "UNKNOWN" } }
+            ? { kind: "error", error: { message: failureMessage || "subagent failed", code: "UNKNOWN" } }
             : { kind: "completed" };
         turnOpen = false;
         runOrQueue(() => {
@@ -697,6 +812,7 @@ export function startMirroredSubagent(options = {}) {
           }
           appendSafe(session, "step/end", { turn: curTurn, step: curStep }, undefined, logWarn);
           appendSafe(session, "turn/end", { turn: curTurn, reason }, undefined, logWarn);
+          emitStatus(false);
         });
         kickPersist();
       },
@@ -704,13 +820,12 @@ export function startMirroredSubagent(options = {}) {
       flush() {
         if (closed) return closePromise || Promise.resolve();
         flushAssistantBuffer();
-        if (hasV3Create) {
-          return withTimeout(flushV3({ closeHandle: false }), PERSIST_WAIT_MS);
-        }
-        return withTimeout(
-          persistChain.then(() => flushOnce({ closeFile: false })),
-          PERSIST_WAIT_MS
-        );
+        const run = hasV3Create
+          ? () => flushV3({ closeHandle: false })
+          : () => flushOnce({ closeFile: false });
+        const op = persistChain.then(run, run);
+        persistChain = op.catch(() => {});
+        return withTimeout(op, PERSIST_WAIT_MS);
       },
 
       close({ text = "", failed = false, cancelled = false } = {}) {
@@ -718,14 +833,13 @@ export function startMirroredSubagent(options = {}) {
         if (closePromise) return closePromise;
         if (turnOpen) handle.endTurn({ text, failed, cancelled });
         closed = true;
-        if (hasV3Create) {
-          closePromise = withTimeout(flushV3({ closeHandle: true }), PERSIST_WAIT_MS);
-          return closePromise;
-        }
-        closePromise = withTimeout(
-          persistChain.then(() => flushOnce({ closeFile: true })),
-          PERSIST_WAIT_MS
-        );
+        emitStatus(false);
+        const run = hasV3Create
+          ? () => flushV3({ closeHandle: true })
+          : () => flushOnce({ closeFile: true });
+        const op = persistChain.then(run, run);
+        persistChain = op.catch(() => {});
+        closePromise = withTimeout(op, PERSIST_WAIT_MS);
         return closePromise;
       }
     };

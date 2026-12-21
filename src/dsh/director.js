@@ -9,18 +9,45 @@ import { DEFAULT_COMMANDS_GRACE_MS } from "./commands.js";
 import { refreshCwd } from "./models.js";
 import { isObject, trimmed } from "../util.js";
 
-export const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000;
 const IDLE_SWEEP_INTERVAL_MS = 60 * 1000;
+
+function stableEnvEntries(env) {
+  if (!isObject(env)) return [];
+  return Object.keys(env).sort().map((k) => [k, env[k]]);
+}
+
+function launchFingerprint(launch) {
+  if (!isObject(launch)) return "";
+  return JSON.stringify({
+    command: launch.command ?? "",
+    args: Array.isArray(launch.args) ? launch.args : [],
+    env: stableEnvEntries(launch.env),
+    mcpServers: Array.isArray(launch.mcpServers) ? launch.mcpServers : null,
+    permissionTimeoutMs: launch.permissionTimeoutMs ?? null
+  });
+}
+
+function sessionIdFromHost(key, host) {
+  if (host && typeof host.dshSessionId === "string" && host.dshSessionId !== "") return host.dshSessionId;
+  const s = String(key ?? "");
+  const idx = s.indexOf("::");
+  return idx >= 0 ? s.slice(0, idx) : s;
+}
 
 export class AcpDirector {
   constructor(config = {}, hooks = {}) {
     this.config = isObject(config) ? config : {};
     this.launchHooks = isObject(hooks) ? hooks : {};
     this.hosts = new Map();
+    this.hostFingerprints = new Map();
     this.routers = new Map();
+    this.probes = new Set();
+    this.disposed = false;
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
     this.onContextWindow = typeof hooks.onContextWindow === "function" ? hooks.onContextWindow : undefined;
     this.onAvailableCommands = typeof hooks.onAvailableCommands === "function" ? hooks.onAvailableCommands : undefined;
+    this.isSessionActive = typeof hooks.isSessionActive === "function" ? hooks.isSessionActive : undefined;
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
     this.reportedContextWindow = undefined;
     this.contextWindows = new Map();
@@ -29,6 +56,40 @@ export class AcpDirector {
     const rawTtl = hooks.idleTtlMs !== undefined ? hooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
     this._sweepTimer = null;
+    this._syncSweepTimer();
+  }
+
+  _isHostActive(key, host) {
+    if (!host) return false;
+    const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
+    if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) return true;
+    if (typeof this.isSessionActive === "function") {
+      const sid = sessionIdFromHost(key, host);
+      if (sid !== "") {
+        try {
+          if (this.isSessionActive(sid)) return true;
+        } catch {}
+      }
+    }
+    return false;
+  }
+
+  _disposeHostEntry(key, host) {
+    this.hosts.delete(key);
+    this.hostFingerprints.delete(key);
+    const router = this.routers.get(key);
+    if (router) {
+      this.routers.delete(key);
+      router.closeAll({ cancelled: false }).catch(() => {});
+    }
+    try { if (host) host.dispose(); } catch {}
+  }
+
+  _syncSweepTimer() {
+    if (this._sweepTimer !== null) {
+      clearInterval(this._sweepTimer);
+      this._sweepTimer = null;
+    }
     if (this.idleTtlMs > 0) {
       const interval = Math.max(50, Math.min(IDLE_SWEEP_INTERVAL_MS, Math.floor(this.idleTtlMs / 2) || 50));
       this._sweepTimer = setInterval(() => this.evictIdle(), interval);
@@ -43,19 +104,33 @@ export class AcpDirector {
       if (typeof hooks.onCatalog === "function") this.onCatalog = hooks.onCatalog;
       if (typeof hooks.onContextWindow === "function") this.onContextWindow = hooks.onContextWindow;
       if (typeof hooks.onAvailableCommands === "function") this.onAvailableCommands = hooks.onAvailableCommands;
+      if (typeof hooks.isSessionActive === "function") this.isSessionActive = hooks.isSessionActive;
     }
+    const prevTtl = this.idleTtlMs;
     const rawTtl = this.launchHooks.idleTtlMs !== undefined ? this.launchHooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
+    if (this.idleTtlMs !== prevTtl) this._syncSweepTimer();
+
+    for (const [key, host] of [...this.hosts.entries()]) {
+      if (!host) { this.hosts.delete(key); this.hostFingerprints.delete(key); continue; }
+      let nextFp;
+      try { nextFp = launchFingerprint(this.launchOf(host.agentId)); } catch { nextFp = null; }
+      const prevFp = this.hostFingerprints.get(key);
+      if (prevFp !== undefined && nextFp !== prevFp && !this._isHostActive(key, host)) {
+        this._disposeHostEntry(key, host);
+      }
+    }
   }
 
   launchOf(agentId) {
     const id = trimmed(agentId) || CODEBUDDY_ID;
     const base = resolveLaunch(id, this.config, this.launchHooks);
-    const agentCfg = isObject(this.config.agents) && isObject(this.config.agents[id]) ? this.config.agents[id] : {};
+    const agentCfg = isObject(this.config.agents) && Object.hasOwn(this.config.agents, id) && isObject(this.config.agents[id])
+      ? this.config.agents[id]
+      : {};
     const mcpServers = Array.isArray(agentCfg.mcpServers)
       ? agentCfg.mcpServers
       : (Array.isArray(this.config.mcpServers) ? this.config.mcpServers : undefined);
-    const debugTrace = agentCfg.debugTrace === true || this.config.debugTrace === true;
     const rawTimeout = agentCfg.permissionTimeoutMs !== undefined
       ? agentCfg.permissionTimeoutMs
       : this.config.permissionTimeoutMs;
@@ -63,12 +138,12 @@ export class AcpDirector {
     return {
       ...base,
       ...(mcpServers ? { mcpServers } : {}),
-      ...(debugTrace ? { debugTrace: true } : {}),
       ...(permissionTimeoutMs !== undefined ? { permissionTimeoutMs } : {})
     };
   }
 
   noteContextWindow(size, agentId, modelId = "") {
+    if (this.disposed) return;
     if (typeof size === "number" && Number.isFinite(size) && size > 0) {
       const v = Math.round(size);
       const id = trimmed(agentId);
@@ -115,11 +190,12 @@ export class AcpDirector {
     const key = processKey(sessionId, id);
     let host = this.hosts.get(key);
     if (!host) {
-      host = new AcpSessionRuntime(this.launchOf(id), {
-        onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
-        onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
+      const launch = this.launchOf(id);
+      host = new AcpSessionRuntime(launch, {
+        onCatalog: (parsed) => { if (!this.disposed && this.onCatalog) this.onCatalog(parsed, id); },
+        onContextWindow: (size, modelId) => { if (!this.disposed) this.noteContextWindow(size, id, modelId); },
         onAvailableCommands: (commands, info) => {
-          if (this.onAvailableCommands) {
+          if (!this.disposed && this.onAvailableCommands) {
             this.onAvailableCommands(commands, {
               sessionId: (info && info.sessionId) || (sessionId === undefined || sessionId === null ? "" : String(sessionId)),
               agentId: id,
@@ -141,6 +217,7 @@ export class AcpDirector {
         agentId: id
       });
       this.hosts.set(key, host);
+      this.hostFingerprints.set(key, launchFingerprint(launch));
     }
     return host;
   }
@@ -175,15 +252,16 @@ export class AcpDirector {
   }
 
   async fetchCommands(cwd, agentId, { graceMs = DEFAULT_COMMANDS_GRACE_MS } = {}) {
+    if (this.disposed) throw Object.assign(new Error("AcpDirector disposed"), { code: "disposed" });
     const id = trimmed(agentId) || CODEBUDDY_ID;
     const workspace = refreshCwd(cwd);
     const live = this.liveCommands("", id, workspace);
     if (live !== null) return live;
     const host = new AcpSessionRuntime(this.launchOf(id), {
-      onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
-      onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
+      onCatalog: (parsed) => { if (!this.disposed && this.onCatalog) this.onCatalog(parsed, id); },
+      onContextWindow: (size, modelId) => { if (!this.disposed) this.noteContextWindow(size, id, modelId); },
       onAvailableCommands: (commands, info) => {
-        if (this.onAvailableCommands) {
+        if (!this.disposed && this.onAvailableCommands) {
           this.onAvailableCommands(commands, {
             sessionId: "",
             agentId: id,
@@ -193,15 +271,18 @@ export class AcpDirector {
       },
       agentId: id
     });
+    this.probes.add(host);
     try {
       await host.openSession(workspace, { waitForCommandsMs: graceMs });
       return Array.isArray(host.availableCommands) ? host.availableCommands : [];
     } finally {
+      this.probes.delete(host);
       try { host.dispose(); } catch {}
     }
   }
 
   async fetchCatalog(cwd, agentId, { fresh = false } = {}) {
+    if (this.disposed) throw Object.assign(new Error("AcpDirector disposed"), { code: "disposed" });
     const id = trimmed(agentId) || CODEBUDDY_ID;
     if (!fresh) {
       const existing = this.liveSessionResult(id);
@@ -209,10 +290,10 @@ export class AcpDirector {
     }
     const workspace = refreshCwd(cwd);
     const host = new AcpSessionRuntime(this.launchOf(id), {
-      onCatalog: (parsed) => { if (this.onCatalog) this.onCatalog(parsed, id); },
-      onContextWindow: (size, modelId) => this.noteContextWindow(size, id, modelId),
+      onCatalog: (parsed) => { if (!this.disposed && this.onCatalog) this.onCatalog(parsed, id); },
+      onContextWindow: (size, modelId) => { if (!this.disposed) this.noteContextWindow(size, id, modelId); },
       onAvailableCommands: (commands, info) => {
-        if (this.onAvailableCommands) {
+        if (!this.disposed && this.onAvailableCommands) {
           this.onAvailableCommands(commands, {
             sessionId: "",
             agentId: id,
@@ -222,9 +303,11 @@ export class AcpDirector {
       },
       agentId: id
     });
+    this.probes.add(host);
     try {
       return await host.openSession(workspace);
     } finally {
+      this.probes.delete(host);
       try { host.dispose(); } catch {}
     }
   }
@@ -233,18 +316,11 @@ export class AcpDirector {
     if (this.idleTtlMs <= 0) return 0;
     let evicted = 0;
     for (const [key, host] of [...this.hosts.entries()]) {
-      if (!host) { this.hosts.delete(key); continue; }
-      const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
-      if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) continue;
+      if (!host) { this.hosts.delete(key); this.hostFingerprints.delete(key); continue; }
+      if (this._isHostActive(key, host)) continue;
       const last = Number.isFinite(host.lastActivityAt) ? host.lastActivityAt : 0;
       if (now - last < this.idleTtlMs) continue;
-      this.hosts.delete(key);
-      const router = this.routers.get(key);
-      if (router) {
-        this.routers.delete(key);
-        router.closeAll({ cancelled: false }).catch(() => {});
-      }
-      try { host.dispose(); } catch {}
+      this._disposeHostEntry(key, host);
       evicted += 1;
     }
     return evicted;
@@ -256,31 +332,26 @@ export class AcpDirector {
     let disposed = 0;
     let skippedBusy = 0;
     for (const [key, host] of [...this.hosts.entries()]) {
-      if (!host) { this.hosts.delete(key); continue; }
+      if (!host) { this.hosts.delete(key); this.hostFingerprints.delete(key); continue; }
       if (host.agentId !== id) continue;
-      const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
-      if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) {
+      if (this._isHostActive(key, host)) {
         skippedBusy += 1;
         continue;
       }
-      this.hosts.delete(key);
-      const router = this.routers.get(key);
-      if (router) {
-        this.routers.delete(key);
-        router.closeAll({ cancelled: false }).catch(() => {});
-      }
-      try { host.dispose(); } catch {}
+      this._disposeHostEntry(key, host);
       disposed += 1;
     }
     return { disposed, skippedBusy };
   }
 
   release(sessionId) {
+    if (sessionId === undefined || sessionId === null || String(sessionId) === "") return;
     const prefix = sessionPrefix(sessionId);
     for (const key of [...this.hosts.keys()]) {
       if (!String(key).startsWith(prefix)) continue;
       const host = this.hosts.get(key);
       this.hosts.delete(key);
+      this.hostFingerprints.delete(key);
       try { if (host) host.dispose(); } catch {}
     }
     for (const key of [...this.routers.keys()]) {
@@ -292,9 +363,13 @@ export class AcpDirector {
   }
 
   dispose() {
+    this.disposed = true;
     if (this._sweepTimer !== null) { clearInterval(this._sweepTimer); this._sweepTimer = null; }
+    for (const probe of [...this.probes]) { try { probe.dispose(); } catch {} }
+    this.probes.clear();
     for (const host of this.hosts.values()) { try { host.dispose(); } catch {} }
     this.hosts.clear();
+    this.hostFingerprints.clear();
     for (const router of this.routers.values()) { router.closeAll({ cancelled: false }).catch(() => {}); }
     this.routers.clear();
   }

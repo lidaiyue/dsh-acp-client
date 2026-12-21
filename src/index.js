@@ -28,6 +28,8 @@ import {
 import {
   AGENTS_PATH,
   COMMANDS_PATH,
+  PRESETS_PATH,
+  createPresetsRoute,
   LIVE_STATS_PATH,
   MODELS_REFRESH_PATH,
   UPDATES_APPLY_PATH,
@@ -43,6 +45,13 @@ import {
 } from "./dsh/routes.js";
 import { AcpUpdater } from "./dsh/updater.js";
 import { ensureAcpJobController } from "./dsh/background-jobs.js";
+import {
+  QUOTA_STATUS_PATH,
+  createQuotaRoute,
+  createSnapshotStore as createQuotaSnapshotStore,
+  destroyProxyAgents,
+  migrateGlmApiKey
+} from "./quota/index.js";
 import {
   TurnRegistry,
   cleanupAcpTurn,
@@ -94,7 +103,10 @@ function acquireRuntime(ctx, config) {
   let runtime = host[RUNTIME_KEY];
   if (runtime && runtime.director && runtime.turnRegistry && runtime.builtinKey === BUILTIN_RUNTIME_KEY) {
     if (runtime.detachTimer != null) { clearTimeout(runtime.detachTimer); runtime.detachTimer = null; }
+    runtime.finalized = false;
+    if (runtime.onFinalize) runtime.onFinalize.clear();
     runtime.director.updateConfig(config);
+    runtime.director.isSessionActive = (sid) => runtime.turnRegistry.get(sid) !== undefined;
     for (const turn of runtime.turnRegistry.turns.values()) {
       if (turn && typeof turn === "object") turn.ctx = ctx;
     }
@@ -105,18 +117,26 @@ function acquireRuntime(ctx, config) {
         loader: (cwd, agentId, opts) => runtime.director.fetchCommands(cwd, agentId, opts)
       });
     }
+    if (!runtime.updater || runtime.updater._disposed) {
+      runtime.updater = new AcpUpdater({ config, director: runtime.director });
+    }
     runtime.owners += 1;
     return { host, runtime };
   }
   if (runtime) {
     if (runtime.detachTimer != null) { clearTimeout(runtime.detachTimer); runtime.detachTimer = null; }
     if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
+    try { runtime.updater?.dispose(); } catch {}
+    try { destroyProxyAgents(); } catch {}
     try { runtime.commandStore?.dispose(); } catch {}
     try { runtime.turnRegistry?.clear(); } catch {}
     try { runtime.director?.dispose(); } catch {}
   }
-  const director = new AcpDirector(config, { sessionStore: createSessionStore() });
   const turnRegistry = new TurnRegistry();
+  const director = new AcpDirector(config, {
+    sessionStore: createSessionStore(),
+    isSessionActive: (sid) => turnRegistry.get(sid) !== undefined
+  });
   const commandStore = new AcpCommandStore({
     cache: createCommandCacheStore(),
     loader: (cwd, agentId, opts) => director.fetchCommands(cwd, agentId, opts)
@@ -134,6 +154,8 @@ function acquireRuntime(ctx, config) {
     boundAgents,
     owners: 1,
     detachTimer: null,
+    finalized: false,
+    onFinalize: new Set(),
     onExit
   };
   host[RUNTIME_KEY] = runtime;
@@ -147,11 +169,19 @@ function releaseRuntime(host, runtime, graceMs = RELOAD_GRACE_MS) {
   const destroy = () => {
     runtime.detachTimer = null;
     if (runtime.owners > 0) return;
+    runtime.finalized = true;
     if (host && host[RUNTIME_KEY] === runtime) { try { delete host[RUNTIME_KEY]; } catch {} }
     if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
+    try { runtime.updater?.dispose(); } catch {}
+    try { destroyProxyAgents(); } catch {}
     try { runtime.commandStore?.dispose(); } catch {}
     try { runtime.turnRegistry.clear(); } catch {}
     try { runtime.director.dispose(); } catch {}
+    if (runtime.onFinalize) {
+      const hooks = [...runtime.onFinalize];
+      runtime.onFinalize.clear();
+      for (const fn of hooks) { try { fn(); } catch {} }
+    }
   };
   if (graceMs <= 0) { destroy(); return; }
   if (runtime.detachTimer != null) clearTimeout(runtime.detachTimer);
@@ -174,13 +204,16 @@ function warnToolSeamMissing(rootCtx, detail) {
 }
 
 function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx, config }) {
-  if (!agent || !isAcpPreset(preset, config) || boundAgents.has(agent)) return;
+  if (!agent || !isAcpPreset(preset, config) || boundAgents.has(agent)) return undefined;
   const agentCtx = agent.ctx;
-  if (!agentCtx || typeof agentCtx !== "object") return;
+  if (!agentCtx || typeof agentCtx !== "object") return undefined;
   boundAgents.add(agent);
+  const disposers = [];
+  let disposed = false;
+  const track = (d) => { if (typeof d === "function") disposers.push(d); };
 
   const install = (tools, scopedCtx) => {
-    if (!tools || typeof tools !== "object") return;
+    if (disposed || !tools || typeof tools !== "object") return;
     if (typeof tools.setExecutor === "function") {
       const executor = createAcpToolExecutor({
         agent,
@@ -216,7 +249,7 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
         : (typeof agentCtx.on === "function" ? agentCtx : undefined);
       if (eventCtx) {
         try {
-          eventCtx.on("tools/execute", async (exec, next) => {
+          track(eventCtx.on("tools/execute", async (exec, next) => {
             const res = await next();
             if (exec && exec.token !== undefined && failedOutcomes.has(exec.token)) {
               const exact = failedOutcomes.get(exec.token);
@@ -224,13 +257,13 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
               return exact;
             }
             return res;
-          });
+          }));
         } catch {}
         try {
           // Run outermost (`prepend: true`) so spurious additionalContexts
           // (e.g. repeat-tool-reminder) added by inner post-execute listeners
           // are stripped on ACP turns and never trigger a phantom extra step.
-          eventCtx.on("tools/post-execute", async (exec, _result, next) => {
+          track(eventCtx.on("tools/post-execute", async (exec, _result, next) => {
             const decision = await next();
             if (!registry.isAcpActive(exec && exec.agent)) return decision;
             if (decision && decision.kind === "accept" && Array.isArray(decision.additionalContexts) && decision.additionalContexts.length > 0) {
@@ -238,18 +271,18 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
               return rest;
             }
             return decision;
-          }, { prepend: true });
+          }, { prepend: true }));
         } catch {}
         try {
-          eventCtx.on("agent/turn-stopping", async () => {
+          track(eventCtx.on("agent/turn-stopping", async () => {
             await cleanupAcpTurn(agent, turnRegistry, { force: false });
-          });
+          }));
         } catch {}
         try {
-          eventCtx.on("session/event", (session, event) => {
+          track(eventCtx.on("session/event", (session, event) => {
             if (session !== agent.session || !event) return;
             if (event.type === "turn/end") {
-              void cleanupAcpTurn(agent, turnRegistry, { force: true });
+              void cleanupAcpTurn(agent, turnRegistry, { force: true }).catch(() => {});
               return;
             }
             if (
@@ -264,7 +297,7 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
                 active.requestSteerPreempt();
               }
             }
-          });
+          }));
         } catch {}
       }
       return;
@@ -272,10 +305,18 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
     warnToolSeamMissing(rootCtx, "未找到可用的工具执行器接缝（无 setExecutor 也无 setRoot）");
   };
   if (typeof agentCtx.inject === "function") {
-    try { agentCtx.inject(["tools"], (scoped) => install(scoped && scoped.tools, scoped)); } catch {}
+    try { track(agentCtx.inject(["tools"], (scoped) => install(scoped && scoped.tools, scoped))); } catch {}
   } else {
     install(serviceOf(agentCtx, "tools"), agentCtx);
   }
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    for (const stop of disposers.splice(0)) {
+      try { stop(); } catch {}
+    }
+    try { boundAgents.delete(agent); } catch {}
+  };
 }
 
 function bindAcpJobController(agent, preset, { config }) {
@@ -327,15 +368,15 @@ export function apply(ctx, config = {}) {
   }
 
   publishModelScope(ctx, catalogs, config);
-  director.onCatalog = (parsed, agentId) => {
+  const onCatalog = (parsed, agentId) => {
     const cat = catalogs.get(agentId);
     if (cat) cat.apply(parsed);
   };
-  director.onContextWindow = (size, agentId, modelId) => {
+  const onContextWindow = (size, agentId, modelId) => {
     const cat = catalogs.get(agentId);
     if (cat && trimmed(modelId) !== "") cat.noteContextWindow(modelId, size);
   };
-  director.onAvailableCommands = (commands, info = {}) => {
+  const onAvailableCommands = (commands, info = {}) => {
     if (commandStore && typeof commandStore.record === "function") {
       commandStore.record({
         sessionId: info.sessionId || "",
@@ -345,10 +386,21 @@ export function apply(ctx, config = {}) {
       });
     }
   };
+  director.onCatalog = onCatalog;
+  director.onContextWindow = onContextWindow;
+  director.onAvailableCommands = onAvailableCommands;
 
   const selections = new Map();
+  const toolExecutorStops = new Map();
+  const modelSelectStops = new Map();
+  const quotaStore = createQuotaSnapshotStore();
+  let agentsServiceRef;
 
   ctx.effect(() => () => {
+    if (director.onCatalog === onCatalog) director.onCatalog = undefined;
+    if (director.onContextWindow === onContextWindow) director.onContextWindow = undefined;
+    if (director.onAvailableCommands === onAvailableCommands) director.onAvailableCommands = undefined;
+    if (updater && updater.catalogs === catalogs) updater.catalogs = undefined;
     for (const cat of catalogs.values()) { try { cat.dispose(); } catch {} }
     try { void catalogCache.flush(); } catch {}
     releaseRuntime(runtimeHost, runtime, reloadGraceMs);
@@ -369,7 +421,23 @@ export function apply(ctx, config = {}) {
 
   ctx.inject(["webServer"], (webCtx) => {
     webCtx.effect(() => {
+      const credentials = serviceOf(webCtx, "credentials");
+      if (credentials !== undefined) {
+        migrateGlmApiKey(credentials).catch((error) => {
+          try { webCtx.logger?.warn?.(`dsh-acp-client: legacy quota key migration failed: ${error && error.message ? error.message : error}`); } catch {}
+        });
+      }
       const stops = [
+        webCtx.webServer.register({
+          kind: "exact",
+          path: QUOTA_STATUS_PATH,
+          handler: createQuotaRoute(webCtx, quotaStore, () => serviceOf(webCtx, "credentials"))
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: PRESETS_PATH,
+          handler: createPresetsRoute(webCtx)
+        }),
         webCtx.webServer.register({
           kind: "exact",
           path: AGENTS_PATH,
@@ -378,7 +446,7 @@ export function apply(ctx, config = {}) {
         webCtx.webServer.register({
           kind: "exact",
           path: COMMANDS_PATH,
-          handler: createCommandsRoute(ctx, { director, commandStore, config })
+          handler: createCommandsRoute(ctx, { director, commandStore, config, getAgents: () => agentsServiceRef })
         }),
         webCtx.webServer.register({
           kind: "exact",
@@ -473,16 +541,24 @@ export function apply(ctx, config = {}) {
         try { if (typeof onSettingsUpdated === "function") onSettingsUpdated(); } catch {}
 
         // If the entire dsh-acp-client plugin is disabled while the host stays
-        // running, heal any ACP selectedDefault after sibling presets unregister.
+        // running, heal any ACP selectedDefault only after the runtime is
+        // finalized so hot reloads exceeding 150ms never clobber selectedDefault.
         const rootCtx = runtimeHost && typeof runtimeHost === "object" ? runtimeHost : child;
         let curDefault = "";
         try { curDefault = trimmed(agentPresets && agentPresets.defaultId); } catch {}
         if (isAcpPreset(curDefault, config)) {
-          const cleanupTimer = setTimeout(() => {
+          const runCleanup = () => {
             if (runtime && runtime.owners > 0) return;
+            if (runtimeHost && runtimeHost[RUNTIME_KEY] !== undefined) return;
             void reconcileDefaultPreset(rootCtx, config).catch(() => {});
-          }, 150);
-          if (typeof cleanupTimer.unref === "function") cleanupTimer.unref();
+          };
+          if (runtime && runtime.finalized) {
+            const cleanupTimer = setTimeout(runCleanup, 150);
+            if (typeof cleanupTimer.unref === "function") cleanupTimer.unref();
+          } else if (runtime) {
+            if (!runtime.onFinalize) runtime.onFinalize = new Set();
+            runtime.onFinalize.add(runCleanup);
+          }
         }
       };
     }, "dsh-acp-client: preset default guard");
@@ -490,33 +566,64 @@ export function apply(ctx, config = {}) {
 
   ctx.inject(["agents"], (child) => {
     child.effect(() => {
-      const onCreated = child.on("agent/created", (payload) => {
-        const agent = payload && payload.agent;
+      agentsServiceRef = child.agents;
+      const bindAgentHooks = (agent, preset) => {
         if (!agent) return;
-        const preset = presetOf(agent, serviceOf(child, "agentPresets"));
-        bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx: child, config });
+        const stopTools = bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx: child, config });
+        if (typeof stopTools === "function" && agent.id !== undefined) {
+          const prev = toolExecutorStops.get(agent.id);
+          if (typeof prev === "function" && prev !== stopTools) { try { prev(); } catch {} }
+          toolExecutorStops.set(agent.id, stopTools);
+        }
         bindAcpJobController(agent, preset, { config });
-        guardAgentModelSelect(agent, () => presetOf(agent, serviceOf(child, "agentPresets")), config);
+        if (agent.id === undefined || !modelSelectStops.has(agent.id)) {
+          const stopModel = guardAgentModelSelect(agent, () => presetOf(agent, serviceOf(child, "agentPresets")), config);
+          if (typeof stopModel === "function" && agent.id !== undefined) {
+            modelSelectStops.set(agent.id, stopModel);
+          }
+        }
         bindPresetModelWatch(agent, preset, {
           catalogs,
           watches: selections,
           ordinaryPicker: () => pickOrdinaryFromCtx(child, config),
           config
         });
+      };
+
+      const existingAgents = (() => {
+        const svc = child.agents;
+        if (!svc) return [];
+        try {
+          if (typeof svc.list === "function") {
+            const rows = svc.list();
+            if (Array.isArray(rows)) return rows;
+            if (rows && typeof rows[Symbol.iterator] === "function") return [...rows];
+            return [];
+          }
+          if (typeof svc.values === "function") return [...svc.values()];
+          if (typeof svc[Symbol.iterator] === "function") return [...svc];
+        } catch {}
+        return [];
+      })();
+      const initialPresets = serviceOf(child, "agentPresets");
+      for (const agent of existingAgents) {
+        if (!agent) continue;
+        const preset = presetOf(agent, initialPresets);
+        if (isAcpPreset(preset, config)) bindAgentHooks(agent, preset);
+      }
+
+      const onCreated = child.on("agent/created", (payload) => {
+        const agent = payload && payload.agent;
+        if (!agent) return;
+        const preset = presetOf(agent, serviceOf(child, "agentPresets"));
+        bindAgentHooks(agent, preset);
       });
 
       const onSelected = child.on("agent-preset/selected", (sessionId, agentPreset) => {
         const agent = child.agents && typeof child.agents.get === "function" ? child.agents.get(sessionId) : undefined;
         const presets = serviceOf(child, "agentPresets");
         const preset = trimmed(agentPreset) || presetOf(agent, presets);
-        bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx: child, config });
-        bindAcpJobController(agent, preset, { config });
-        bindPresetModelWatch(agent, preset, {
-          catalogs,
-          watches: selections,
-          ordinaryPicker: () => pickOrdinaryFromCtx(child, config),
-          config
-        });
+        bindAgentHooks(agent, preset);
       });
 
       const onDisposed = child.on("agent/disposed", (payload) => {
@@ -525,6 +632,12 @@ export function apply(ctx, config = {}) {
           const stop = selections.get(id);
           if (typeof stop === "function") { try { stop(); } catch {} }
           selections.delete(id);
+          const stopTools = toolExecutorStops.get(id);
+          if (typeof stopTools === "function") { try { stopTools(); } catch {} }
+          toolExecutorStops.delete(id);
+          const stopModel = modelSelectStops.get(id);
+          if (typeof stopModel === "function") { try { stopModel(); } catch {} }
+          modelSelectStops.delete(id);
           turnRegistry.release(id);
           commandStore.releaseSession(id);
           director.release(id);
@@ -532,8 +645,13 @@ export function apply(ctx, config = {}) {
       });
 
       return () => {
+        if (agentsServiceRef === child.agents) agentsServiceRef = undefined;
         for (const stop of selections.values()) { try { if (typeof stop === "function") stop(); } catch {} }
         selections.clear();
+        for (const stop of toolExecutorStops.values()) { try { if (typeof stop === "function") stop(); } catch {} }
+        toolExecutorStops.clear();
+        for (const stop of modelSelectStops.values()) { try { if (typeof stop === "function") stop(); } catch {} }
+        modelSelectStops.clear();
         try { if (typeof onCreated === "function") onCreated(); } catch {}
         try { if (typeof onSelected === "function") onSelected(); } catch {}
         try { if (typeof onDisposed === "function") onDisposed(); } catch {}

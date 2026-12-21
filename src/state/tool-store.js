@@ -11,6 +11,13 @@ import { deferred, isObject, trimmed } from "../util.js";
 import { extractLinkedSessionIds, mergeToolContent } from "../protocol/schema.js";
 import { detectOfficialName, isGenericTitle, isIncrementalTodoTool, isTerminalStatus, isWeakSubagentLabel, looksLikeToolName } from "../dsh/tool-mapper.js";
 
+const PLACEHOLDER_TOOL_NAMES = new Set(["tool", "tools", "other"]);
+
+function isUsableTitleAsName(value) {
+  if (!looksLikeToolName(value)) return false;
+  return !PLACEHOLDER_TOOL_NAMES.has(value.trim().toLowerCase());
+}
+
 function takeField(target, key, value) {
   if (value === undefined || value === null) return false;
   if (typeof value === "string") {
@@ -24,6 +31,10 @@ function takeField(target, key, value) {
   }
   if (key === "rawInput") {
     if (target.rawInput === value) return false;
+    const incomingEmptyObj = isObject(value) && Object.keys(value).length === 0;
+    const existingNonEmpty = (isObject(target.rawInput) && Object.keys(target.rawInput).length > 0)
+      || (typeof target.rawInput === "string" && target.rawInput.trim() !== "");
+    if (incomingEmptyObj && existingNonEmpty) return false;
     target.rawInput = value;
     return true;
   }
@@ -35,7 +46,7 @@ function takeField(target, key, value) {
   return false;
 }
 
-export function createEmptyToolEntry(toolCallId = "") {
+function createEmptyToolEntry(toolCallId = "") {
   return {
     toolCallId,
     title: "",
@@ -112,15 +123,18 @@ export class ToolCallStore {
     const hasRichIncomingTitle = !isGenericTitle(event.title) && !isWeakSubagentLabel(event.title);
 
     takeField(entry, "name", event.name);
-    if (entry.name === "" && looksLikeToolName(event.title)) entry.name = event.title.trim();
-    if (entry.name === "" && looksLikeToolName(entry.title)) entry.name = entry.title;
+    if (entry.name === "" && isUsableTitleAsName(event.title)) entry.name = event.title.trim();
+    if (entry.name === "" && isUsableTitleAsName(entry.title)) entry.name = entry.title;
     takeField(entry, "title", event.title);
     takeField(entry, "kind", event.kind);
     const inputChanged = takeField(entry, "rawInput", event.rawInput);
     takeField(entry, "locations", event.locations);
     if (typeof event.error === "string" && event.error.trim() !== "") entry.error = event.error.trim();
     if (typeof event.status === "string" && event.status.trim() !== "") {
-      entry.status = event.status.trim();
+      const nextStatus = event.status.trim();
+      if (!wasTerminal || isTerminalStatus(nextStatus)) {
+        entry.status = nextStatus;
+      }
     }
     mergeToolContent(entry, event);
 
@@ -204,21 +218,43 @@ export class ToolCallStore {
     }
   }
 
+  /**
+   * Prune settled tool tracks so long multi-turn child sessions do not retain
+   * unbounded historical tool outputs. When `keep > 0`, retains up to `keep`
+   * most recent settled tracks as lightweight status stubs (stripping bulky
+   * input/output/content payloads).
+   */
+  pruneSettled({ keep = 0 } = {}) {
+    const settledKeys = [];
+    for (const [callId, track] of this.tracks.entries()) {
+      if (track && track.settled) settledKeys.push(callId);
+    }
+    const maxKeep = Math.max(0, Math.floor(Number(keep) || 0));
+    const dropCount = Math.max(0, settledKeys.length - maxKeep);
+    for (let i = 0; i < dropCount; i += 1) {
+      this.tracks.delete(settledKeys[i]);
+    }
+    for (let i = dropCount; i < settledKeys.length; i += 1) {
+      const track = this.tracks.get(settledKeys[i]);
+      if (!track || !track.entry) continue;
+      track.entry.rawInput = undefined;
+      track.entry.rawOutput = undefined;
+      track.entry.content = undefined;
+      track.entry.locations = undefined;
+    }
+  }
+
   async awaitSettlement(callId, signal) {
     const track = this.tracks.get(String(callId));
     if (!track) return { status: signal && signal.aborted ? "cancelled" : "completed" };
     if (track.settled) return track.entry;
     if (signal && signal.aborted) {
-      if (!isTerminalStatus(track.entry.status)) track.entry.status = "cancelled";
-      track.settle();
-      return track.entry;
+      return { ...track.entry, status: "cancelled" };
     }
     if (!signal) return track.gate.promise;
     return new Promise((resolve) => {
       const onAbort = () => {
-        if (!isTerminalStatus(track.entry.status)) track.entry.status = "cancelled";
-        track.settle();
-        resolve(track.entry);
+        resolve({ ...track.entry, status: "cancelled" });
       };
       signal.addEventListener("abort", onAbort, { once: true });
       track.gate.promise.then((entry) => {

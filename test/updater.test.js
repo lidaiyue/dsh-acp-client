@@ -393,7 +393,7 @@ test("AcpUpdater checks plugin via npm first (updating via dsh-acp-client@latest
     assert.equal(npmPlugin.updateAvailable, true);
 
     await updater.applyUpdate(PLUGIN_TARGET_ID);
-    assert.deepEqual(cmds[0], ["dsh", "plugin", "--profile", "web", "add", "dsh-acp-client@latest"]);
+    assert.deepEqual(cmds[0], ["/usr/local/bin/dsh", "plugin", "--profile", "web", "add", "dsh-acp-client@latest"]);
 
     // When npm 404s, falls back cleanly to GitHub raw package.json and github: spec.
     npmStatus = 404;
@@ -403,7 +403,7 @@ test("AcpUpdater checks plugin via npm first (updating via dsh-acp-client@latest
     assert.equal(ghPlugin.latestVersion, "0.4.4");
     assert.equal(ghPlugin.updateSource, "github");
     await updater.applyUpdate(PLUGIN_TARGET_ID);
-    assert.deepEqual(cmds[0], ["dsh", "plugin", "--profile", "web", "add", "github:lidaiyue/dsh-acp-client"]);
+    assert.deepEqual(cmds[0], ["/usr/local/bin/dsh", "plugin", "--profile", "web", "add", "github:lidaiyue/dsh-acp-client"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -603,7 +603,7 @@ test("POST /plugins/dsh-acp-client/models/refresh force-refreshes single/all cat
           slots: {
             inject(_slot, fn) { return fn(); },
             register(meta, Comp) {
-              if (meta.name === "settings.section" && meta.id === "acp-updates") capturedPanel = Comp;
+              if (meta.name === "plugins.bundle.config" && meta.key === "dsh-acp-client") capturedPanel = Comp;
               return () => {};
             }
           }

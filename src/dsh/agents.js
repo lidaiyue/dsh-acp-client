@@ -4,9 +4,9 @@
 
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { delimiter, dirname, extname, isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { isObject, trimmed } from "../util.js";
-import { agentEnv } from "../protocol/runtime.js";
 
 export const CODEBUDDY_ID = "codebuddy";
 export const CLAUDE_ID = "claude";
@@ -18,7 +18,7 @@ export const GLM_ID = "glm";
 export const MINIMAX_ID = "minimax";
 export const QIANWEN_ID = "qianwen";
 
-export const OFFICIAL_CODEX_PACKAGE = "@agentclientprotocol/codex-acp";
+const OFFICIAL_CODEX_PACKAGE = "@agentclientprotocol/codex-acp";
 
 export const BUILTIN_AGENTS = Object.freeze([
   Object.freeze({
@@ -90,17 +90,20 @@ export const BUILTIN_AGENTS = Object.freeze([
 ]);
 
 const BUILTIN_BY_ID = new Map(BUILTIN_AGENTS.map((a) => [a.id, a]));
+const RESERVED_AGENT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * List built-in agents merged with any custom agents declared in `config.agents`.
  */
 export function listAgents(config = {}) {
   const result = BUILTIN_AGENTS.map((a) => ({ ...a }));
+  const seen = new Set(BUILTIN_BY_ID.keys());
   const customMap = isObject(config && config.agents) ? config.agents : {};
   for (const [rawId, spec] of Object.entries(customMap)) {
     const id = trimmed(rawId);
-    if (id === "" || !isObject(spec) || BUILTIN_BY_ID.has(id)) continue;
+    if (id === "" || RESERVED_AGENT_KEYS.has(id) || seen.has(id) || !isObject(spec)) continue;
     if (trimmed(spec.command) === "") continue;
+    seen.add(id);
     result.push({
       id,
       provider: id,
@@ -144,15 +147,31 @@ export function sessionPrefix(sessionId) {
 }
 
 const CACHE_TTL_MS = 60_000;
+const MAX_CACHE_ENTRIES = 256;
 const whichCache = new Map();
 const officialCodexCache = new Map();
+
+function cacheSet(cache, key, value, now) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, { value, at: now });
+  if (cache.size > MAX_CACHE_ENTRIES) {
+    for (const [k, entry] of cache.entries()) {
+      if (now - entry.at >= CACHE_TTL_MS) cache.delete(k);
+    }
+    while (cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+}
 
 export function clearResolutionCache() {
   whichCache.clear();
   officialCodexCache.clear();
 }
 
-export function isExecutable(filePath) {
+function isExecutable(filePath) {
   if (trimmed(filePath) === "") return false;
   try {
     if (!statSync(filePath).isFile()) return false;
@@ -169,7 +188,7 @@ function windowsCandidates(dir, name, env) {
   const exts = typeof raw === "string" && raw.trim() !== ""
     ? raw.split(";").map((e) => e.trim()).filter(Boolean)
     : [".COM", ".EXE", ".BAT", ".CMD"];
-  return [join(dir, name), ...exts.map((e) => join(dir, name + e))];
+  return [...exts.map((e) => join(dir, name + e)), join(dir, name)];
 }
 
 export function whichSync(command, env = process.env) {
@@ -194,24 +213,27 @@ export function whichSync(command, env = process.env) {
     }
     if (found !== undefined) break;
   }
-  whichCache.set(key, { value: found, at: now });
+  cacheSet(whichCache, key, found, now);
   return found;
 }
 
 export function readPackageJsonNear(binPath) {
-  let dir = dirname(binPath);
+  const home = resolve(homedir());
+  let dir = resolve(dirname(binPath));
   for (let i = 0; i < 8; i++) {
+    const parent = dirname(dir);
+    if (dir === home || parent === dir || basename(dir) === "node_modules") break;
     const pkg = join(dir, "package.json");
     if (existsSync(pkg)) {
       try {
         const json = JSON.parse(readFileSync(pkg, "utf8"));
-        if (json && typeof json === "object") return { dir, json };
+        if (json && typeof json === "object" && typeof json.name === "string" && json.name.trim() !== "") {
+          return { dir, json };
+        }
       } catch {
         return undefined;
       }
     }
-    const parent = dirname(dir);
-    if (parent === dir) break;
     dir = parent;
   }
   return undefined;
@@ -222,13 +244,44 @@ function readPackageNameNear(binPath) {
   return found && typeof found.json.name === "string" ? found.json.name : undefined;
 }
 
-export function binaryReportsVersion(bin) {
-  const res = spawnSync(bin, ["--version"], {
-    encoding: "utf8",
-    timeout: 5000,
-    env: agentEnv(process.env),
-    windowsHide: true
-  });
+const MINIMAL_VERSION_ENV_KEYS = new Set([
+  "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "HOME", "USERPROFILE", "TMP", "TEMP"
+]);
+
+function minimalVersionEnv(src = process.env) {
+  const out = {};
+  if (!isObject(src)) return out;
+  for (const [k, v] of Object.entries(src)) {
+    if (typeof v === "string" && MINIMAL_VERSION_ENV_KEYS.has(k.toUpperCase())) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function binaryReportsVersion(bin) {
+  const rawBin = String(bin ?? "");
+  const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(rawBin);
+  const env = minimalVersionEnv(process.env);
+  let res;
+  if (isWinBatch) {
+    if (/["\r\n&|<>^%!\0]/.test(rawBin)) return false;
+    const comspec = process.env.ComSpec || process.env.COMSPEC || "cmd.exe";
+    res = spawnSync(comspec, ["/d", "/s", "/c", `"${rawBin}" --version`], {
+      encoding: "utf8",
+      timeout: 5000,
+      env,
+      windowsHide: true,
+      windowsVerbatimArguments: true
+    });
+  } else {
+    res = spawnSync(rawBin, ["--version"], {
+      encoding: "utf8",
+      timeout: 5000,
+      env,
+      windowsHide: true
+    });
+  }
   if (res.error || res.status !== 0) return false;
   const text = String(res.stdout || "") + String(res.stderr || "");
   return !/unexpected argument/i.test(text) && text.trim() !== "";
@@ -255,7 +308,7 @@ export function isOfficialCodexAcp(bin, hooks = {}) {
   if (!decided) {
     try { result = tryVersion(bin) === true; } catch { result = false; }
   }
-  if (!custom) officialCodexCache.set(bin, { value: result, at: now });
+  if (!custom) cacheSet(officialCodexCache, bin, result, now);
   return result;
 }
 
@@ -276,7 +329,9 @@ function stringArgs(value, fallback) {
 
 export function overlayFor(config, agentId) {
   const root = isObject(config) ? config : {};
-  const specific = isObject(root.agents) && isObject(root.agents[agentId]) ? root.agents[agentId] : {};
+  const specific = isObject(root.agents) && typeof agentId === "string" && Object.hasOwn(root.agents, agentId) && isObject(root.agents[agentId])
+    ? root.agents[agentId]
+    : {};
   const fromRoot = agentId === CODEBUDDY_ID ? { command: root.command, args: root.args, env: root.env } : {};
   return {
     command: specific.command !== undefined ? specific.command : fromRoot.command,
