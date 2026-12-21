@@ -43,7 +43,7 @@ import { startMirroredSubagent } from "../dsh/subagent-mirror.js";
 import { normalizeMappedCallForAgent } from "../dsh/tool-executor.js";
 import { attachBackgroundJobs, ensureAcpJobController } from "../dsh/background-jobs.js";
 import { createFileLinkNormalizer } from "../dsh/file-links.js";
-import { combineUsage, estimateOutputTokens, scaleUsageOutput, usageWithOccupancy } from "../dsh/usage.js";
+import { combineUsage, estimateOutputTokens, usageWithOccupancy } from "../dsh/usage.js";
 import {
   CONTINUATION_RETRY_PROMPT,
   MAX_NOTICE_CHARS,
@@ -59,7 +59,6 @@ import {
   MAX_LEADING_WHITESPACE_HOLD,
   MAX_PROMPT_ATTEMPTS,
   MAX_TERMINAL_OUTPUTS,
-  MIN_DECODE_SHARE,
   PREFILL_TTFT_ESTIMATE_MS,
   SIBLING_TOOL_COALESCE_MS,
   STREAMING_ARGS_GUARD_MS,
@@ -1442,7 +1441,7 @@ export class TurnMachine {
 
 // ── StreamChunk generator driving DSH's multi-step loop ──────────────────
 
-function* emitStepUsage(turn, state) {
+function* emitStepUsage(turn) {
   if (!turn.stepUsages || turn.stepUsages.length === 0) return false;
   const count = turn.stepUsages.length;
   const rawSamples = turn.stepUsages.splice(0, count);
@@ -1454,49 +1453,13 @@ function* emitStepUsage(turn, state) {
       while (turn.recentStepUsageSignatures.length > 16) turn.recentStepUsageSignatures.shift();
     }
   }
-  let usage = rawSamples.length === 1 ? rawSamples[0] : combineUsage(rawSamples);
+  const usage = rawSamples.length === 1 ? rawSamples[0] : combineUsage(rawSamples);
   if (!usage) return false;
-  const rawDecodeMs = stepDecodeWindowMs(state);
-  const estDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
-  let trueDecodeMs = rawDecodeMs;
-  if (count === 1 && turn.unbilledDecodeMs > 0) {
-    // Late per-step usage (e.g. CodeBuddy's ~250ms debounce) arrived after the
-    // previous step handed off unbilled. Scale outputTokens to this step's
-    // share so DSH's tok/s doesn't charge a long unbilled step to a tiny step.
-    trueDecodeMs = turn.unbilledDecodeMs + estDecodeMs;
-  } else if (state && !state.streamedContent && estDecodeMs > rawDecodeMs * 2) {
-    trueDecodeMs = estDecodeMs;
-  }
-  if (rawDecodeMs > 0 && trueDecodeMs > rawDecodeMs) {
-    const share = Math.max(MIN_DECODE_SHARE, rawDecodeMs / trueDecodeMs);
-    if (share < 1) {
-      const scaled = scaleUsageOutput(usage, share);
-      usage = usage.outputTokens > 0 && scaled && scaled.outputTokens === 0 ? usage : scaled;
-    }
-  }
+  // Preserve provider-reported per-step billing instead of scaling outputTokens
+  // down when a debounced usage update arrives after an unbilled step.
   turn.unbilledDecodeMs = 0;
   turn.stepUsagesEmitted += 1;
   yield { type: "usage", usage };
-  return true;
-}
-
-function* emitStaleContextSeed(turn) {
-  if (turn.seedAttempted) return false;
-  turn.seedAttempted = true;
-  let surface = 0;
-  try {
-    const meter = serviceOf(turn.ctx, "tokenMeter");
-    const session = turn.agent && turn.agent.session;
-    if (!meter || !session) return false;
-    const current = typeof meter.contextPressure === "function" ? meter.contextPressure(session) : undefined;
-    if (current && typeof current.pressureTokens === "number" && current.pressureTokens > 0) return false;
-    const measured = typeof meter.measure === "function" ? meter.measure(session) : undefined;
-    surface = measured && Number.isFinite(measured.surfaceTokens) ? Math.round(measured.surfaceTokens) : 0;
-  } catch {
-    return false;
-  }
-  if (surface < 1024) return false;
-  yield { type: "usage", usage: { inputTokens: surface, outputTokens: 0, totalTokens: surface } };
   return true;
 }
 
@@ -1536,29 +1499,9 @@ function stepEffectiveDecodeMs(turn, state, rawDecodeMs) {
   return Math.max(rawDecodeMs, Math.round(wallMs - prefill));
 }
 
-function* emitTurnUsage(turn, state) {
+function* emitTurnUsage(turn) {
   if (turn.usageEmitted || turn.stepUsagesEmitted > 0) return false;
-  const rawDecodeMs = stepDecodeWindowMs(state);
-  const estDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
-  const wallMs = stepWallWindowMs(turn, state);
-  let trueDecodeMs = rawDecodeMs;
-  if (!turn.usageSingleRequest && rawDecodeMs > 0) {
-    if (turn.unbilledDecodeMs > 0) {
-      trueDecodeMs = turn.unbilledDecodeMs + estDecodeMs;
-    } else if (
-      (state && !state.streamedContent && estDecodeMs > rawDecodeMs * 2)
-      || (wallMs - rawDecodeMs > PREFILL_TTFT_ESTIMATE_MS * 2)
-    ) {
-      trueDecodeMs = estDecodeMs;
-    }
-  }
-  const decodeShare = !turn.usageSingleRequest && rawDecodeMs > 0 && trueDecodeMs > rawDecodeMs
-    ? Math.max(MIN_DECODE_SHARE, rawDecodeMs / trueDecodeMs)
-    : undefined;
-  const u = usageWithOccupancy(turn.usage, turn.context, {
-    singleRequest: turn.usageSingleRequest,
-    decodeShare: decodeShare !== undefined && decodeShare < 1 ? decodeShare : undefined
-  });
+  const u = usageWithOccupancy(turn.usage, turn.context);
   if (!u) return false;
   turn.usageEmitted = true;
   yield { type: "usage", usage: u };
@@ -1571,16 +1514,13 @@ function* emitHandoffUsage(turn, state) {
   const rawDecodeMs = stepDecodeWindowMs(state);
   const closing = turn.settled && turn.streamQueue.length === 0;
   if (closing) {
-    if (yield* emitTurnUsage(turn, state)) return;
-    if (turn.stepUsagesEmitted === 0 && (yield* emitStaleContextSeed(turn))) return;
+    yield* emitTurnUsage(turn, state);
     return;
   }
   // Do not emit synthetic { inputTokens: 0, outputTokens: 0 } placeholders on
   // intermediate steps: last-wins contextPressure would drop the context ring
   // to 0% mid-turn, and aborted/failed turns would dilute session tok/s with
-  // zero-token decode windows. Instead, record this step's effective decode
-  // window (capturing hidden thinking & buffered tool-arg generation) so both
-  // turn-rollup providers and late per-step usage scale outputTokens accurately.
+  // zero-token decode windows.
   const effectiveDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
   if (effectiveDecodeMs > 0) {
     turn.unbilledDecodeMs += effectiveDecodeMs;
@@ -1830,9 +1770,7 @@ export async function* drainTurnStep(turn, signal, label) {
       await turn.cleanup();
       if (!turn.usageEmitted) {
         const stepEmitted = yield* emitStepUsage(turn, state);
-        if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
-          yield* emitStaleContextSeed(turn);
-        }
+        if (!stepEmitted) yield* emitTurnUsage(turn, state);
       }
       turn.finalized = true;
       yield finishStop();
@@ -1855,9 +1793,7 @@ export async function* drainTurnStep(turn, signal, label) {
 
     if (!turn.usageEmitted) {
       const stepEmitted = yield* emitStepUsage(turn, state);
-      if (!stepEmitted && !(yield* emitTurnUsage(turn, state)) && turn.stepUsagesEmitted === 0) {
-        yield* emitStaleContextSeed(turn);
-      }
+      if (!stepEmitted) yield* emitTurnUsage(turn, state);
     }
     turn.finalized = true;
 

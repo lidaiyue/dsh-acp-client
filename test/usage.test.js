@@ -119,34 +119,41 @@ function toolEvent(id) {
   };
 }
 
-test("grok prompt _meta prefers top-level single request over turn/subagent rollup", () => {
+test("grok prompt _meta prefers whole-turn _meta.usage rollup while keeping top-level occupancy", () => {
   const extracted = extractPromptUsage(GROK_PROMPT_RESULT, "grok");
   assert.equal(extracted.perTurn, true);
-  assert.equal(extracted.singleRequest, true);
-  assert.equal(extracted.forceSubtractFoldedCache, true);
+  assert.equal(extracted.singleRequest, false);
+  assert.equal(extracted.subtractFoldedCache, true);
   assert.equal(extracted.occupancy, 16712);
 
   const settled = settleUsage(null, extracted.raw, {
     perTurn: extracted.perTurn,
-    forceSubtractFoldedCache: extracted.forceSubtractFoldedCache
+    subtractFoldedCache: extracted.subtractFoldedCache
   });
   assert.deepEqual(settled.sample, {
-    inputTokens: 200,
-    outputTokens: 49,
-    totalTokens: 16761,
-    cacheReadTokens: 16512,
+    inputTokens: 14615,
+    outputTokens: 111,
+    totalTokens: 33414,
+    cacheReadTokens: 18688,
     cacheWriteTokens: 0,
-    reasoningTokens: 37
+    reasoningTokens: 69
   });
   assert.equal(hostWouldKeep(settled.sample), true);
-  // Single-request sample stays untouched even if decodeShare or occupancy is passed.
   assert.equal(
-    usageWithOccupancy(settled.sample, { used: 16712 }, { singleRequest: true, decodeShare: 0.1 }),
+    usageWithOccupancy(settled.sample, { used: 16712 }, { singleRequest: false, decodeShare: 0.1 }),
     settled.sample
   );
+
+  // When _meta.usage is absent, fall back to top-level single-request fields.
+  const { usage: _omit, ...singleOnlyMeta } = GROK_PROMPT_RESULT._meta;
+  const fallback = extractPromptUsage({ stopReason: "end_turn", _meta: singleOnlyMeta }, "grok");
+  assert.equal(fallback.perTurn, true);
+  assert.equal(fallback.singleRequest, true);
+  assert.equal(fallback.forceSubtractFoldedCache, true);
+  assert.equal(fallback.occupancy, 16712);
 });
 
-test("grok rollup fallback scales prompt to occupancy while keeping cache ratio", () => {
+test("grok rollup fallback preserves exact cumulative billing", () => {
   const extracted = extractPromptUsage({ _meta: { usage: GROK_TURNS[2], inputTokens: 124769 } }, "grok");
   assert.equal(extracted.perTurn, true);
   assert.equal(extracted.singleRequest, false);
@@ -154,11 +161,11 @@ test("grok rollup fallback scales prompt to occupancy while keeping cache ratio"
 
   const settled = settleUsage(null, extracted.raw, { perTurn: true, subtractFoldedCache: true });
   const fitted = usageWithOccupancy(settled.sample, { used: extracted.occupancy }, { singleRequest: false, decodeShare: 0.1 });
-  assert.equal(fitted.inputTokens + fitted.cacheReadTokens + fitted.cacheWriteTokens, 124769);
-  assert.ok(Math.abs(fitted.cacheReadTokens / 124769 - 6211456 / 6374246) < 0.001);
-  assert.equal(fitted.outputTokens, Math.round(51482 * 0.1));
-  assert.equal(fitted.reasoningTokens, Math.round(36950 * 0.1));
-  assert.equal(fitted.totalTokens, 124769 + fitted.outputTokens);
+  assert.equal(fitted, settled.sample);
+  assert.equal(fitted.inputTokens + fitted.cacheReadTokens + fitted.cacheWriteTokens, 6374246);
+  assert.equal(fitted.outputTokens, 51482);
+  assert.equal(fitted.reasoningTokens, 36950);
+  assert.equal(fitted.totalTokens, 6425728);
   assert.equal(hostWouldKeep(fitted), true);
 });
 
@@ -224,7 +231,7 @@ test("codebuddy and codex samples stay disjoint and combineUsage sums all queued
   });
 });
 
-test("antigravity single-step usage passes through, multi-step rollup fits context occupancy", () => {
+test("antigravity single-step and multi-step turn rollups both preserve exact cumulative billing", () => {
   const raw = { inputTokens: 14388, outputTokens: 2260, totalTokens: 16648, reasoningTokens: 1333 };
   const extracted = extractPromptUsage({ usage: raw }, "agy");
   assert.equal(extracted.perTurn, true);
@@ -242,19 +249,17 @@ test("antigravity single-step usage passes through, multi-step rollup fits conte
     reasoningTokens: 11943
   };
   const fitted = usageWithOccupancy(agyRollup, { used: 280000 }, { decodeShare: 0.05 });
-  assert.equal(fitted.inputTokens + fitted.cacheReadTokens + fitted.cacheWriteTokens, 280000);
-  assert.ok(fitted.cacheReadTokens > 275000);
-  assert.equal(fitted.outputTokens, Math.round(35510 * 0.05));
-  assert.equal(fitted.totalTokens, 280000 + fitted.outputTokens);
+  assert.equal(fitted, agyRollup);
+  assert.equal(fitted.inputTokens + fitted.cacheReadTokens + fitted.cacheWriteTokens, 12385009);
+  assert.equal(fitted.outputTokens, 35510);
+  assert.equal(fitted.reasoningTokens, 11943);
+  assert.equal(fitted.totalTokens, 12420519);
   assert.equal(hostWouldKeep(fitted), true);
 });
 
-test("occupancy is only a fallback when the provider sent no bill", () => {
-  assert.deepEqual(usageWithOccupancy(null, { used: 38180 }), {
-    inputTokens: 38180,
-    outputTokens: 0,
-    totalTokens: 38180
-  });
+test("missing billing does not fabricate fake usage from context occupancy", () => {
+  assert.equal(usageWithOccupancy(null, { used: 38180 }), null);
+  assert.equal(usageWithOccupancy(undefined, { used: 38180 }), null);
   assert.equal(usageWithOccupancy(null, null), null);
 });
 
@@ -288,7 +293,7 @@ test("intermediate tool steps omit placeholder usage so context ring never drops
   }
 });
 
-test("multi-step turn rollup scales both prompt occupancy and output decode share", async () => {
+test("multi-step turn rollup emits exact cumulative billing without shrinking", async () => {
   const opened = openTurn();
   try {
     const rollup = readAcpUsage(GROK_TURNS[2]);
@@ -306,9 +311,27 @@ test("multi-step turn rollup scales both prompt occupancy and output decode shar
     const emitted = usagesOf(step2);
     assert.equal(emitted.length, 1);
     const u = emitted[0];
-    assert.equal(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens, 124769);
-    assert.ok(u.outputTokens > 0 && u.outputTokens < rollup.outputTokens);
+    assert.deepEqual(u, rollup);
     assert.equal(hostWouldKeep(u), true);
+  } finally {
+    await opened.close();
+  }
+});
+
+test("turn without billing emits no synthetic usage from context occupancy or surface seed", async () => {
+  const opened = openTurn();
+  try {
+    opened.turn.ctx = {
+      tokenMeter: {
+        contextPressure: () => ({ pressureTokens: 0 }),
+        measure: () => ({ surfaceTokens: 45000 })
+      }
+    };
+    opened.turn.onEvent({ type: "text", text: "partial" });
+    opened.turn.onEvent({ type: "context", used: 333278, size: 1048576 });
+    await opened.settle();
+    const chunks = await collect(drainTurnStep(opened.turn, undefined, "Antigravity"));
+    assert.deepEqual(usagesOf(chunks), []);
   } finally {
     await opened.close();
   }
@@ -409,7 +432,7 @@ test("streaming tool_call emits early tool-call-delta for firstTokenTime and sta
   }
 });
 
-test("late per-step usage scales outputTokens against unbilledDecodeMs instead of inflating short follow-up steps", async () => {
+test("late per-step usage preserves exact outputTokens instead of shrinking", async () => {
   const opened = openTurn();
   try {
     // Step 1 streams thinking for ~220ms and hands off before CodeBuddy's debounced step_usage arrives.
@@ -435,13 +458,8 @@ test("late per-step usage scales outputTokens against unbilledDecodeMs instead o
     const step2 = await collect(drainTurnStep(opened.turn, undefined, "CodeBuddy"));
     const emitted = usagesOf(step2);
     assert.equal(emitted.length, 1);
-    const u = emitted[0];
-    // Prompt & cache buckets stay untouched; outputTokens scaled down to Step 2's decode share.
-    assert.equal(u.inputTokens, 1000);
-    assert.equal(u.cacheReadTokens, 20000);
-    assert.ok(u.outputTokens > 0 && u.outputTokens < 4000, `expected scaled outputTokens, got ${u.outputTokens}`);
-    assert.equal(u.totalTokens, u.inputTokens + u.cacheReadTokens + u.outputTokens);
-    assert.equal(hostWouldKeep(u), true);
+    assert.deepEqual(emitted[0], lateStep1Usage);
+    assert.equal(hostWouldKeep(emitted[0]), true);
     assert.equal(opened.turn.unbilledDecodeMs, 0);
   } finally {
     await opened.close();
@@ -465,7 +483,7 @@ test("buffered tool-only intermediate steps contribute estimated decode time to 
   }
 });
 
-test("runtime tracks Grok live _meta.totalTokens and emits single-request prompt usage", async () => {
+test("runtime tracks Grok live _meta.totalTokens and emits whole-turn rollup usage", async () => {
   const dir = mkdtempSync(join(tmpdir(), "acp-usage-grok-"));
   const script = join(dir, "fake-grok.mjs");
   writeFileSync(script, `
@@ -501,14 +519,14 @@ test("runtime tracks Grok live _meta.totalTokens and emits single-request prompt
     assert.deepEqual(contexts, [124769, 16712]);
     const usages = events.filter((e) => e.type === "usage");
     assert.equal(usages.length, 1);
-    assert.equal(usages[0].singleRequest, true);
+    assert.equal(usages[0].singleRequest, false);
     assert.deepEqual(usages[0].usage, {
-      inputTokens: 200,
-      outputTokens: 49,
-      totalTokens: 16761,
-      cacheReadTokens: 16512,
+      inputTokens: 14615,
+      outputTokens: 111,
+      totalTokens: 33414,
+      cacheReadTokens: 18688,
       cacheWriteTokens: 0,
-      reasoningTokens: 37
+      reasoningTokens: 69
     });
   } finally {
     host.dispose();

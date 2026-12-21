@@ -6,6 +6,8 @@ The same model often performs better on its own harness, but constantly switchin
 
 `dsh-acp-client` connects local CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen CLIs to DeepSeek Harness Web via [ACP](https://agentclientprotocol.com) (stdio).
 
+![dsh-acp-client preview](./docs/preview.png)
+
 ## Prerequisites
 
 Sign in once with each official CLI in your terminal. Sessions require a workspace directory.

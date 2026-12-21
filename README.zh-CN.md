@@ -6,6 +6,8 @@
 
 `dsh-acp-client` 通过官方 [ACP](https://agentclientprotocol.com)（stdio）把本机 CodeBuddy、Claude、Codex、Grok、Antigravity、Kimi、GLM、MiniMax、Qwen CLI 接入 DeepSeek Harness Web。
 
+![dsh-acp-client 界面预览](./docs/preview.png)
+
 ## 前提
 
 先在终端用对应官方 CLI 登录一次；会话需指定工作区目录。
