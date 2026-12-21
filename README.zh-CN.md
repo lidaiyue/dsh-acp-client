@@ -44,6 +44,25 @@ dsh plugin --profile web add dsh-acp-client@latest
 
 命令行安装后重启 `dsh web` 并硬刷新页面，新建会话时在 **Agent / 智能体** 预设中选择即可。
 
+## 开启 / 关闭预设
+
+在 **插件 → 已安装 → dsh-acp-client** 中，单独切换各 `preset-*` 开关（`preset-codebuddy`、`preset-claude`、`preset-codex`、`preset-grok`、`preset-agy`、`preset-kimi`、`preset-glm`、`preset-minimax`、`preset-qianwen`）；保持主组件 `dsh-acp-client`（`acp-client`）为开启状态。
+
+关闭后的预设会自动从新建会话的 **Agent / 智能体** 预设列表与顶部订阅额度卡片中隐藏。
+
+![开启或关闭 ACP 预设](./docs/presets.png)
+
+## 刷新模型
+
+打开 **设置 → ACP 更新**（或在 **插件 → 已安装 → dsh-acp-client** 页面向下滚动）：
+
+- 点击右上角 **刷新模型**：一键强制刷新所有 Agent 的模型列表。
+- 点击对应行右侧 **刷新模型**：仅刷新该 Agent 的模型列表。
+
+切换进入预设或遇到未知模型报错时，插件也会自动刷新目录。
+
+![刷新 ACP 模型列表](./docs/refresh-models.png)
+
 ## 特性
 
 - **原汁原味**：只转发你的消息、图片和工作区，不注入 DSH 系统提示词和工具；标题本地生成，无额外 token 消耗。

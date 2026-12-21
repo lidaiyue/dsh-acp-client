@@ -44,6 +44,25 @@ dsh plugin --profile web add dsh-acp-client@latest
 
 Restart `dsh web` (if installed via CLI) and hard-refresh. Pick an agent from the **Agent** preset selector on a new session.
 
+## Enable / Disable Presets
+
+Open **Plugins → Installed → dsh-acp-client** and toggle individual `preset-*` entries (`preset-codebuddy`, `preset-claude`, `preset-codex`, `preset-grok`, `preset-agy`, `preset-kimi`, `preset-glm`, `preset-minimax`, `preset-qianwen`). Keep the main `dsh-acp-client` (`acp-client`) switch enabled.
+
+Disabled presets are automatically hidden from both the new-session **Agent** preset picker and the top-bar subscription quota chips.
+
+![Enable or disable ACP presets](./docs/presets.png)
+
+## Refresh Models
+
+Open **Settings → ACP Updates** (or scroll down inside **Plugins → Installed → dsh-acp-client**):
+
+- Click **Refresh Models** in the top-right to force-refresh model catalogs for all agents.
+- Click **Refresh Models** on an individual row to refresh just that agent.
+
+Each preset also refreshes its catalog automatically when you switch into it or after an unknown-model error.
+
+![Refresh ACP model catalogs](./docs/refresh-models.png)
+
 ## Highlights
 
 - **Zero overhead**: Only forwards your message, images, and workspace — no DSH system prompt or tools injected; titles are generated locally with no extra tokens.
