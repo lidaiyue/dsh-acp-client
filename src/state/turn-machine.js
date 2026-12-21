@@ -173,7 +173,6 @@ export class TurnMachine {
     this.permissionWaitStartedAt = 0;
     this.permissionWaitMs = 0;
     this.turnPromptSentAt = undefined;
-    this.seedAttempted = false;
     this.usageEmitted = false;
     this.wake = undefined;
     this._stepUsageWakes = [];

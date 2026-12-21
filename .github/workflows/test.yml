@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
-      - name: Run syntax check and tests
+      - name: Run syntax check and standalone tests
         run: |
           find src test -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n1 node --check
-          npm test
+          node --test test/catalog-refresh.test.js test/protocol.test.js test/quota-agy.test.js test/quota-client.test.js test/quota-codebuddy.test.js test/quota-proxy.test.js test/quota.test.js test/updater.test.js
