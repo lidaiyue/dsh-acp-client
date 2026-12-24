@@ -213,6 +213,10 @@ export async function* streamTurn(options, deps = {}) {
       return;
     }
 
+    // Overlap cold CLI startup with attachment/image preparation.
+    if (typeof director.prewarm === "function") {
+      try { void director.prewarm(sessionId, agentId, cwd).catch(() => {}); } catch {}
+    }
     let prompt;
     try {
       prompt = await acpPromptFromContent(content, { attachments: serviceOf(ctx, "attachments"), signal });

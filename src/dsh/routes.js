@@ -11,6 +11,7 @@ import { presetOf, workspaceOf } from "./preset.js";
 export const AGENTS_PATH = "/plugins/dsh-acp-client/agents";
 export const PRESETS_PATH = "/plugins/dsh-acp-client/presets";
 export const COMMANDS_PATH = "/plugins/dsh-acp-client/commands";
+export const PREWARM_PATH = "/plugins/dsh-acp-client/prewarm";
 export const MODELS_REFRESH_PATH = "/plugins/dsh-acp-client/models/refresh";
 export const LIVE_STATS_PATH = "/plugins/dsh-acp-client/live-stats";
 export const UPDATES_PATH = "/plugins/dsh-acp-client/updates";
@@ -412,8 +413,10 @@ export function createCommandsRoute(ctx, { director, commandStore, config = {}, 
       const queryCwd = trimmed(url.searchParams.get("cwd"));
       const refreshParam = trimmed(url.searchParams.get("refresh"));
       const forceParam = trimmed(url.searchParams.get("force"));
+      const noWaitParam = trimmed(url.searchParams.get("noWait"));
       const waitRefresh = refreshParam === "1" || refreshParam === "true" || forceParam === "1" || forceParam === "true";
       const forceRefresh = forceParam === "1" || forceParam === "true";
+      const noWait = noWaitParam === "1" || noWaitParam === "true";
 
       const agentsSvc = (typeof getAgents === "function" ? getAgents() : undefined) || serviceOf(ctx, "agents");
       let liveAgent;
@@ -483,7 +486,7 @@ export function createCommandsRoute(ctx, { director, commandStore, config = {}, 
 
       if (!waitRefresh && cached.commands !== null) {
         if (typeof commandStore.scheduleRefresh === "function") {
-          commandStore.scheduleRefresh({ agentId: agentDef.id, cwd });
+          commandStore.scheduleRefresh({ agentId: agentDef.id, cwd, sessionId: verifiedSessionId });
         }
         json(res, 200, {
           ok: true,
@@ -496,8 +499,23 @@ export function createCommandsRoute(ctx, { director, commandStore, config = {}, 
         return;
       }
 
+      if (noWait && !waitRefresh && cached.commands === null) {
+        if (typeof commandStore.scheduleRefresh === "function") {
+          commandStore.scheduleRefresh({ agentId: agentDef.id, cwd, sessionId: verifiedSessionId });
+        }
+        json(res, 200, {
+          ok: true,
+          agentId: agentDef.id,
+          agentName: agentDef.name,
+          commands: [],
+          source: "none",
+          updatedAt: 0
+        });
+        return;
+      }
+
       if (typeof commandStore.refresh === "function") {
-        const refreshed = await commandStore.refresh({ agentId: agentDef.id, cwd, force: forceRefresh });
+        const refreshed = await commandStore.refresh({ agentId: agentDef.id, cwd, force: forceRefresh, sessionId: verifiedSessionId });
         json(res, 200, {
           ok: true,
           agentId: agentDef.id,
@@ -517,6 +535,65 @@ export function createCommandsRoute(ctx, { director, commandStore, config = {}, 
         source: cached.source,
         updatedAt: cached.updatedAt
       });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  };
+}
+
+export function createPrewarmRoute(ctx, { director, config = {}, getAgents } = {}) {
+  return async function handlePrewarmRoute(req, res, peer) {
+    if (req.method !== "POST") {
+      json(res, 405, { ok: false, reason: "method" });
+      return;
+    }
+    if (!checkTrust(req, res, ctx, peer)) return;
+    try {
+      const body = await readJsonBody(req);
+      const sessionId = trimmed(body.sessionId);
+      const bodyAgentId = trimmed(body.agentId);
+      const bodyCwd = trimmed(body.cwd);
+      if (sessionId === "") {
+        json(res, 400, { ok: false, reason: "missing-session", error: "sessionId is required" });
+        return;
+      }
+      const agentsSvc = (typeof getAgents === "function" ? getAgents() : undefined) || serviceOf(ctx, "agents");
+      let liveAgent;
+      if (agentsSvc && typeof agentsSvc.get === "function") {
+        try { liveAgent = agentsSvc.get(sessionId); } catch {}
+      }
+      if (liveAgent) {
+        const header = liveAgent.session && liveAgent.session.header;
+        if (header && (header.origin === "subagent" || Number(header.delegationDepth) > 0)) {
+          json(res, 200, { ok: true, started: false, reason: "subagent" });
+          return;
+        }
+      }
+      const livePreset = liveAgent ? trimmed(presetOf(liveAgent, serviceOf(ctx, "agentPresets"))) : "";
+      const resolvedId = (bodyAgentId !== "" && agentById(bodyAgentId, config)) ? bodyAgentId : livePreset;
+      const agentDef = agentById(resolvedId, config);
+      if (!agentDef) {
+        json(res, 200, { ok: true, started: false, reason: "not-acp" });
+        return;
+      }
+      let cwd = liveAgent ? workspaceOf(liveAgent) : "";
+      if (!cwd && bodyCwd !== "") {
+        const normalized = normalizeSafeCwd(bodyCwd);
+        if (normalized !== "") {
+          const known = collectKnownWorkspaces(agentsSvc, director);
+          if (known.has(normalized)) cwd = normalized;
+        }
+      }
+      if (trimmed(cwd) === "") {
+        json(res, 200, { ok: true, started: false, reason: "no-workspace" });
+        return;
+      }
+      if (director && typeof director.prewarm === "function") {
+        try { void director.prewarm(sessionId, agentDef.id, cwd).catch(() => {}); } catch {}
+        json(res, 200, { ok: true, started: true, agentId: agentDef.id });
+        return;
+      }
+      json(res, 200, { ok: true, started: false, reason: "unavailable" });
     } catch (err) {
       sendRouteError(res, err);
     }

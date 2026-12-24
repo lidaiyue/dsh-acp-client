@@ -216,3 +216,105 @@ test("CodeBuddy Step-1 grace waits briefly for debounced step_usage and wakes im
   resolvePrompt3({ stopReason: "cancelled" });
   await nonGrace.cleanup();
 });
+
+test("TurnMachine buffered single-chunk tool steps use effective decode window and switch to exact outputTokens after settlement", async () => {
+  const registry = new TurnRegistry();
+  let resolvePrompt;
+  const host = {
+    agentId: "agy",
+    cwd: process.cwd(),
+    command: "agy",
+    prompt: () => new Promise((r) => { resolvePrompt = r; })
+  };
+  const turn = new TurnMachine({
+    host,
+    sessionId: "agy-buffered",
+    agent: { id: "agy-buffered" },
+    ctx: {},
+    label: "Antigravity",
+    registry,
+    prompt: "inspect repo",
+    model: "gemini-4-neon"
+  });
+  registry.set("agy-buffered", turn);
+
+  // Step 1: buffered tool call arrives in a single chunk after ~260ms wall time.
+  turn.noteLiveStepStart();
+  await new Promise((r) => setTimeout(r, 260));
+  turn.noteLiveDelta('{"command":"git status && ls -la && echo hello world from buffered tool call"}');
+  turn.noteLiveStepEnd();
+
+  const mid = registry.liveStats("agy-buffered");
+  assert.equal(mid.running, true);
+  // Must NOT compress the buffered step down to 1ms.
+  assert.ok(mid.decodeMs >= 100, `expected buffered step decodeMs >= 100ms, got ${mid.decodeMs}`);
+  assert.ok(mid.tps === null || mid.tps < 300, `buffered step tps should not spike, got ${mid.tps}`);
+
+  // Step 2: short final response + whole-turn rollup usage with much larger exact outputTokens (hidden reasoning).
+  turn.noteLiveStepStart();
+  await new Promise((r) => setTimeout(r, 220));
+  turn.noteLiveDelta("Done.");
+  turn.noteLiveStepEnd();
+
+  turn.onEvent({
+    type: "usage",
+    usage: {
+      inputTokens: 10_000,
+      outputTokens: 200,
+      totalTokens: 10_200,
+      reasoningTokens: 150
+    },
+    singleRequest: false
+  });
+  resolvePrompt({ stopReason: "end_turn" });
+  await turn.cleanup();
+
+  const done = registry.liveStats("agy-buffered");
+  assert.equal(done.running, false);
+  assert.equal(done.exactOutputTokens, 200);
+  assert.ok(done.decodeMs >= 200, `expected combined effective decodeMs >= 200ms, got ${done.decodeMs}`);
+  const expectedTps = Math.round((200 / (done.decodeMs / 1000)) * 10) / 10;
+  assert.equal(done.tps, expectedTps);
+});
+
+test("TurnMachine streaming step with slow TTFT keeps rawDecodeMs and ignores post-token wait at step end", async () => {
+  const registry = new TurnRegistry();
+  let resolvePrompt;
+  const host = {
+    agentId: "agy",
+    cwd: process.cwd(),
+    command: "agy",
+    prompt: () => new Promise((r) => { resolvePrompt = r; })
+  };
+  const turn = new TurnMachine({
+    host,
+    sessionId: "agy-slow-ttft",
+    agent: { id: "agy-slow-ttft" },
+    ctx: {},
+    label: "Antigravity",
+    registry,
+    prompt: "think deeply",
+    model: "gemini-4-neon"
+  });
+  registry.set("agy-slow-ttft", turn);
+
+  const t0 = Date.now();
+  turn.turnPromptSentAt = t0 - 4000;
+  turn.liveMetrics.startedAt = t0 - 4000;
+  turn.noteLiveStepStart(t0 - 4000);
+  // Slow TTFT (3.8s), fast multi-chunk streaming decode (200ms), then 2s post-token wait before step end.
+  turn.liveMetrics.firstTokenAt = t0 - 200;
+  turn.liveMetrics.lastTokenAt = t0;
+  turn.liveMetrics.stepFirstTokenAt = t0 - 200;
+  turn.liveMetrics.stepLastTokenAt = t0;
+  turn.liveMetrics.stepDeltaCount = 5;
+  turn.liveMetrics.outputTokensEst = 20;
+  turn.noteLiveStepEnd(t0 + 2000);
+
+  const snap = registry.liveStats("agy-slow-ttft");
+  assert.equal(snap.decodeMs, 200, "slow TTFT streaming step must keep rawDecodeMs and exclude post-token wait");
+  assert.equal(snap.tps, 100);
+
+  resolvePrompt({ stopReason: "end_turn" });
+  await turn.cleanup();
+});

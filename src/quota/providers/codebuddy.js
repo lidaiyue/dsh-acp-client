@@ -184,16 +184,40 @@ function bundleExecutable(bundle) {
   return existsSync(path) ? path : undefined;
 }
 
-function findAppExecutable(env = process.env) {
+function windowsAppCandidates(home = homedir(), env = process.env) {
+  const local = env.LOCALAPPDATA || win32.join(home, "AppData", "Local");
+  const programFiles = env.ProgramFiles || env.PROGRAMFILES;
+  const programFilesX86 = env["ProgramFiles(x86)"] || env["PROGRAMFILES(X86)"];
+  const roots = [...new Set([
+    win32.join(local, "Programs"),
+    local,
+    programFiles,
+    programFilesX86,
+  ].filter(Boolean))];
+  const names = ["WorkBuddy", "WorkBuddy AI"];
+  return roots.flatMap((root) => names.map((name) => win32.join(root, name, `${name}.exe`)));
+}
+
+export function findAppExecutable(
+  env = process.env,
+  platform = process.platform,
+  home = homedir(),
+  fileExists = existsSync,
+) {
   const rawOverride = typeof env[APP_EXECUTABLE_ENV] === "string" && env[APP_EXECUTABLE_ENV].trim() !== ""
     ? env[APP_EXECUTABLE_ENV]
     : (typeof env[LEGACY_APP_EXECUTABLE_ENV] === "string" ? env[LEGACY_APP_EXECUTABLE_ENV] : "");
   const override = rawOverride.trim();
-  if (override !== "") return existsSync(override) ? override : undefined;
-  for (const parent of ["/Applications", join(homedir(), "Applications")]) {
-    for (const name of ["WorkBuddy.app", "WorkBuddy AI.app"]) {
-      const executable = bundleExecutable(join(parent, name));
-      if (executable !== undefined) return executable;
+  if (override !== "") return fileExists(override) ? override : undefined;
+  if (platform === "win32") {
+    return windowsAppCandidates(home, env).find((candidate) => fileExists(candidate));
+  }
+  if (platform === "darwin") {
+    for (const parent of ["/Applications", join(home, "Applications")]) {
+      for (const name of ["WorkBuddy.app", "WorkBuddy AI.app"]) {
+        const executable = bundleExecutable(join(parent, name));
+        if (executable !== undefined) return executable;
+      }
     }
   }
   return undefined;

@@ -85,8 +85,9 @@ dsh plugin --profile web add dsh-acp-client@latest
 | `updateCheckIntervalMs` | `21600000` | 更新检查缓存周期（ms，`0` 关闭自动检查） |
 | `maxPromptAttempts` | `1` | 上游报错单轮最大尝试次数（`1` 关闭自动重试） |
 | `retryBackoffMs` | `800` | 重试退避基数（ms，`maxPromptAttempts > 1` 生效） |
+| `replayGraceMs` | `300` | `session/load` 后等待历史回放完成的最长时间（ms；`session/resume` 不等待） |
 | `mcpServers` | `[]` | 传给 `session/new` 的 MCP 服务列表 |
-| `debugTrace` | `false` | 写原始 JSON-RPC 日志到 `~/.dsh/dsh-acp-client/trace-*.jsonl` |
+| `debugTrace` | `false` | 将 ACP 启动分段耗时（initialize / session / replay）写入 DSH 日志 |
 
 ## 许可证
 

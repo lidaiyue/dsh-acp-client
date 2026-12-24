@@ -314,7 +314,7 @@ export class AcpCommandStore {
     return !last || Date.now() - last >= this.retryIntervalMs;
   }
 
-  async refresh({ agentId = "", cwd = "", force = false, graceMs } = {}) {
+  async refresh({ agentId = "", cwd = "", force = false, graceMs, sessionId = "" } = {}) {
     const id = trimmed(agentId);
     if (this.disposed || id === "" || !this.loader) {
       const cur = this.get({ agentId: id, cwd });
@@ -335,8 +335,9 @@ export class AcpCommandStore {
 
     this.#setBounded(this.lastAttempts, key, Date.now());
     const waitMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : this.graceMs;
+    const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId).trim();
     const job = Promise.resolve()
-      .then(() => this.loader(dir, id, { graceMs: waitMs }))
+      .then(() => this.loader(dir, id, { graceMs: waitMs, ...(sid !== "" ? { sessionId: sid } : {}) }))
       .then((result) => {
         if (this.disposed) return { commands: [], source: "none", updatedAt: 0, stale: false };
         if (Array.isArray(result)) {
@@ -367,14 +368,15 @@ export class AcpCommandStore {
     return job;
   }
 
-  scheduleRefresh({ agentId = "", cwd = "" } = {}) {
+  scheduleRefresh({ agentId = "", cwd = "", sessionId = "" } = {}) {
     if (this.disposed || !this.loader) return;
     const id = trimmed(agentId);
     if (id === "") return;
     const dir = normalizeCwdKey(cwd);
     const key = workspaceCacheKey(id, dir);
     if (this.inflight.has(key) || !this.canAttempt(id, dir)) return;
-    void this.refresh({ agentId: id, cwd: dir }).catch(() => {});
+    const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId).trim();
+    void this.refresh({ agentId: id, cwd: dir, ...(sid !== "" ? { sessionId: sid } : {}) }).catch(() => {});
   }
 
   releaseSession(sessionId) {

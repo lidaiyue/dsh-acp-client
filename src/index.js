@@ -23,11 +23,13 @@ import {
   pickSelectionInScope,
   presetOf,
   reconcileDefaultPreset,
-  scopeForPreset
+  scopeForPreset,
+  workspaceOf
 } from "./dsh/preset.js";
 import {
   AGENTS_PATH,
   COMMANDS_PATH,
+  PREWARM_PATH,
   PRESETS_PATH,
   createPresetsRoute,
   LIVE_STATS_PATH,
@@ -39,6 +41,7 @@ import {
   createCommandsRoute,
   createLiveStatsRoute,
   createModelsRefreshRoute,
+  createPrewarmRoute,
   createUpdatesApplyRoute,
   createUpdatesCheckRoute,
   createUpdatesRoute
@@ -324,6 +327,22 @@ function bindAcpJobController(agent, preset, { config }) {
   ensureAcpJobController(agent);
 }
 
+function requestPrewarm(director, config, agent, preset, sessionId) {
+  if (!agent || !isAcpPreset(preset, config)) return;
+  const header = agent.session && agent.session.header;
+  if (header && (header.origin === "subagent" || Number(header.delegationDepth) > 0)) return;
+  if (typeof director.prewarm !== "function") return;
+  const rawSid = sessionId !== undefined && sessionId !== null && String(sessionId) !== ""
+    ? String(sessionId)
+    : (agent.id !== undefined && agent.id !== null ? String(agent.id) : "");
+  if (rawSid === "") return;
+  const cwd = workspaceOf(agent);
+  if (trimmed(cwd) === "") return;
+  queueMicrotask(() => {
+    try { void director.prewarm(rawSid, preset, cwd).catch(() => {}); } catch {}
+  });
+}
+
 function publishModelScope(ctx, catalogs, config) {
   if (!ctx || !ctx.reflect || typeof ctx.reflect.provide !== "function") return;
   ctx.reflect.provide("acpModelScope", {
@@ -386,9 +405,19 @@ export function apply(ctx, config = {}) {
       });
     }
   };
+  const onStartupTiming = (timing, info = {}) => {
+    if (!config || config.debugTrace !== true) return;
+    try {
+      const logger = ctx && ctx.logger;
+      if (logger && typeof logger.info === "function") {
+        logger.info(`dsh-acp-client: ACP startup ${JSON.stringify({ agentId: info.agentId || "", sessionId: info.sessionId || "", ...timing })}`);
+      }
+    } catch {}
+  };
   director.onCatalog = onCatalog;
   director.onContextWindow = onContextWindow;
   director.onAvailableCommands = onAvailableCommands;
+  director.onStartupTiming = onStartupTiming;
 
   const selections = new Map();
   const toolExecutorStops = new Map();
@@ -400,6 +429,7 @@ export function apply(ctx, config = {}) {
     if (director.onCatalog === onCatalog) director.onCatalog = undefined;
     if (director.onContextWindow === onContextWindow) director.onContextWindow = undefined;
     if (director.onAvailableCommands === onAvailableCommands) director.onAvailableCommands = undefined;
+    if (director.onStartupTiming === onStartupTiming) director.onStartupTiming = undefined;
     if (updater && updater.catalogs === catalogs) updater.catalogs = undefined;
     for (const cat of catalogs.values()) { try { cat.dispose(); } catch {} }
     try { void catalogCache.flush(); } catch {}
@@ -447,6 +477,11 @@ export function apply(ctx, config = {}) {
           kind: "exact",
           path: COMMANDS_PATH,
           handler: createCommandsRoute(ctx, { director, commandStore, config, getAgents: () => agentsServiceRef })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: PREWARM_PATH,
+          handler: createPrewarmRoute(ctx, { director, config, getAgents: () => agentsServiceRef })
         }),
         webCtx.webServer.register({
           kind: "exact",
@@ -624,6 +659,7 @@ export function apply(ctx, config = {}) {
         const presets = serviceOf(child, "agentPresets");
         const preset = trimmed(agentPreset) || presetOf(agent, presets);
         bindAgentHooks(agent, preset);
+        requestPrewarm(director, config, agent, preset, sessionId);
       });
 
       const onDisposed = child.on("agent/disposed", (payload) => {

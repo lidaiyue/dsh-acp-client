@@ -185,9 +185,13 @@ export class TurnMachine {
       startedAt: Date.now(),
       firstTokenAt: undefined,
       lastTokenAt: undefined,
+      stepStartedAt: undefined,
+      stepPermissionWaitStart: 0,
       stepFirstTokenAt: undefined,
       stepLastTokenAt: undefined,
+      stepDeltaCount: 0,
       priorDecodeMs: 0,
+      priorEffectiveDecodeMs: 0,
       outputTokensEst: 0,
       steps: 0,
       contextWindow: typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
@@ -1276,45 +1280,89 @@ export class TurnMachine {
     });
   }
 
-  noteLiveStepStart() {
+  noteLiveStepStart(now = Date.now()) {
+    this.liveMetrics.stepStartedAt = now;
+    this.liveMetrics.stepPermissionWaitStart = this.totalPermissionWaitMs(now);
     this.liveMetrics.stepFirstTokenAt = undefined;
     this.liveMetrics.stepLastTokenAt = undefined;
+    this.liveMetrics.stepDeltaCount = 0;
   }
 
   noteLiveDelta(text) {
     if (typeof text !== "string" || text.length === 0) return;
     const now = Date.now();
+    if (this.liveMetrics.stepStartedAt === undefined) {
+      this.liveMetrics.stepStartedAt = this.liveMetrics.startedAt;
+      this.liveMetrics.stepPermissionWaitStart = 0;
+    }
     this.liveMetrics.outputTokensEst += estimateOutputTokens(text);
     if (this.liveMetrics.firstTokenAt === undefined) this.liveMetrics.firstTokenAt = now;
     this.liveMetrics.lastTokenAt = now;
     if (this.liveMetrics.stepFirstTokenAt === undefined) this.liveMetrics.stepFirstTokenAt = now;
     this.liveMetrics.stepLastTokenAt = now;
+    this.liveMetrics.stepDeltaCount += 1;
   }
 
-  noteLiveStepEnd() {
+  #computeStepDecodeWindow(now, { closing = false } = {}) {
     const first = this.liveMetrics.stepFirstTokenAt;
     const last = this.liveMetrics.stepLastTokenAt;
-    if (first !== undefined && last !== undefined) {
-      this.liveMetrics.priorDecodeMs += Math.max(1, last - first);
+    if (first === undefined || last === undefined) {
+      return { liveDecodeMs: 0, effectiveDecodeMs: 0 };
     }
+    const endAt = closing
+      ? last
+      : (now - last <= 1_500 && !this.settled ? now : last);
+    const rawDecodeMs = Math.max(1, endAt - first);
+    const promptSentAt = typeof this.turnPromptSentAt === "number" ? this.turnPromptSentAt : 0;
+    const baseStart = this.liveMetrics.stepStartedAt !== undefined
+      ? this.liveMetrics.stepStartedAt
+      : this.liveMetrics.startedAt;
+    const startedAt = Math.max(baseStart, promptSentAt);
+    const permStart = typeof this.liveMetrics.stepPermissionWaitStart === "number"
+      ? this.liveMetrics.stepPermissionWaitStart
+      : 0;
+    const permWait = Math.max(0, this.totalPermissionWaitMs(endAt) - permStart);
+    const wallMs = Math.max(rawDecodeMs, Math.max(0, endAt - startedAt - permWait));
+    const prefill = Math.min(PREFILL_TTFT_ESTIMATE_MS, wallMs * 0.5);
+    const effectiveDecodeMs = Math.max(rawDecodeMs, Math.round(wallMs - prefill));
+    const buffered = this.liveMetrics.stepDeltaCount <= 2;
+    return {
+      liveDecodeMs: buffered ? effectiveDecodeMs : rawDecodeMs,
+      effectiveDecodeMs
+    };
+  }
+
+  noteLiveStepEnd(now = Date.now()) {
+    const { liveDecodeMs, effectiveDecodeMs } = this.#computeStepDecodeWindow(now, { closing: true });
+    if (liveDecodeMs > 0) this.liveMetrics.priorDecodeMs += liveDecodeMs;
+    if (effectiveDecodeMs > 0) this.liveMetrics.priorEffectiveDecodeMs += effectiveDecodeMs;
+    this.liveMetrics.stepStartedAt = undefined;
+    this.liveMetrics.stepPermissionWaitStart = 0;
     this.liveMetrics.stepFirstTokenAt = undefined;
     this.liveMetrics.stepLastTokenAt = undefined;
+    this.liveMetrics.stepDeltaCount = 0;
     this.liveMetrics.steps += 1;
   }
 
   liveStatsSnapshot(now = Date.now()) {
-    const first = this.liveMetrics.stepFirstTokenAt;
-    const last = this.liveMetrics.stepLastTokenAt;
-    let activeStepDecodeMs = 0;
-    if (first !== undefined && last !== undefined) {
-      const tailAt = now - last <= 1_500 && !this.settled ? now : last;
-      activeStepDecodeMs = Math.max(1, tailAt - first);
-    }
-    const decodeMs = this.liveMetrics.priorDecodeMs + activeStepDecodeMs;
+    const active = this.#computeStepDecodeWindow(now, { closing: false });
+    const liveDecodeMs = this.liveMetrics.priorDecodeMs + active.liveDecodeMs;
+    const effectiveDecodeMs = this.liveMetrics.priorEffectiveDecodeMs + active.effectiveDecodeMs;
     const estimatedOutputTokens = Math.round(this.liveMetrics.outputTokensEst);
-    const tps = decodeMs >= 150 && estimatedOutputTokens > 0
-      ? Math.round((estimatedOutputTokens / (decodeMs / 1000)) * 10) / 10
+    const exactOutputTokens = this.usage
+      && typeof this.usage.outputTokens === "number"
+      && Number.isFinite(this.usage.outputTokens)
+      && this.usage.outputTokens > 0
+      && this.stepUsagesEmitted === 0
+      ? Math.round(this.usage.outputTokens)
       : null;
+    const useExact = exactOutputTokens !== null && effectiveDecodeMs >= 150;
+    const decodeMs = useExact ? effectiveDecodeMs : liveDecodeMs;
+    const tps = useExact
+      ? Math.round((exactOutputTokens / (effectiveDecodeMs / 1000)) * 10) / 10
+      : (liveDecodeMs >= 150 && estimatedOutputTokens > 0
+          ? Math.round((estimatedOutputTokens / (liveDecodeMs / 1000)) * 10) / 10
+          : null);
     const promptSentAt = typeof this.turnPromptSentAt === "number" ? this.turnPromptSentAt : this.liveMetrics.startedAt;
     const anchorAt = this.liveMetrics.firstTokenAt !== undefined
       ? (this.liveMetrics.firstTokenAt >= promptSentAt ? promptSentAt : this.liveMetrics.startedAt)
@@ -1329,6 +1377,9 @@ export class TurnMachine {
     const contextPercent = contextUsed !== null && contextSize !== null && contextSize > 0
       ? Math.min(100, Math.round((contextUsed / contextSize) * 100))
       : null;
+    const startup = this.host && this.host.startupTiming && typeof this.host.startupTiming === "object"
+      ? { ...this.host.startupTiming }
+      : null;
     return {
       sessionId: this.sessionId,
       agentId: this.liveMetrics.agentId,
@@ -1336,6 +1387,7 @@ export class TurnMachine {
       running: !this.settled,
       steps: this.liveMetrics.steps,
       estimatedOutputTokens,
+      ...(exactOutputTokens !== null ? { exactOutputTokens } : {}),
       decodeMs,
       tps,
       ttftMs,
@@ -1343,6 +1395,7 @@ export class TurnMachine {
       contextSize,
       contextPercent,
       hasExactUsage: Boolean(this.usage || this.stepUsagesEmitted > 0 || (this.stepUsages && this.stepUsages.length > 0)),
+      ...(startup ? { startup } : {}),
       updatedAt: now
     };
   }

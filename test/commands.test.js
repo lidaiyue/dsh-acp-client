@@ -155,10 +155,12 @@ test("AcpCommandStore persists to disk, enforces live > workspace > fallback pre
   try {
     const cache1 = createCommandCacheStore({ path: cacheFile });
     let loads = 0;
+    const loaderOpts = [];
     const store1 = new AcpCommandStore({
       cache: cache1,
-      loader: async (cwd, agentId) => {
+      loader: async (cwd, agentId, opts) => {
         loads += 1;
+        loaderOpts.push(opts);
         await new Promise((r) => setTimeout(r, 15));
         return [{ name: `cmd-${agentId}`, description: `from ${cwd}` }];
       }
@@ -166,10 +168,11 @@ test("AcpCommandStore persists to disk, enforces live > workspace > fallback pre
 
     // Cold single-flight refresh
     const [r1, r2] = await Promise.all([
-      store1.refresh({ agentId: "claude", cwd: "/proj/a" }),
-      store1.refresh({ agentId: "claude", cwd: "/proj/a" })
+      store1.refresh({ agentId: "claude", cwd: "/proj/a", sessionId: "sess-x" }),
+      store1.refresh({ agentId: "claude", cwd: "/proj/a", sessionId: "sess-x" })
     ]);
     assert.equal(loads, 1, "concurrent refreshes for same (agent, cwd) must coalesce");
+    assert.equal(loaderOpts[0].sessionId, "sess-x", "sessionId must reach the command loader for host promotion");
     assert.equal(r1.commands[0].name, "cmd-claude");
     assert.equal(r2.commands[0].name, "cmd-claude");
 
@@ -320,6 +323,32 @@ test("createCommandsRoute enforces trust, resolves live/cache/refresh, and retur
   await handler(loopbackGet(`${COMMANDS_PATH}?sessionId=s-acp`), resLive);
   assert.equal(resLive.json.source, "live");
   assert.deepEqual(resLive.json.commands, liveList);
+
+  // noWait=1 returns immediately on cold cache and triggers background refresh
+  let bgResolve;
+  let bgCalls = 0;
+  const bgStore = new AcpCommandStore({
+    loader: () => new Promise((resolve) => {
+      bgCalls += 1;
+      bgResolve = resolve;
+    })
+  });
+  const bgHandler = createCommandsRoute(ctx, { director: { liveCommands: () => null }, commandStore: bgStore, config: {} });
+  const t0 = Date.now();
+  const resNoWait = createFakeRes();
+  await bgHandler(loopbackGet(`${COMMANDS_PATH}?sessionId=s-acp&noWait=1`), resNoWait);
+  assert.ok(Date.now() - t0 < 100, "noWait=1 must not block on cold command loader");
+  assert.equal(resNoWait.status, 200);
+  assert.equal(resNoWait.json.source, "none");
+  assert.deepEqual(resNoWait.json.commands, []);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(bgCalls, 1, "noWait=1 must schedule background refresh");
+  bgResolve([{ name: "warm-cmd", description: "Loaded in background" }]);
+  await new Promise((r) => setTimeout(r, 10));
+  const resAfter = createFakeRes();
+  await bgHandler(loopbackGet(`${COMMANDS_PATH}?sessionId=s-acp&noWait=1`), resAfter);
+  assert.equal(resAfter.json.source, "cache");
+  assert.deepEqual(resAfter.json.commands.map((c) => c.name), ["warm-cmd"]);
 });
 
 test("web client registers '/' inputTrigger source, filters/ranks/sections commands & skills, and reacts to preset switch", async () => {
@@ -427,6 +456,9 @@ test("web client registers '/' inputTrigger source, filters/ranks/sections comma
   // ACP preset fetches and populates lexicon + candidates
   let lexiconNotifies = 0;
   const offLex = registered.subscribeLexicon({ sessionId: "s-1" }, () => { lexiconNotifies += 1; });
+  registered.warm({ sessionId: "s-1" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests.length, 0, "warm must not eagerly probe commands before `/` is used");
   const cands = Array.from(await registered.candidates({ sessionId: "s-1" }, { query: "", position: "leading" }));
   assert.deepEqual(cands.map((c) => c.name), ["review", "gsd:plan", "verify"]);
   assert.deepEqual(Array.from(registered.lexicon({ sessionId: "s-1" })), ["review", "gsd:plan", "verify"]);
@@ -437,10 +469,12 @@ test("web client registers '/' inputTrigger source, filters/ranks/sections comma
   // Pick produces literal `/<name> ` insert (flows through normal session/prompt to ACP agent)
   assert.deepEqual({ ...registered.onPick({ candidate: cands[0] }) }, { text: "/review " });
 
-  // Switching preset invalidates old cache, notifies lexicon, and loads new preset commands
+  // Switching preset invalidates old cache, notifies lexicon, and loads new preset commands lazily
+  const requestsBeforeSwitch = requests.length;
   currentPreset = "codex";
   for (const fn of presetListeners) fn();
   await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests.length, requestsBeforeSwitch, "preset switch must not eagerly probe commands");
   const codexCands = Array.from(await registered.candidates({ sessionId: "s-1" }, { query: "", position: "leading" }));
   assert.deepEqual(codexCands.map((c) => c.name), ["compact"]);
   assert.equal(codexCands[0].section, "Codex 指令与技能");

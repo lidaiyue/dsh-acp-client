@@ -91,8 +91,9 @@ Optional fields on the `acp-client` entry in `cordis.patch.yml`:
 | `updateCheckIntervalMs` | `21600000` | Update-check cache TTL in ms (`0` disables passive check) |
 | `maxPromptAttempts` | `1` | Max attempts per turn on retryable errors (`1` disables retry) |
 | `retryBackoffMs` | `800` | Retry backoff base in ms (when `maxPromptAttempts > 1`) |
+| `replayGraceMs` | `300` | Max wait after `session/load` for replay completion in ms (`session/resume` skips it) |
 | `mcpServers` | `[]` | MCP servers passed to `session/new` |
-| `debugTrace` | `false` | Log raw JSON-RPC frames to `~/.dsh/dsh-acp-client/trace-*.jsonl` |
+| `debugTrace` | `false` | Log ACP startup phase timings (initialize / session / replay) to the DSH log |
 
 ## License
 

@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   billingBaseOf,
+  findAppExecutable,
   parseCreditPackages,
   parseEnterpriseCredits,
   parseInstant,
@@ -144,4 +145,56 @@ test("selectWorkBuddyCredential drops cache on sign-out or account switch", () =
   assert.equal(selectWorkBuddyCredential(storedSameOlder, cached), cached);
   assert.equal(selectWorkBuddyCredential(storedSameNewer, cached), storedSameNewer);
   assert.equal(selectWorkBuddyCredential(storedOtherUser, cached), storedOtherUser);
+});
+
+test("findAppExecutable auto-detects Windows default install paths and respects overrides", () => {
+  const home = "C:\\Users\\alice";
+  const env = {
+    LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+    ProgramFiles: "C:\\Program Files",
+    "ProgramFiles(x86)": "C:\\Program Files (x86)",
+  };
+  const perUserExe = "C:\\Users\\alice\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe";
+  const localRootAiExe = "C:\\Users\\alice\\AppData\\Local\\WorkBuddy AI\\WorkBuddy AI.exe";
+  const programFilesExe = "C:\\Program Files\\WorkBuddy\\WorkBuddy.exe";
+  const programFilesX86AiExe = "C:\\Program Files (x86)\\WorkBuddy AI\\WorkBuddy AI.exe";
+
+  // Prefers per-user Programs\WorkBuddy over Program Files.
+  assert.equal(
+    findAppExecutable(env, "win32", home, (p) => p === perUserExe || p === programFilesExe),
+    perUserExe,
+  );
+  // Falls back to %LOCALAPPDATA%\WorkBuddy AI, %ProgramFiles%, and %ProgramFiles(x86)%.
+  assert.equal(
+    findAppExecutable(env, "win32", home, (p) => p === localRootAiExe || p === programFilesExe),
+    localRootAiExe,
+  );
+  assert.equal(
+    findAppExecutable(env, "win32", home, (p) => p === programFilesExe),
+    programFilesExe,
+  );
+  assert.equal(
+    findAppExecutable(env, "win32", home, (p) => p === programFilesX86AiExe),
+    programFilesX86AiExe,
+  );
+  // Falls back to home\AppData\Local when LOCALAPPDATA is unset.
+  assert.equal(
+    findAppExecutable({}, "win32", home, (p) => p === perUserExe),
+    perUserExe,
+  );
+  // Explicit override wins and does not fall back if missing.
+  const customExe = "D:\\Apps\\WorkBuddy\\WorkBuddy.exe";
+  assert.equal(
+    findAppExecutable({ ...env, CODEBUDDY_APP_EXECUTABLE: customExe }, "win32", home, (p) => p === customExe || p === perUserExe),
+    customExe,
+  );
+  assert.equal(
+    findAppExecutable({ ...env, WORKBUDDY_APP_EXECUTABLE: customExe }, "win32", home, (p) => p === perUserExe),
+    undefined,
+  );
+  // Does not probe macOS/Windows paths on Linux.
+  assert.equal(
+    findAppExecutable(env, "linux", home, () => true),
+    undefined,
+  );
 });

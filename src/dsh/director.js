@@ -24,8 +24,13 @@ function launchFingerprint(launch) {
     args: Array.isArray(launch.args) ? launch.args : [],
     env: stableEnvEntries(launch.env),
     mcpServers: Array.isArray(launch.mcpServers) ? launch.mcpServers : null,
-    permissionTimeoutMs: launch.permissionTimeoutMs ?? null
+    permissionTimeoutMs: launch.permissionTimeoutMs ?? null,
+    replayGraceMs: launch.replayGraceMs ?? null
   });
+}
+
+function normalizeDir(dir) {
+  return trimmed(dir).replace(/[\\/]+$/, "");
 }
 
 function sessionIdFromHost(key, host) {
@@ -43,10 +48,12 @@ export class AcpDirector {
     this.hostFingerprints = new Map();
     this.routers = new Map();
     this.probes = new Set();
+    this.warmPromises = new Map();
     this.disposed = false;
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
     this.onContextWindow = typeof hooks.onContextWindow === "function" ? hooks.onContextWindow : undefined;
     this.onAvailableCommands = typeof hooks.onAvailableCommands === "function" ? hooks.onAvailableCommands : undefined;
+    this.onStartupTiming = typeof hooks.onStartupTiming === "function" ? hooks.onStartupTiming : undefined;
     this.isSessionActive = typeof hooks.isSessionActive === "function" ? hooks.isSessionActive : undefined;
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
     this.reportedContextWindow = undefined;
@@ -63,6 +70,7 @@ export class AcpDirector {
     if (!host) return false;
     const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
     if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) return true;
+    if (typeof host.isStarting === "function" && host.isStarting()) return true;
     if (typeof this.isSessionActive === "function") {
       const sid = sessionIdFromHost(key, host);
       if (sid !== "") {
@@ -77,12 +85,36 @@ export class AcpDirector {
   _disposeHostEntry(key, host) {
     this.hosts.delete(key);
     this.hostFingerprints.delete(key);
+    this.warmPromises.delete(key);
     const router = this.routers.get(key);
     if (router) {
       this.routers.delete(key);
       router.closeAll({ cancelled: false }).catch(() => {});
     }
     try { if (host) host.dispose(); } catch {}
+  }
+
+  _hasLiveWork(host) {
+    if (!host) return false;
+    const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
+    return Boolean(host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground);
+  }
+
+  _canReuseHostForWorkspace(key, host, workspace) {
+    if (!host) return true;
+    if (host.disposed) return false;
+    const targetDir = normalizeDir(workspace);
+    const hostDir = normalizeDir(host.cwd);
+    const preDir = normalizeDir(host.prewarmCwd);
+    const starting = typeof host.isStarting === "function" && host.isStarting();
+    if (this._hasLiveWork(host)) return false;
+    if (starting && ((preDir !== "" && preDir !== targetDir) || (hostDir !== "" && hostDir !== targetDir))) {
+      return false;
+    }
+    if (hostDir !== "" && targetDir !== "" && hostDir !== targetDir && this._isHostActive(key, host)) {
+      return false;
+    }
+    return true;
   }
 
   _syncSweepTimer() {
@@ -104,6 +136,7 @@ export class AcpDirector {
       if (typeof hooks.onCatalog === "function") this.onCatalog = hooks.onCatalog;
       if (typeof hooks.onContextWindow === "function") this.onContextWindow = hooks.onContextWindow;
       if (typeof hooks.onAvailableCommands === "function") this.onAvailableCommands = hooks.onAvailableCommands;
+      if (typeof hooks.onStartupTiming === "function") this.onStartupTiming = hooks.onStartupTiming;
       if (typeof hooks.isSessionActive === "function") this.isSessionActive = hooks.isSessionActive;
     }
     const prevTtl = this.idleTtlMs;
@@ -135,10 +168,15 @@ export class AcpDirector {
       ? agentCfg.permissionTimeoutMs
       : this.config.permissionTimeoutMs;
     const permissionTimeoutMs = Number.isFinite(rawTimeout) ? Math.max(0, Number(rawTimeout)) : undefined;
+    const rawReplayGrace = agentCfg.replayGraceMs !== undefined
+      ? agentCfg.replayGraceMs
+      : this.config.replayGraceMs;
+    const replayGraceMs = Number.isFinite(rawReplayGrace) ? Math.max(0, Number(rawReplayGrace)) : undefined;
     return {
       ...base,
       ...(mcpServers ? { mcpServers } : {}),
-      ...(permissionTimeoutMs !== undefined ? { permissionTimeoutMs } : {})
+      ...(permissionTimeoutMs !== undefined ? { permissionTimeoutMs } : {}),
+      ...(replayGraceMs !== undefined ? { replayGraceMs } : {})
     };
   }
 
@@ -203,6 +241,16 @@ export class AcpDirector {
             });
           }
         },
+        onStartupTiming: (timing) => {
+          if (!this.disposed && this.onStartupTiming) {
+            try {
+              this.onStartupTiming(timing, {
+                agentId: id,
+                sessionId: sessionId === undefined || sessionId === null ? "" : String(sessionId)
+              });
+            } catch {}
+          }
+        },
         onTermination: (err) => {
           const router = this.routers.get(key);
           if (router) {
@@ -220,6 +268,58 @@ export class AcpDirector {
       this.hostFingerprints.set(key, launchFingerprint(launch));
     }
     return host;
+  }
+
+  closestWarmHost(agentId, cwd = "") {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const dir = normalizeDir(cwd);
+    for (const [key, host] of this.hosts.entries()) {
+      if (!host || host.agentId !== id || host.disposed || host.exited) continue;
+      if (dir === "") return { key, host };
+      const hostDir = normalizeDir(host.cwd);
+      const preDir = normalizeDir(host.prewarmCwd);
+      if (hostDir === dir || (hostDir === "" && preDir === dir)) return { key, host };
+    }
+    return null;
+  }
+
+  prewarm(sessionId, agentId, cwd) {
+    if (this.disposed) {
+      return Promise.reject(Object.assign(new Error("AcpDirector disposed"), { code: "disposed" }));
+    }
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const workspace = trimmed(cwd);
+    if (workspace === "") return Promise.resolve(null);
+    const normWorkspace = normalizeDir(workspace);
+    const key = processKey(sessionId, id);
+    const existing = this.warmPromises.get(key);
+    if (existing) {
+      if (normalizeDir(existing.cwd) === normWorkspace) return existing.promise;
+      return existing.promise.catch(() => {}).then(() => this.prewarm(sessionId, id, workspace));
+    }
+    const existingHost = this.hosts.get(key);
+    if (existingHost && !this._canReuseHostForWorkspace(key, existingHost, workspace)) {
+      return Promise.resolve(null);
+    }
+    const host = this.hostFor(sessionId, id);
+    host.prewarmCwd = workspace;
+    host.lastActivityAt = Date.now();
+    const starting = typeof host.isStarting === "function" && host.isStarting();
+    if (!starting && normalizeDir(host.cwd) === normWorkspace && host.sessionId && !host.exited) {
+      return Promise.resolve(host.sessionResult);
+    }
+    const promise = Promise.resolve()
+      .then(() => host.warm(workspace))
+      .then((result) => {
+        host.lastActivityAt = Date.now();
+        return result;
+      })
+      .finally(() => {
+        const cur = this.warmPromises.get(key);
+        if (cur && cur.promise === promise) this.warmPromises.delete(key);
+      });
+    this.warmPromises.set(key, { cwd: workspace, promise });
+    return promise;
   }
 
   liveSessionResult(agentId) {
@@ -251,12 +351,32 @@ export class AcpDirector {
     return null;
   }
 
-  async fetchCommands(cwd, agentId, { graceMs = DEFAULT_COMMANDS_GRACE_MS } = {}) {
+  async fetchCommands(cwd, agentId, { graceMs = DEFAULT_COMMANDS_GRACE_MS, sessionId = "" } = {}) {
     if (this.disposed) throw Object.assign(new Error("AcpDirector disposed"), { code: "disposed" });
     const id = trimmed(agentId) || CODEBUDDY_ID;
     const workspace = refreshCwd(cwd);
     const live = this.liveCommands("", id, workspace);
     if (live !== null) return live;
+    const grace = Number.isFinite(graceMs) ? Math.max(0, Number(graceMs)) : DEFAULT_COMMANDS_GRACE_MS;
+    const sid = trimmed(sessionId === undefined || sessionId === null ? "" : String(sessionId));
+    if (sid !== "" && trimmed(cwd) !== "") {
+      const key = processKey(sid, id);
+      const existingHost = this.hosts.get(key);
+      if (this._canReuseHostForWorkspace(key, existingHost, workspace)) {
+        const host = this.hostFor(sid, id);
+        host.prewarmCwd = workspace;
+        host.lastActivityAt = Date.now();
+        await host.openSession(workspace, { waitForCommandsMs: grace, resume: true, persist: true });
+        return Array.isArray(host.availableCommands) ? host.availableCommands : [];
+      }
+    }
+    const warmMatch = this.closestWarmHost(id, workspace);
+    if (warmMatch && this._canReuseHostForWorkspace(warmMatch.key, warmMatch.host, workspace)) {
+      const warmHost = warmMatch.host;
+      warmHost.prewarmCwd = workspace;
+      await warmHost.openSession(workspace, { waitForCommandsMs: grace, resume: true, persist: true });
+      return Array.isArray(warmHost.availableCommands) ? warmHost.availableCommands : [];
+    }
     const host = new AcpSessionRuntime(this.launchOf(id), {
       onCatalog: (parsed) => { if (!this.disposed && this.onCatalog) this.onCatalog(parsed, id); },
       onContextWindow: (size, modelId) => { if (!this.disposed) this.noteContextWindow(size, id, modelId); },
@@ -273,7 +393,7 @@ export class AcpDirector {
     });
     this.probes.add(host);
     try {
-      await host.openSession(workspace, { waitForCommandsMs: graceMs });
+      await host.openSession(workspace, { waitForCommandsMs: grace });
       return Array.isArray(host.availableCommands) ? host.availableCommands : [];
     } finally {
       this.probes.delete(host);
@@ -287,6 +407,18 @@ export class AcpDirector {
     if (!fresh) {
       const existing = this.liveSessionResult(id);
       if (existing !== null) return existing;
+      const warmMatch = this.closestWarmHost(id, "");
+      if (warmMatch) {
+        const warmHost = warmMatch.host;
+        const target = warmHost.cwd || warmHost.prewarmCwd || "";
+        if (target !== "" && this._canReuseHostForWorkspace(warmMatch.key, warmHost, target)) {
+          try {
+            const result = await warmHost.openSession(target, { resume: true, persist: true });
+            if (result && !warmHost.disposed) return result;
+          } catch {}
+          if (this.disposed) throw Object.assign(new Error("AcpDirector disposed"), { code: "disposed" });
+        }
+      }
     }
     const workspace = refreshCwd(cwd);
     const host = new AcpSessionRuntime(this.launchOf(id), {
@@ -347,6 +479,9 @@ export class AcpDirector {
   release(sessionId) {
     if (sessionId === undefined || sessionId === null || String(sessionId) === "") return;
     const prefix = sessionPrefix(sessionId);
+    for (const key of [...this.warmPromises.keys()]) {
+      if (String(key).startsWith(prefix)) this.warmPromises.delete(key);
+    }
     for (const key of [...this.hosts.keys()]) {
       if (!String(key).startsWith(prefix)) continue;
       const host = this.hosts.get(key);
@@ -367,6 +502,7 @@ export class AcpDirector {
     if (this._sweepTimer !== null) { clearInterval(this._sweepTimer); this._sweepTimer = null; }
     for (const probe of [...this.probes]) { try { probe.dispose(); } catch {} }
     this.probes.clear();
+    this.warmPromises.clear();
     for (const host of this.hosts.values()) { try { host.dispose(); } catch {} }
     this.hosts.clear();
     this.hostFingerprints.clear();

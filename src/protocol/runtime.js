@@ -179,6 +179,16 @@ export class AcpSessionRuntime {
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
     this.availableCommands = null;
     this._commandsWaiters = [];
+    this.replayGraceMs = Number.isFinite(config.replayGraceMs)
+      ? Math.max(0, Number(config.replayGraceMs))
+      : REPLAY_GRACE_MS;
+    this.startupTiming = null;
+    this._ensureInflight = null;
+    this.onStartupTiming = typeof hooks.onStartupTiming === "function" ? hooks.onStartupTiming : undefined;
+  }
+
+  isStarting() {
+    return this._ensureInflight !== null;
   }
 
   #isRootSession(sessionId) {
@@ -193,11 +203,11 @@ export class AcpSessionRuntime {
     }
   }
 
-  async openSession(cwd, { waitForCommandsMs = 0 } = {}) {
+  async openSession(cwd, { waitForCommandsMs = 0, resume = false, persist = false } = {}) {
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const workspace = await assertWorkspace(cwd);
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
-    const result = await this.#ensureSession(workspace, { resume: false, persist: false });
+    const result = await this.#ensureSession(workspace, { resume, persist });
     const grace = Number.isFinite(waitForCommandsMs) ? Math.max(0, Number(waitForCommandsMs)) : 0;
     if (grace > 0 && this.availableCommands === null && !this.exited) {
       await new Promise((resolve) => {
@@ -213,6 +223,15 @@ export class AcpSessionRuntime {
         if (typeof timer.unref === "function") timer.unref();
       });
     }
+    return result;
+  }
+
+  async warm(cwd) {
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    const workspace = await assertWorkspace(cwd);
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    const result = await this.#ensureSession(workspace, { resume: true, persist: true });
+    this.lastActivityAt = Date.now();
     return result;
   }
 
@@ -681,7 +700,53 @@ export class AcpSessionRuntime {
     });
   }
 
-  async #ensureSession(workspace, { resume = false, persist = false, signal } = {}) {
+  async #ensureSession(workspace, options = {}) {
+    const signal = options && options.signal;
+    const inflight = this._ensureInflight;
+    if (inflight && inflight.workspace === workspace) {
+      if (!signal) return inflight.promise;
+      if (signal.aborted) {
+        throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+      }
+      return await new Promise((resolve, reject) => {
+        const onAbort = () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" }));
+        signal.addEventListener("abort", onAbort, { once: true });
+        inflight.promise.then(
+          (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
+          (err) => { signal.removeEventListener("abort", onAbort); reject(err); }
+        );
+      });
+    }
+    const entry = { workspace, promise: null };
+    const promise = this.#ensureSessionOnce(workspace, options);
+    entry.promise = promise;
+    this._ensureInflight = entry;
+    try {
+      return await promise;
+    } finally {
+      if (this._ensureInflight === entry) this._ensureInflight = null;
+    }
+  }
+
+  #recordStartupTiming({ mode, startedAt, initializeMs, sessionMs, replayWaitMs = 0, cwd }) {
+    const timing = {
+      mode,
+      cwd,
+      startedAt,
+      totalMs: Math.max(0, Date.now() - startedAt),
+      initializeMs: Math.max(0, initializeMs),
+      sessionMs: Math.max(0, sessionMs),
+      replayWaitMs: Math.max(0, replayWaitMs)
+    };
+    this.startupTiming = timing;
+    if (this.onStartupTiming) {
+      try { this.onStartupTiming(timing); } catch {}
+    }
+    this.lastActivityAt = Date.now();
+  }
+
+  async #ensureSessionOnce(workspace, { resume = false, persist = false, signal } = {}) {
+    const startedAt = Date.now();
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     if (this.child !== null && !this.exited && this._awaitingCancelAck !== null) {
       if (signal && signal.aborted) {
@@ -733,8 +798,11 @@ export class AcpSessionRuntime {
     await this.#spawn(workspace);
 
     let init;
+    let initializeMs = 0;
     try {
+      const initStartedAt = Date.now();
       init = await this.#request("initialize", initializeParams(this.agentId), INIT_TIMEOUT_MS);
+      initializeMs = Date.now() - initStartedAt;
     } catch (err) {
       try { this.#killChild(); } catch {}
       throw err;
@@ -769,23 +837,28 @@ export class AcpSessionRuntime {
       this.pendingUpdates.begin(reqId);
       try {
         const method = this.sessionResumeMethod === "session/resume" ? "session/resume" : "session/load";
+        const sessionStartedAt = Date.now();
         const loaded = await this.#request(method, {
           sessionId: saved.acpSessionId,
           cwd: workspace,
           mcpServers: this.mcpServers
         }, INIT_TIMEOUT_MS);
+        const sessionMs = Date.now() - sessionStartedAt;
         this.cwd = workspace;
         const staged = this.pendingUpdates.take(reqId, saved.acpSessionId);
         for (const p of staged) this.#dispatchSessionUpdate(p, { fromStaging: true });
-        if (this.replaying && REPLAY_GRACE_MS > 0) {
+        let replayWaitMs = 0;
+        if (this.replaying && method !== "session/resume" && this.replayGraceMs > 0) {
           let timer;
+          const waitStartedAt = Date.now();
           await Promise.race([
             replayDone.promise,
             new Promise((resolve) => {
-              timer = setTimeout(resolve, REPLAY_GRACE_MS);
+              timer = setTimeout(resolve, this.replayGraceMs);
               if (typeof timer.unref === "function") timer.unref();
             })
           ]);
+          replayWaitMs = Date.now() - waitStartedAt;
           if (timer !== undefined) clearTimeout(timer);
         }
         this.replaying = false;
@@ -806,6 +879,7 @@ export class AcpSessionRuntime {
             this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: this.sessionId, cwd: workspace });
           } catch {}
         }
+        this.#recordStartupTiming({ mode: method, startedAt, initializeMs, sessionMs, replayWaitMs, cwd: workspace });
         return result;
       } catch (err) {
         this.pendingUpdates.finish(reqId);
@@ -830,8 +904,11 @@ export class AcpSessionRuntime {
     const createReqId = this.nextId;
     this.pendingUpdates.begin(createReqId);
     let created;
+    let createSessionMs = 0;
     try {
+      const createStartedAt = Date.now();
       created = await this.#request("session/new", { cwd: workspace, mcpServers: this.mcpServers }, INIT_TIMEOUT_MS);
+      createSessionMs = Date.now() - createStartedAt;
     } catch (err) {
       this.pendingUpdates.finish(createReqId);
       try { this.#killChild(); } catch {}
@@ -860,6 +937,7 @@ export class AcpSessionRuntime {
         this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: sessionId, cwd: workspace });
       } catch {}
     }
+    this.#recordStartupTiming({ mode: "session/new", startedAt, initializeMs, sessionMs: createSessionMs, replayWaitMs: 0, cwd: workspace });
     return created;
   }
 

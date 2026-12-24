@@ -420,6 +420,74 @@ test("web client registers composer live stats, settings updates & header badge 
   assert.equal(mod.formatTps(4.36), "4.4");
   assert.equal(mod.formatCompactTokens(15400), "15.4K");
 
+  assert.equal(mod.computeRollupSessionTps(null), null);
+  assert.equal(mod.computeRollupSessionTps({ steps: 3, llmMs: 20000, decodeMs: 0, decodeTokens: 0 }), null);
+  // Multi-step agy session: 14,467 output tokens across 33 steps / 331,681ms LLM time (native decodeMs only 35,291ms -> 410 tok/s).
+  assert.equal(
+    mod.computeRollupSessionTps({ steps: 33, llmMs: 331681, decodeMs: 35291, decodeTokens: 14467 }),
+    51.3
+  );
+  // Single-step streaming session with short TTFT keeps exact decodeMs.
+  assert.equal(
+    mod.computeRollupSessionTps({ steps: 1, llmMs: 5000, decodeMs: 4200, decodeTokens: 210 }),
+    50
+  );
+  // Per-step usage session: actual summed TTFT reconstructs exact decode wall time (matches DSH decodeMs).
+  assert.equal(
+    mod.computeRollupSessionTps({
+      steps: 68, llmMs: 589685, ttftMs: 117362, ttftSteps: 69, decodeMs: 472323, decodeTokens: 87350
+    }),
+    184.9
+  );
+  // Rollup-only provider: decodeMs covers just the final step, so use llmMs - ttftMs across all steps.
+  assert.equal(
+    mod.computeRollupSessionTps({
+      steps: 33, llmMs: 331681, ttftMs: 30000, ttftSteps: 33, decodeMs: 35291, decodeTokens: 14467
+    }),
+    48
+  );
+  // Steps without a recorded first token fall back to the per-step prefill estimate.
+  assert.equal(
+    mod.computeRollupSessionTps({
+      steps: 10, llmMs: 100000, ttftMs: 12000, ttftSteps: 8, decodeMs: 10000, decodeTokens: 10000
+    }),
+    117.6
+  );
+  // Hidden reasoning / buffered tool-call steps fold generation into ttftMs, leaving an implausibly high raw TPS.
+  assert.equal(
+    mod.computeRollupSessionTps({
+      steps: 20, llmMs: 138985, ttftMs: 130073, ttftSteps: 20, decodeMs: 6487, decodeTokens: 9183
+    }),
+    84.3
+  );
+  // Normal slow-TTFT step with plausible decode speed keeps llmMs - ttftMs.
+  assert.equal(
+    mod.computeRollupSessionTps({
+      steps: 1, llmMs: 10000, ttftMs: 8000, ttftSteps: 1, decodeMs: 2000, decodeTokens: 200
+    }),
+    100
+  );
+  assert.equal(
+    mod.selectAcpDisplayTps({ isRollup: true, running: true, liveRunningTps: 120, sessionTps: 179 }),
+    120
+  );
+  assert.equal(
+    mod.selectAcpDisplayTps({ isRollup: true, running: true, liveRunningTps: null, sessionTps: 179 }),
+    179
+  );
+  assert.equal(
+    mod.selectAcpDisplayTps({ isRollup: true, running: false, sessionTps: 184.9, liveTps: 170 }),
+    184.9
+  );
+  assert.equal(
+    mod.selectAcpDisplayTps({ isRollup: false, running: true, liveTps: 88 }),
+    88
+  );
+  assert.equal(mod.replaceTpsInText("1 轮 · 5 步 · 532.2 tok/s", "~51 tok/s"), "1 轮 · 5 步 · ~51 tok/s");
+  assert.equal(mod.replaceTpsInText("2 turns · 18 steps · 3,133.1 tok/s", "~177 tok/s"), "2 turns · 18 steps · ~177 tok/s");
+  assert.equal(mod.replaceTpsInText("1 轮 · 5 步 · ~51 tok/s", "~55 tok/s"), "1 轮 · 5 步 · ~55 tok/s");
+  assert.equal(mod.replaceTpsInText("1 轮 · 5 步", "~51 tok/s"), "1 轮 · 5 步");
+
   assert.deepEqual({ ...mod.shouldShowLiveStats("codebuddy", null, null) }, { showSpeed: true, showContext: true });
   assert.deepEqual({ ...mod.shouldShowLiveStats("claude", { decodeMs: 500 }, { projectedTokens: 1000, contextWindow: 200000 }) }, {
     showSpeed: false,
@@ -473,6 +541,117 @@ test("web client registers composer live stats, settings updates & header badge 
     ]
   );
   for (const stop of effects) stop();
+});
+
+test("AcpLiveStatsPill patches activity text, aria-label, and portal dialog for agy even when /live-stats is null", () => {
+  let factory;
+  const activityTextNode = { nodeValue: "409.9 tok/s" };
+  const dialogTextNode = { nodeValue: "409.9 tok/s" };
+  const buttonAttrs = new Map([
+    ["aria-label", "9 轮 · 33 步 · 409.9 tok/s"],
+    ["aria-expanded", "true"]
+  ]);
+  const activityBtn = {
+    getAttribute: (k) => buttonAttrs.get(k) ?? null,
+    setAttribute: (k, v) => buttonAttrs.set(k, String(v))
+  };
+  const dialogPanel = { style: { positionAnchor: "--stat-a" } };
+  const dialogList = {
+    _textNodes: [dialogTextNode],
+    closest: (sel) => (sel === '[role="dialog"]' ? dialogPanel : null)
+  };
+  const activityEl = {
+    style: { anchorName: "--stat-a" },
+    _textNodes: [{ nodeValue: "9 轮 · 33 步" }, activityTextNode],
+    querySelector: (sel) => {
+      if (sel === "button[aria-label]" || sel === 'button[aria-expanded="true"]') return activityBtn;
+      return null;
+    }
+  };
+  const dockEl = {
+    querySelector: (sel) => (sel === '[data-composer-stat="activity"]' ? activityEl : null)
+  };
+  const rootAttrs = new Map();
+  const rootEl = {
+    closest: (sel) => (sel === "[data-composer-dock]" ? dockEl : null),
+    setAttribute: (k, v) => rootAttrs.set(k, String(v)),
+    removeAttribute: (k) => rootAttrs.delete(k)
+  };
+  const mockDocument = {
+    body: {},
+    createTreeWalker: (container) => {
+      let i = 0;
+      const list = container._textNodes || [];
+      return { nextNode: () => (i < list.length ? list[i++] : null) };
+    },
+    querySelectorAll: (sel) => (sel === "[data-session-stats-details]" ? [dialogList] : [])
+  };
+
+  const loadSandbox = {
+    window: { __ModuleLoader__: { load(spec) { factory = spec.factory; } } },
+    document: mockDocument,
+    console, URL, Proxy, Reflect, Set, WeakMap, Object, Array, Number, String, decodeURIComponent, encodeURIComponent,
+    setTimeout, clearTimeout, setInterval, clearInterval
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/client.js", import.meta.url), "utf8"), loadSandbox);
+
+  const effectFns = [];
+  const refs = [];
+  let refCursor = 0;
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: (fn) => { effectFns.push(fn); },
+    useRef: (v) => {
+      if (!refs[refCursor]) refs[refCursor] = { current: v };
+      return refs[refCursor++];
+    }
+  };
+  const mod = factory((id) => (id === "react" ? mockReact : null));
+
+  let AcpLiveStatsPill;
+  const slots = {
+    inject: (_name, fn) => fn(),
+    register: (meta, comp) => {
+      if (meta.id === "acp-live-stats") AcpLiveStatsPill = comp;
+      return () => {};
+    }
+  };
+  mod.apply({
+    inject: (deps, cb) => {
+      if (deps.includes("slots")) cb({ get: (k) => (k === "slots" ? slots : undefined), slots });
+    }
+  });
+  assert.equal(typeof AcpLiveStatsPill, "function");
+
+  // Historical agy session: stats is null (no /live-stats response), only persisted sessionStats exists.
+  const vnode = AcpLiveStatsPill({
+    sessionId: "sess-hist-agy",
+    useProjection: (key) => {
+      if (key === "agentPreset") return "agy";
+      if (key === "sessionStats") return { turns: 9, steps: 33, llmMs: 331681, decodeMs: 35291, decodeTokens: 14467 };
+      return undefined;
+    },
+    useSession: () => false
+  });
+  assert.ok(vnode, "AcpLiveStatsPill must render for settled agy session even when /live-stats is null");
+  assert.equal(vnode.props["data-acp-live-stats"], "true");
+
+  // Bind mounted rootRef and run effects.
+  vnode.props.ref.current = rootEl;
+  const cleanups = effectFns.map((fn) => fn()).filter((c) => typeof c === "function");
+
+  assert.equal(activityTextNode.nodeValue, "~51 tok/s");
+  assert.equal(buttonAttrs.get("aria-label"), "9 轮 · 33 步 · ~51 tok/s");
+  assert.equal(dialogTextNode.nodeValue, "~51 tok/s");
+  assert.equal(rootAttrs.get("data-acp-tps-inlined"), "true");
+
+  // Unmount cleanup restores original DOM values cleanly.
+  for (const cleanup of cleanups) cleanup();
+  assert.equal(activityTextNode.nodeValue, "409.9 tok/s");
+  assert.equal(buttonAttrs.get("aria-label"), "9 轮 · 33 步 · 409.9 tok/s");
+  assert.equal(dialogTextNode.nodeValue, "409.9 tok/s");
+  assert.equal(rootAttrs.has("data-acp-tps-inlined"), false);
 });
 
 test("End-to-end: ACP v1 _meta.parentToolCallId (CodeBuddy/Claude) routes concurrent subagents + child permissions cleanly", async () => {

@@ -21,6 +21,7 @@ window.__ModuleLoader__.load({
     const PLUGIN = "dsh-acp-client";
     const AGENTS_PATH = "/plugins/dsh-acp-client/agents";
     const COMMANDS_PATH = "/plugins/dsh-acp-client/commands";
+    const PREWARM_PATH = "/plugins/dsh-acp-client/prewarm";
     const MODELS_REFRESH_PATH = "/plugins/dsh-acp-client/models/refresh";
     const LIVE_STATS_PATH = "/plugins/dsh-acp-client/live-stats";
     const UPDATES_PATH = "/plugins/dsh-acp-client/updates";
@@ -32,6 +33,37 @@ window.__ModuleLoader__.load({
     const LIVE_POLL_MS = 2000;
     const COMMAND_CLIENT_CACHE_TTL_MS = 15000;
     const COMMAND_FALLBACK_RETRY_MS = 3000;
+    const PREWARM_COOLDOWN_MS = 60000;
+    const MAX_PREWARM_ENTRIES = 64;
+    const prewarmCooldowns = new Map();
+
+    function requestClientPrewarm(sessionId, preset, cwd) {
+      if (typeof fetch !== "function" || !sessionId || !isAcpProviderId(preset)) return false;
+      const sid = String(sessionId).trim();
+      if (sid === "") return false;
+      const dir = typeof cwd === "string" ? cwd.trim() : "";
+      const key = sid + "::" + preset + "::" + dir;
+      const now = Date.now();
+      const last = prewarmCooldowns.get(key) || 0;
+      if (last > 0 && now - last < PREWARM_COOLDOWN_MS) return false;
+      prewarmCooldowns.delete(key);
+      prewarmCooldowns.set(key, now);
+      if (prewarmCooldowns.size > MAX_PREWARM_ENTRIES) {
+        const oldest = prewarmCooldowns.keys().next().value;
+        if (oldest !== undefined) prewarmCooldowns.delete(oldest);
+      }
+      try {
+        void fetch(PREWARM_PATH, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ sessionId: sid, agentId: preset, ...(dir !== "" ? { cwd: dir } : {}) }),
+          cache: "no-store"
+        }).catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
+    }
 
     const DEFAULT_ACP_PROVIDERS = {
       codebuddy: "codebuddy",
@@ -712,9 +744,71 @@ window.__ModuleLoader__.load({
     }
 
     const ROLLUP_USAGE_PRESETS = new Set(["agy", "grok"]);
+    const ROLLUP_PREFILL_PER_STEP_MS = 1500;
 
     function isRollupUsagePreset(preset) {
       return typeof preset === "string" && ROLLUP_USAGE_PRESETS.has(preset);
+    }
+
+    function computeRollupSessionTps(sessionStats) {
+      if (!sessionStats || typeof sessionStats !== "object") return null;
+      const tokens = sessionStats.decodeTokens;
+      if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return null;
+      const decodeMs = typeof sessionStats.decodeMs === "number" && Number.isFinite(sessionStats.decodeMs) && sessionStats.decodeMs > 0
+        ? sessionStats.decodeMs
+        : 0;
+      const llmMs = typeof sessionStats.llmMs === "number" && Number.isFinite(sessionStats.llmMs) && sessionStats.llmMs > 0
+        ? sessionStats.llmMs
+        : 0;
+      const steps = typeof sessionStats.steps === "number" && Number.isFinite(sessionStats.steps) && sessionStats.steps >= 0
+        ? sessionStats.steps
+        : 1;
+      const ttftMs = typeof sessionStats.ttftMs === "number" && Number.isFinite(sessionStats.ttftMs) && sessionStats.ttftMs > 0
+        ? sessionStats.ttftMs
+        : 0;
+      const ttftSteps = typeof sessionStats.ttftSteps === "number" && Number.isFinite(sessionStats.ttftSteps) && sessionStats.ttftSteps > 0
+        ? sessionStats.ttftSteps
+        : 0;
+      let inferredMs = 0;
+      if (llmMs > 0) {
+        const estimatedPrefillMs = Math.min(steps * ROLLUP_PREFILL_PER_STEP_MS, llmMs * 0.5);
+        const estimatedMs = Math.max(0, llmMs - estimatedPrefillMs);
+        if (ttftMs > 0 && ttftSteps > 0) {
+          // llmMs - ttftMs is the summed decode wall time of every first-token
+          // step, even when a provider reports whole-turn usage only on the
+          // final step (decodeMs then covers just that step). Only steps with
+          // no recorded first token fall back to the prefill estimate.
+          const missingSteps = Math.max(0, steps - ttftSteps);
+          const missingPrefillMs = Math.min(llmMs, missingSteps * ROLLUP_PREFILL_PER_STEP_MS);
+          const rawInferredMs = Math.max(0, llmMs - ttftMs - missingPrefillMs);
+          const avgTtftMs = ttftMs / ttftSteps;
+          const rawImpliedTps = rawInferredMs > 0 ? tokens / (rawInferredMs / 1000) : Infinity;
+          // Hidden reasoning or buffered tool-call JSON folds generation time
+          // into ttftMs, leaving only a tiny post-first-byte window and an
+          // implausibly high tok/s. Fall back to the prefill estimate then.
+          const hiddenGeneration = avgTtftMs > ROLLUP_PREFILL_PER_STEP_MS * 2
+            && rawInferredMs < llmMs * 0.25
+            && rawImpliedTps > 400;
+          inferredMs = hiddenGeneration ? estimatedMs : rawInferredMs;
+        } else {
+          inferredMs = estimatedMs;
+        }
+      }
+      const effectiveMs = Math.max(decodeMs, inferredMs);
+      if (effectiveMs <= 0) return null;
+      return Math.round((tokens / (effectiveMs / 1000)) * 10) / 10;
+    }
+
+    function selectAcpDisplayTps({ isRollup, running, sessionTps, liveTps, liveRunningTps } = {}) {
+      if (!isRollup) return liveTps ?? null;
+      if (running) return liveRunningTps ?? sessionTps ?? liveTps ?? null;
+      return sessionTps ?? liveTps ?? null;
+    }
+
+    function replaceTpsInText(text, replacement) {
+      if (typeof text !== "string" || !replacement) return text;
+      if (!/tok\/s/i.test(text)) return text;
+      return text.replace(/~?[\d.,]+\s*tok\/s/i, replacement);
     }
 
     function shouldShowLiveStats(preset, sessionStats, contextPressure) {
@@ -1003,9 +1097,7 @@ window.__ModuleLoader__.load({
           const nextPreset = presetOfSession(sessions, sessionId);
           if (!prev || prev.preset !== nextPreset) {
             invalidateSession(sessionId);
-            if (isAcpProviderId(nextPreset)) {
-              void fetchCommands(sessionId, { refresh: true }).catch(() => {});
-            } else {
+            if (!isAcpProviderId(nextPreset)) {
               const listeners = lexiconListeners.get(sessionId);
               if (!listeners || listeners.size === 0) {
                 const stopSelf = presetUnsubs.get(sessionId);
@@ -1052,7 +1144,7 @@ window.__ModuleLoader__.load({
         const params = "sessionId=" + encodeURIComponent(String(sessionId))
           + "&agentId=" + encodeURIComponent(preset)
           + (cwd !== "" ? "&cwd=" + encodeURIComponent(cwd) : "")
-          + (refresh ? "&refresh=1" : "");
+          + (refresh ? "&refresh=1" : "&noWait=1");
 
         const entry = {
           preset,
@@ -1079,7 +1171,7 @@ window.__ModuleLoader__.load({
               : (acpAgentNames[preset] || preset);
             const source = payload && typeof payload.source === "string" ? payload.source : "none";
             entry.settled = { commands, agentName, source };
-            entry.fetchedAt = source === "fallback"
+            entry.fetchedAt = (source === "fallback" || source === "none")
               ? Date.now() - COMMAND_CLIENT_CACHE_TTL_MS + COMMAND_FALLBACK_RETRY_MS
               : Date.now();
             const nextNames = commands.map((c) => c.name);
@@ -1118,9 +1210,9 @@ window.__ModuleLoader__.load({
             req && req.position
           );
         },
-        warm(session) {
-          if (!session || typeof session.sessionId !== "string" || session.sessionId === "") return;
-          void fetchCommands(session.sessionId, { refresh: true }).catch(() => {});
+        warm() {
+          // Commands are fetched lazily on first `/` query to avoid spawning an ACP
+          // probe process before the session's first prompt.
         },
         lexicon(session) {
           if (!session || typeof session.sessionId !== "string") return undefined;
@@ -1170,10 +1262,7 @@ window.__ModuleLoader__.load({
       if (remote && typeof remote.$on === "function") {
         try {
           offPresetSelected = remote.$on("agent-preset/selected", (sid) => {
-            if (typeof sid === "string" && sid !== "") {
-              invalidateSession(sid);
-              void fetchCommands(sid, { refresh: true }).catch(() => {});
-            }
+            if (typeof sid === "string" && sid !== "") invalidateSession(sid);
           });
         } catch {}
       }
@@ -1499,18 +1588,50 @@ window.__ModuleLoader__.load({
       const preset = typeof useProjection === "function" ? useProjection("agentPreset") : undefined;
       const sessionStats = typeof useProjection === "function" ? useProjection("sessionStats") : undefined;
       const contextPressure = typeof useProjection === "function" ? useProjection("contextPressure") : undefined;
+      const workingDirectory = typeof useProjection === "function" ? useProjection("workingDirectory") : undefined;
       const running = typeof useSession === "function" ? Boolean(useSession((s) => Boolean(s && s.running))) : false;
+      const prewarmCwd = typeof workingDirectory === "string" ? workingDirectory.trim() : "";
 
       const gate = shouldShowLiveStats(preset, sessionStats, contextPressure);
       const activeNeed = Boolean(sessionId && (gate.showSpeed || gate.showContext));
+
+      React.useEffect(() => {
+        if (!sessionId || !isAcpProviderId(preset) || typeof document === "undefined" || typeof document.addEventListener !== "function") {
+          return undefined;
+        }
+        const maybeTrigger = (target) => {
+          if (!target || typeof target.closest !== "function") return;
+          if (!target.closest("[data-composer-dock]")) return;
+          if (!target.closest("textarea, [contenteditable=\"true\"], [role=\"textbox\"]")) return;
+          requestClientPrewarm(sessionId, preset, prewarmCwd);
+        };
+        const onFocusIn = (ev) => maybeTrigger(ev && ev.target);
+        maybeTrigger(document.activeElement);
+        document.addEventListener("focusin", onFocusIn, true);
+        return () => {
+          try { document.removeEventListener("focusin", onFocusIn, true); } catch {}
+        };
+      }, [sessionId, preset, prewarmCwd]);
 
       const [stats, setStats] = React.useState(null);
       const prevSessionRef = React.useRef(sessionId);
       const rootRef = React.useRef(null);
       const isRollup = isRollupUsagePreset(preset);
-      const showTpsPill = Boolean(activeNeed && stats && gate.showSpeed && typeof stats.tps === "number" && Number.isFinite(stats.tps) && stats.tps > 0);
+      const rawRollupSessionTps = isRollup ? computeRollupSessionTps(sessionStats) : null;
+      const liveTps = stats && typeof stats.tps === "number" && Number.isFinite(stats.tps) && stats.tps > 0
+        ? stats.tps
+        : null;
+      const liveRunningTps = stats && stats.running === true ? liveTps : null;
+      const displayTps = selectAcpDisplayTps({
+        isRollup,
+        running,
+        sessionTps: rawRollupSessionTps,
+        liveTps,
+        liveRunningTps
+      });
+      const showTpsPill = Boolean(activeNeed && gate.showSpeed && displayTps !== null);
       const showCtxPill = Boolean(activeNeed && stats && gate.showContext && typeof stats.contextPercent === "number" && Number.isFinite(stats.contextPercent));
-      const inlineTpsText = isRollup && showTpsPill ? ("~" + formatTps(stats.tps) + " tok/s") : "";
+      const inlineTpsText = isRollup && showTpsPill ? ("~" + formatTps(displayTps) + " tok/s") : "";
 
       React.useEffect(() => {
         if (prevSessionRef.current !== sessionId) {
@@ -1610,16 +1731,18 @@ window.__ModuleLoader__.load({
           root.removeAttribute("data-acp-tps-inlined");
           return undefined;
         }
-        const activity = dock.querySelector("[data-composer-stat=\"activity\"]");
-        if (!activity) {
-          root.removeAttribute("data-acp-tps-inlined");
-          return undefined;
-        }
         let targetNode = null;
         let savedOriginal = "";
-        let observer = null;
-        const findTpsTextNode = () => {
-          const walker = document.createTreeWalker(activity, 4 /* NodeFilter.SHOW_TEXT */);
+        let targetButton = null;
+        let savedAriaLabel = "";
+        let targetDialogNode = null;
+        let savedDialogOriginal = "";
+        let dockObserver = null;
+        let bodyObserver = null;
+
+        const findTpsTextNode = (container) => {
+          if (!container) return null;
+          const walker = document.createTreeWalker(container, 4 /* NodeFilter.SHOW_TEXT */);
           let last = null;
           let cur;
           while ((cur = walker.nextNode())) {
@@ -1629,9 +1752,56 @@ window.__ModuleLoader__.load({
           }
           return last;
         };
+
+        const restoreDialogNode = () => {
+          if (targetDialogNode && savedDialogOriginal && targetDialogNode.nodeValue === inlineTpsText) {
+            try { targetDialogNode.nodeValue = savedDialogOriginal; } catch {}
+          }
+          targetDialogNode = null;
+          savedDialogOriginal = "";
+        };
+
+        const restoreButtonAria = () => {
+          if (targetButton && savedAriaLabel && targetButton.getAttribute("aria-label") === replaceTpsInText(savedAriaLabel, inlineTpsText)) {
+            try { targetButton.setAttribute("aria-label", savedAriaLabel); } catch {}
+          }
+          targetButton = null;
+          savedAriaLabel = "";
+        };
+
+        const findOpenStatsDialog = (activity) => {
+          if (!activity || typeof document.querySelectorAll !== "function") return null;
+          const expanded = activity.querySelector("button[aria-expanded=\"true\"]");
+          if (!expanded) return null;
+          const lists = document.querySelectorAll("[data-session-stats-details]");
+          if (!lists || lists.length === 0) return null;
+          const anchorName = activity.style && typeof activity.style.anchorName === "string"
+            ? activity.style.anchorName
+            : "";
+          if (anchorName) {
+            for (let i = 0; i < lists.length; i++) {
+              const panel = typeof lists[i].closest === "function" ? lists[i].closest("[role=\"dialog\"]") : null;
+              if (panel && panel.style && panel.style.positionAnchor === anchorName) {
+                return lists[i];
+              }
+            }
+            return null;
+          }
+          return lists[lists.length - 1];
+        };
+
         const applyPatch = () => {
-          const node = findTpsTextNode();
+          const activity = dock.querySelector("[data-composer-stat=\"activity\"]");
+          if (!activity) {
+            restoreButtonAria();
+            restoreDialogNode();
+            root.removeAttribute("data-acp-tps-inlined");
+            return;
+          }
+          const node = findTpsTextNode(activity);
           if (!node) {
+            restoreButtonAria();
+            restoreDialogNode();
             root.removeAttribute("data-acp-tps-inlined");
             return;
           }
@@ -1648,27 +1818,100 @@ window.__ModuleLoader__.load({
             node.nodeValue = inlineTpsText;
           }
           root.setAttribute("data-acp-tps-inlined", "true");
+
+          const btn = activity.querySelector("button[aria-label]");
+          if (!btn) {
+            targetButton = null;
+            savedAriaLabel = "";
+          } else {
+            const curAria = btn.getAttribute("aria-label") || "";
+            if (btn !== targetButton) {
+              if (targetButton && savedAriaLabel) {
+                try { targetButton.setAttribute("aria-label", savedAriaLabel); } catch {}
+              }
+              targetButton = btn;
+              savedAriaLabel = curAria;
+            }
+            const nextAria = replaceTpsInText(curAria, inlineTpsText);
+            if (nextAria !== curAria) {
+              savedAriaLabel = curAria;
+              btn.setAttribute("aria-label", nextAria);
+            }
+          }
+
+          const dialogList = findOpenStatsDialog(activity);
+          const dialogNode = dialogList ? findTpsTextNode(dialogList) : null;
+          if (!dialogNode) {
+            restoreDialogNode();
+          } else {
+            if (dialogNode !== targetDialogNode) {
+              restoreDialogNode();
+              targetDialogNode = dialogNode;
+              savedDialogOriginal = dialogNode.nodeValue || "";
+            } else if (dialogNode.nodeValue !== inlineTpsText) {
+              savedDialogOriginal = dialogNode.nodeValue || "";
+            }
+            if (dialogNode.nodeValue !== inlineTpsText) {
+              dialogNode.nodeValue = inlineTpsText;
+            }
+          }
         };
+
         applyPatch();
+        let disposed = false;
+        let patchQueued = false;
+        const schedulePatch = () => {
+          if (disposed || patchQueued) return;
+          patchQueued = true;
+          const run = () => {
+            patchQueued = false;
+            if (!disposed) applyPatch();
+          };
+          if (typeof queueMicrotask === "function") queueMicrotask(run);
+          else Promise.resolve().then(run);
+        };
         if (typeof MutationObserver === "function") {
-          observer = new MutationObserver(() => {
-            applyPatch();
+          dockObserver = new MutationObserver(schedulePatch);
+          dockObserver.observe(dock, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ["aria-expanded", "aria-label"]
           });
-          observer.observe(activity, { childList: true, subtree: true, characterData: true });
+          if (document.body) {
+            bodyObserver = new MutationObserver(schedulePatch);
+            bodyObserver.observe(document.body, { childList: true });
+          }
         }
         return () => {
-          if (observer) {
-            try { observer.disconnect(); } catch {}
+          disposed = true;
+          if (dockObserver) {
+            try { dockObserver.disconnect(); } catch {}
+          }
+          if (bodyObserver) {
+            try { bodyObserver.disconnect(); } catch {}
           }
           if (targetNode && savedOriginal && targetNode.nodeValue === inlineTpsText) {
             try { targetNode.nodeValue = savedOriginal; } catch {}
           }
+          restoreButtonAria();
+          restoreDialogNode();
           root.removeAttribute("data-acp-tps-inlined");
         };
-      }, [inlineTpsText, sessionStats && sessionStats.steps, isRollup, activeNeed]);
+      }, [
+        inlineTpsText,
+        sessionStats && sessionStats.steps,
+        sessionStats && sessionStats.llmMs,
+        sessionStats && sessionStats.ttftMs,
+        sessionStats && sessionStats.ttftSteps,
+        sessionStats && sessionStats.decodeMs,
+        sessionStats && sessionStats.decodeTokens,
+        isRollup,
+        activeNeed
+      ]);
 
-      if (!activeNeed || !stats) return null;
-      if (!showTpsPill && !showCtxPill) return null;
+      if (!activeNeed || (!showTpsPill && !showCtxPill)) return null;
 
       const radius = 5.5;
       const circumference = 2 * Math.PI * radius;
@@ -1691,7 +1934,7 @@ window.__ModuleLoader__.load({
                 title: isRollup ? tr("liveSpeedRollup") : tr("liveSpeedEst")
               },
               React.createElement(GaugeIcon, null),
-              React.createElement("span", null, "~" + formatTps(stats.tps) + " tok/s")
+              React.createElement("span", null, "~" + formatTps(displayTps) + " tok/s")
             )
           : null,
         showCtxPill
@@ -3216,6 +3459,9 @@ window.__ModuleLoader__.load({
     exports.formatTps = formatTps;
     exports.formatCompactTokens = formatCompactTokens;
     exports.shouldShowLiveStats = shouldShowLiveStats;
+    exports.computeRollupSessionTps = computeRollupSessionTps;
+    exports.selectAcpDisplayTps = selectAcpDisplayTps;
+    exports.replaceTpsInText = replaceTpsInText;
     exports.langFromCtx = langFromCtx;
     return module.exports;
   }
