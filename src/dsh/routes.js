@@ -150,7 +150,11 @@ export function checkTrust(req, res, ctx, peer) {
       let admission;
       try {
         admission = conn.admit(req);
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && /^cannot get property "connection\.authentication" without inject$/.test(err.message)) {
+          if (loopbackRequest(req)) return true;
+          return deny(403, "request-not-trusted");
+        }
         return deny(403, "admit-error");
       }
       if (admission !== null && typeof admission === "object") {
