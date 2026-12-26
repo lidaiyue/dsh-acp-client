@@ -105,6 +105,7 @@ test("parseQuotaSummary maps the third-party group without reordering", () => {
 });
 
 test("parseGeminiQuota takes the tightest Gemini bucket with a reset time", () => {
+  const nowMs = Date.parse("2026-11-27T04:00:00Z");
   const window = parseGeminiQuota({
     buckets: [
       { modelId: "claude-opus-5-5-high", remainingFraction: 0.2, resetTime: "2026-11-27T07:40:00Z" },
@@ -112,11 +113,21 @@ test("parseGeminiQuota takes the tightest Gemini bucket with a reset time", () =
       { modelId: "gemini-3.1-flash-lite", remainingFraction: 0.61, resetTime: "2026-11-27T06:20:00Z" },
       { modelId: "tab_flash_lite_preview", remainingFraction: 0.1 },
     ],
-  });
+  }, nowMs);
   assert.equal(window.kind, "5h");
   assert.equal(window.remainingPercent, 61);
   assert.equal(window.group, "Gemini");
-  assert.equal(parseGeminiQuota({ buckets: [] }), undefined);
+  assert.equal(parseGeminiQuota({ buckets: [] }, nowMs), undefined);
+
+  // 当周限额比 5h 更紧时，上游 retrieveUserQuota 直接返回周限额（重置时间 > 6h），应判为 week 而非 5h。
+  const weeklyTight = parseGeminiQuota({
+    buckets: [
+      { modelId: "gemini-3-flash", remainingFraction: 0.189, resetTime: "2026-12-01T02:30:00Z" },
+    ],
+  }, nowMs);
+  assert.equal(weeklyTight.kind, "week");
+  assert.equal(weeklyTight.remainingPercent, 18.9);
+  assert.equal(weeklyTight.group, "Gemini");
 });
 
 test("agyCandidates prefers the override, then PATH, then the default install", () => {
@@ -320,6 +331,84 @@ test("loadAgy clears pending after a background CLI failure while HTTP is still 
     const settled = await loadAgy(fetcher, () => now, cliLoader, false);
     assert.equal(settled.status, "ok");
     assert.equal(settled.partial, undefined);
+  } finally {
+    if (previous === undefined) delete process.env.ANTIGRAVITY_ACCESS_TOKEN;
+    else process.env.ANTIGRAVITY_ACCESS_TOKEN = previous;
+  }
+});
+
+test("loadAgy keeps fresh HTTP weekly Gemini quota and fills only missing 5h from CLI cache during pending", async () => {
+  const previous = process.env.ANTIGRAVITY_ACCESS_TOKEN;
+  process.env.ANTIGRAVITY_ACCESS_TOKEN = "env-token";
+  let now = Date.parse("2026-12-24T16:30:00Z");
+  const initialCli = parseCliQuota(JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.2, reset_time: "2026-12-28T02:31:03Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.764, reset_time: "2026-12-24T20:10:13Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+  }));
+  const summary = {
+    groups: [{
+      displayName: "Claude and GPT models",
+      buckets: [
+        { window: "weekly", remainingFraction: 1 },
+        { window: "5h", remainingFraction: 1 },
+      ],
+    }],
+  };
+  const userQuota = {
+    buckets: [{ modelId: "gemini-3-flash", remainingFraction: 0.189, resetTime: "2026-12-28T02:31:03Z" }],
+  };
+  const fetcher = async (url) => ({
+    ok: true,
+    status: 200,
+    json: async () => (url.includes("retrieveUserQuotaSummary") ? summary : userQuota),
+  });
+  let releaseSecondCli;
+  let cliCount = 0;
+  const cliLoader = () => {
+    cliCount += 1;
+    if (cliCount === 1) return Promise.resolve(initialCli);
+    return new Promise((resolve) => { releaseSecondCli = resolve; });
+  };
+  try {
+    // 首次拉取完成，写入 CLI 缓存（周剩 20%，5h 剩 76.4%）。
+    const seeded = await loadAgy(fetcher, () => now, cliLoader, true);
+    assert.equal(seeded.status, "ok");
+
+    // 强制刷新：CLI 后台重跑期间，HTTP 返回了新鲜的周剩 18.9%（3天10小时后重置）。
+    // 应保留新鲜的周剩 18.9%，只从缓存补齐 5h（76.4%），绝不把 18.9% 错标为 5h 或被旧 20% 覆盖。
+    now += 1000;
+    const partial = await loadAgy(fetcher, () => now, cliLoader, true);
+    assert.equal(partial.status, "ok");
+    assert.equal(partial.partial, true);
+    const geminiWindows = partial.windows.filter((w) => w.group === "Gemini");
+    assert.deepEqual(geminiWindows.map((w) => [w.kind, w.remainingPercent]), [
+      ["week", 18.9],
+      ["5h", 76.4],
+    ]);
+    assert.equal(geminiWindows[0].resetsAtMs, Date.parse("2026-12-28T02:31:03Z"));
+    assert.equal(geminiWindows[1].resetsAtMs, Date.parse("2026-12-24T20:10:13Z"));
+
+    releaseSecondCli(initialCli);
+    await new Promise((resolve) => setTimeout(resolve, 0));
   } finally {
     if (previous === undefined) delete process.env.ANTIGRAVITY_ACCESS_TOKEN;
     else process.env.ANTIGRAVITY_ACCESS_TOKEN = previous;

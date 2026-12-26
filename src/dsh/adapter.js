@@ -34,14 +34,14 @@ const DEFAULT_REGISTRY = new TurnRegistry();
 
 function agentOf(ctx, options) {
   const agents = serviceOf(ctx, "agents");
-  if (agents && typeof agents.currentInitiator === "function") {
-    const cur = agents.currentInitiator();
-    if (cur) return cur;
-  }
   const sid = options && options.sessionId;
   if (agents && typeof agents.get === "function" && sid !== undefined && sid !== null) {
     const found = agents.get(sid);
     if (found) return found;
+  }
+  if (agents && typeof agents.currentInitiator === "function") {
+    const cur = agents.currentInitiator();
+    if (cur) return cur;
   }
   return undefined;
 }
@@ -268,6 +268,10 @@ export async function* streamTurn(options, deps = {}) {
       modelInfo,
       modelId
     });
+    if (isSuperseded()) {
+      yield finishAborted();
+      return;
+    }
     try {
       turn = new TurnMachine({
         host,
@@ -286,7 +290,8 @@ export async function* streamTurn(options, deps = {}) {
         model: modelId,
         reasoningEffort: selectedReasoningEffort(options),
         ...(catalog !== undefined ? { modelCatalog: catalog } : {}),
-        ...(contextWindow !== undefined ? { contextWindow } : {})
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        autoStart: false
       });
     } catch (err) {
       yield finishError(err && err.message ? String(err.message) : `${label} failed to start turn`, "PROVIDER");
@@ -298,6 +303,7 @@ export async function* streamTurn(options, deps = {}) {
       return;
     }
     registry.set(sessionId, turn);
+    turn.start();
   }
 
   yield* drainTurnStep(turn, signal, label);

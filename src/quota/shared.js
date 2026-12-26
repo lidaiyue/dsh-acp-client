@@ -4,6 +4,19 @@ import { join } from "node:path";
 export const REFRESH_SKEW_MS = 60 * 1000;
 export const QUOTA_REQUEST_TIMEOUT_MS = 8_000;
 
+const pathLocks = new Map();
+
+export function withPathLock(filePath, fn) {
+  const key = String(filePath);
+  const prev = pathLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tail = next.then(() => {}, () => {}).finally(() => {
+    if (pathLocks.get(key) === tail) pathLocks.delete(key);
+  });
+  pathLocks.set(key, tail);
+  return next;
+}
+
 export function expandHome(value, home = homedir()) {
   if (typeof value !== "string") return "";
   const trimmed = value.trim();

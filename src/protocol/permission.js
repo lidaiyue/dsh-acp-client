@@ -280,8 +280,9 @@ export function optionForDecision(options, decision, optionId, { allowJsonOption
   return optionIdOfKind(list, kind);
 }
 
-export function pickAllowOptionId(options) {
-  for (const kind of ALLOW_KINDS) {
+export function pickAllowOptionId(options, { allowAlways = true } = {}) {
+  const kinds = allowAlways ? ALLOW_KINDS : [ALLOW_ONCE];
+  for (const kind of kinds) {
     const id = optionIdOfKind(options, kind);
     if (id !== undefined) return id;
   }

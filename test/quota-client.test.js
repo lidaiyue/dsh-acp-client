@@ -123,6 +123,40 @@ test("client quota loading uses the ACP route, force header, and preserves ok da
   assert.equal(formatQuotaRemain(500), "即将重置");
 });
 
+test("agy quota display drops the Claude third-party group and matches codex/glm rows", () => {
+  const mod = loadClient();
+  const { displayQuotaWindows } = mod._quotaInternals;
+  const agy = displayQuotaWindows([
+    { kind: "week", remainingPercent: 95.3, group: "Gemini" },
+    { kind: "5h", remainingPercent: 83, group: "Gemini" },
+    { kind: "week", remainingPercent: 100, group: "Claude and GPT" },
+    { kind: "5h", remainingPercent: 100, group: "Claude and GPT" },
+  ], "agy");
+  assert.deepEqual(Array.from(agy, (item) => [item.kind, item.remainingPercent, "group" in item]), [
+    ["5h", 83, false],
+    ["week", 95.3, false],
+  ]);
+  // 仅剩 Claude 组时不展示任何行；其他 provider 保持原样。
+  assert.deepEqual(displayQuotaWindows([
+    { kind: "week", remainingPercent: 100, group: "Claude and GPT" },
+  ], "agy"), []);
+  const codex = [
+    { kind: "5h", remainingPercent: 60 },
+    { kind: "week", remainingPercent: 87.5 },
+  ];
+  assert.deepEqual(displayQuotaWindows(codex, "codex"), codex);
+
+  const { primaryQuotaWindow } = mod._quotaInternals;
+  assert.equal(primaryQuotaWindow([
+    { kind: "week", remainingPercent: 10, group: "Other" },
+    { kind: "week", remainingPercent: 60, group: "Gemini" },
+    { kind: "5h", remainingPercent: 80, group: "Gemini" },
+  ], "agy").remainingPercent, 60);
+  assert.equal(primaryQuotaWindow([
+    { kind: "week", remainingPercent: 10, group: "Claude and GPT" },
+  ], "agy"), undefined);
+});
+
 test("running-session tracking refreshes every stopped session provider even while others keep running", () => {
   const mod = loadClient();
   const { buildRunningSessionsSignature, parseRunningSessions, quotaRefreshTargets } = mod._quotaInternals;

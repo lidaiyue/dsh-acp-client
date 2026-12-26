@@ -127,8 +127,7 @@ export function checkTrust(req, res, ctx, peer) {
     try {
       conn = ctx.get("connection");
     } catch {
-      // Uninjected/unavailable connection service in Cordis: fall back to loopback check below.
-      conn = undefined;
+      return deny(403, "connection-service-error");
     }
     // 0.2 answers through requestRejection(), 0.3 through admit(); ask whichever
     // this runtime has before falling back to the loopback rule below.
@@ -188,6 +187,7 @@ async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES, timeoutMs = JSO
     if (Object.keys(body).length > 0) assertJsonContentType(req);
     return body;
   }
+  assertJsonContentType(req);
   const chunks = [];
   let total = 0;
   let timedOut = false;
@@ -199,8 +199,8 @@ async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES, timeoutMs = JSO
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
       total += buf.length;
       if (total > maxBytes) {
-        if (typeof req.resume === "function") {
-          try { req.resume(); } catch {}
+        if (typeof req.pause === "function") {
+          try { req.pause(); } catch {}
         }
         throw Object.assign(new Error("request body too large"), { status: 413, code: "PAYLOAD_TOO_LARGE" });
       }
@@ -231,7 +231,6 @@ async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES, timeoutMs = JSO
 
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (raw === "") return {};
-  assertJsonContentType(req);
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -561,6 +560,10 @@ export function createPrewarmRoute(ctx, { director, config = {}, getAgents } = {
       let liveAgent;
       if (agentsSvc && typeof agentsSvc.get === "function") {
         try { liveAgent = agentsSvc.get(sessionId); } catch {}
+      }
+      if (!liveAgent && !hasLiveDirectorSession(director, sessionId, bodyAgentId)) {
+        json(res, 404, { ok: false, started: false, reason: "unknown-session", error: "session not found" });
+        return;
       }
       if (liveAgent) {
         const header = liveAgent.session && liveAgent.session.header;

@@ -286,6 +286,7 @@ test("POST /plugins/dsh-acp-client/prewarm validates trust/method/subagent/works
   };
   const agents = new Map([
     ["s-sub", { id: "s-sub", session: { header: { origin: "subagent", agentPreset: "agy", cwd: "/repo" } } }],
+    ["s-nocwd", { id: "s-nocwd", session: { header: { agentPreset: "agy" } } }],
     ["s-agy", { id: "s-agy", session: { header: { agentPreset: "agy", cwd: "/repo" } } }]
   ]);
   const handler = createPrewarmRoute({ agents: { get: (id) => agents.get(id), list: () => [...agents.values()] } }, { director, config: {} });
@@ -299,6 +300,15 @@ test("POST /plugins/dsh-acp-client/prewarm validates trust/method/subagent/works
   await handler(makeReq("POST", { sessionId: "s-agy" }, { host: "evil.example" }, "8.8.8.8"), rBad);
   assert.equal(rBad.status, 403);
 
+  // Rejects unverified sessionId even if cwd matches a known workspace
+  const rUnverified = makeRes();
+  await handler(makeReq("POST", { sessionId: "s-forged", agentId: "agy", cwd: "/repo" }), rUnverified);
+  assert.equal(rUnverified.status, 404);
+  assert.equal(rUnverified.json.ok, false);
+  assert.equal(rUnverified.json.started, false);
+  assert.equal(rUnverified.json.reason, "unknown-session");
+  assert.equal(prewarmCalls.length, 0);
+
   // Skips subagent
   const rSub = makeRes();
   await handler(makeReq("POST", { sessionId: "s-sub", agentId: "agy" }), rSub);
@@ -306,9 +316,9 @@ test("POST /plugins/dsh-acp-client/prewarm validates trust/method/subagent/works
   assert.equal(rSub.json.started, false);
   assert.equal(rSub.json.reason, "subagent");
 
-  // Unknown workspace rejected without starting
+  // Live session with unknown workspace rejected without starting
   const rUnknown = makeRes();
-  await handler(makeReq("POST", { sessionId: "s-draft", agentId: "agy", cwd: "/not/known/workspace" }), rUnknown);
+  await handler(makeReq("POST", { sessionId: "s-nocwd", agentId: "agy", cwd: "/not/known/workspace" }), rUnknown);
   assert.equal(rUnknown.status, 200);
   assert.equal(rUnknown.json.started, false);
   assert.equal(rUnknown.json.reason, "no-workspace");
@@ -321,4 +331,39 @@ test("POST /plugins/dsh-acp-client/prewarm validates trust/method/subagent/works
   assert.equal(rOk.status, 200);
   assert.deepEqual(rOk.json, { ok: true, started: true, agentId: "agy" });
   assert.deepEqual(prewarmCalls, [["s-agy", "agy", "/repo"]]);
+});
+
+test("AcpDirector maxHosts evicts oldest idle host and rejects when all hosts are active", async () => {
+  await withTempDir(async (dir) => {
+    const director = new AcpDirector({ maxHosts: 2 });
+    try {
+      const h1 = director.hostFor("s1", "claude");
+      h1.lastActivityAt = 1000;
+      const h2 = director.hostFor("s2", "claude");
+      h2.lastActivityAt = 2000;
+      assert.equal(director.hosts.size, 2);
+
+      // Adding s3 evicts the oldest idle host (s1)
+      const h3 = director.hostFor("s3", "claude");
+      h3.lastActivityAt = 3000;
+      assert.equal(director.hosts.size, 2);
+      assert.equal(h1.disposed, true);
+      assert.equal(director.hosts.has("s1::claude"), false);
+      assert.equal(director.hosts.has("s2::claude"), true);
+      assert.equal(director.hosts.has("s3::claude"), true);
+
+      // Mark both remaining hosts active -> creating s4 must fail without evicting active hosts
+      h2.busy = true;
+      h3.busy = true;
+      assert.throws(() => director.hostFor("s4", "claude"), (err) => err && err.code === "host-limit");
+      await assert.rejects(() => director.prewarm("s4", "claude", dir), (err) => err && err.code === "host-limit");
+      assert.equal(director.hosts.size, 2);
+      assert.equal(h2.disposed, false);
+      assert.equal(h3.disposed, false);
+      h2.busy = false;
+      h3.busy = false;
+    } finally {
+      director.dispose();
+    }
+  });
 });

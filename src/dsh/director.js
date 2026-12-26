@@ -11,6 +11,7 @@ import { isObject, trimmed } from "../util.js";
 
 const DEFAULT_IDLE_TTL_MS = 15 * 60 * 1000;
 const IDLE_SWEEP_INTERVAL_MS = 60 * 1000;
+const DEFAULT_MAX_HOSTS = 32;
 
 function stableEnvEntries(env) {
   if (!isObject(env)) return [];
@@ -62,14 +63,16 @@ export class AcpDirector {
 
     const rawTtl = hooks.idleTtlMs !== undefined ? hooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
+    const rawMaxHosts = hooks.maxHosts !== undefined ? hooks.maxHosts : this.config.maxHosts;
+    this.maxHosts = Number.isFinite(rawMaxHosts) ? Math.max(1, Math.floor(Number(rawMaxHosts))) : DEFAULT_MAX_HOSTS;
     this._sweepTimer = null;
     this._syncSweepTimer();
   }
 
   _isHostActive(key, host) {
     if (!host) return false;
-    const hasLiveBackground = Boolean(host.backgroundJobs && host.backgroundJobs.live && host.backgroundJobs.live.size > 0);
-    if (host.busy || host.permissions.size > 0 || host.elicitations.size > 0 || hasLiveBackground) return true;
+    if (this._hasLiveWork(host)) return true;
+    if (this.warmPromises.has(key)) return true;
     if (typeof host.isStarting === "function" && host.isStarting()) return true;
     if (typeof this.isSessionActive === "function") {
       const sid = sessionIdFromHost(key, host);
@@ -142,6 +145,8 @@ export class AcpDirector {
     const prevTtl = this.idleTtlMs;
     const rawTtl = this.launchHooks.idleTtlMs !== undefined ? this.launchHooks.idleTtlMs : this.config.idleTtlMs;
     this.idleTtlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_IDLE_TTL_MS;
+    const rawMaxHosts = this.launchHooks.maxHosts !== undefined ? this.launchHooks.maxHosts : this.config.maxHosts;
+    this.maxHosts = Number.isFinite(rawMaxHosts) ? Math.max(1, Math.floor(Number(rawMaxHosts))) : DEFAULT_MAX_HOSTS;
     if (this.idleTtlMs !== prevTtl) this._syncSweepTimer();
 
     for (const [key, host] of [...this.hosts.entries()]) {
@@ -223,11 +228,44 @@ export class AcpDirector {
     return router;
   }
 
+  _evictForCapacity() {
+    while (this.hosts.size >= this.maxHosts) {
+      let oldestKey = null;
+      let oldestHost = null;
+      let oldestAt = Infinity;
+      let removedDisposed = false;
+      for (const [k, h] of this.hosts.entries()) {
+        if (!h || h.disposed) {
+          this._disposeHostEntry(k, h);
+          removedDisposed = true;
+          break;
+        }
+        if (this._isHostActive(k, h)) continue;
+        const at = Number.isFinite(h.lastActivityAt) ? h.lastActivityAt : 0;
+        if (oldestKey === null || at < oldestAt) {
+          oldestKey = k;
+          oldestHost = h;
+          oldestAt = at;
+        }
+      }
+      if (removedDisposed) continue;
+      if (oldestKey !== null) {
+        this._disposeHostEntry(oldestKey, oldestHost);
+      } else {
+        throw Object.assign(
+          new Error(`ACP host pool limit reached (${this.maxHosts} active hosts)`),
+          { code: "host-limit", status: 429 }
+        );
+      }
+    }
+  }
+
   hostFor(sessionId, agentId) {
     const id = trimmed(agentId) || CODEBUDDY_ID;
     const key = processKey(sessionId, id);
     let host = this.hosts.get(key);
     if (!host) {
+      this._evictForCapacity();
       const launch = this.launchOf(id);
       host = new AcpSessionRuntime(launch, {
         onCatalog: (parsed) => { if (!this.disposed && this.onCatalog) this.onCatalog(parsed, id); },
@@ -301,7 +339,12 @@ export class AcpDirector {
     if (existingHost && !this._canReuseHostForWorkspace(key, existingHost, workspace)) {
       return Promise.resolve(null);
     }
-    const host = this.hostFor(sessionId, id);
+    let host;
+    try {
+      host = this.hostFor(sessionId, id);
+    } catch (err) {
+      return Promise.reject(err);
+    }
     host.prewarmCwd = workspace;
     host.lastActivityAt = Date.now();
     const starting = typeof host.isStarting === "function" && host.isStarting();
@@ -309,8 +352,12 @@ export class AcpDirector {
       return Promise.resolve(host.sessionResult);
     }
     const promise = Promise.resolve()
-      .then(() => host.warm(workspace))
+      .then(() => {
+        if (this.disposed || this.hosts.get(key) !== host) return null;
+        return host.warm(workspace);
+      })
       .then((result) => {
+        if (this.disposed || this.hosts.get(key) !== host) return null;
         host.lastActivityAt = Date.now();
         return result;
       })
@@ -342,9 +389,10 @@ export class AcpDirector {
       }
     }
     const targetCwd = trimmed(cwd).replace(/[\\/]+$/, "");
+    if (targetCwd === "") return null;
     for (const host of this.hosts.values()) {
       if (!host || host.agentId !== id || host.child === null || host.exited || !Array.isArray(host.availableCommands)) continue;
-      if (targetCwd === "" || trimmed(host.cwd).replace(/[\\/]+$/, "") === targetCwd) {
+      if (trimmed(host.cwd).replace(/[\\/]+$/, "") === targetCwd) {
         return host.availableCommands;
       }
     }
@@ -497,13 +545,13 @@ export class AcpDirector {
     }
   }
 
-  dispose() {
+  dispose(options = {}) {
     this.disposed = true;
     if (this._sweepTimer !== null) { clearInterval(this._sweepTimer); this._sweepTimer = null; }
-    for (const probe of [...this.probes]) { try { probe.dispose(); } catch {} }
+    for (const probe of [...this.probes]) { try { probe.dispose(options); } catch {} }
     this.probes.clear();
     this.warmPromises.clear();
-    for (const host of this.hosts.values()) { try { host.dispose(); } catch {} }
+    for (const host of this.hosts.values()) { try { host.dispose(options); } catch {} }
     this.hosts.clear();
     this.hostFingerprints.clear();
     for (const router of this.routers.values()) { router.closeAll({ cancelled: false }).catch(() => {}); }

@@ -1,10 +1,9 @@
-import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFile, writeFile, rename, rm, stat } from "node:fs/promises";
 
-import { QUOTA_REQUEST_TIMEOUT_MS, REFRESH_SKEW_MS, clampPercent, expandHome, windowEntry, parseMs, parseExpiresAt, parseRetryAfterMs, refreshError } from "../shared.js";
+import { QUOTA_REQUEST_TIMEOUT_MS, REFRESH_SKEW_MS, clampPercent, expandHome, windowEntry, parseMs, parseExpiresAt, parseRetryAfterMs, refreshError, safeMessage, withPathLock } from "../shared.js";
 import { overseasFetch } from "../http.js";
 
 const GROK_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -66,8 +65,8 @@ function selectGrokSession(record, cached) {
   return cached.expiresAtMs > stored.expiresAtMs ? cached : stored;
 }
 
-async function postForm(url, fields) {
-  const response = await overseasFetch(url, {
+async function postForm(url, fields, fetcher = overseasFetch) {
+  const response = await fetcher(url, {
     method: "POST",
     headers: {
       Accept: "application/json",
@@ -80,42 +79,72 @@ async function postForm(url, fields) {
   return { ok: response.ok, status: response.status, body };
 }
 
-async function writeGrokAuthRecord(record, entry) {
-  // 期间 grok CLI 可能已经刷新并写回同一文件；mtime 变化说明主人写过，保留它的版本。
-  if (typeof record.mtimeMs === "number") {
-    let current;
+async function writeGrokAuthRecord(record, entry, burnedTokens = []) {
+  const path = record.path;
+  await withPathLock(path, async () => {
+    let raw;
+    let info;
     try {
-      current = (await stat(record.path)).mtimeMs;
+      raw = await readFile(path, "utf8");
+      info = await stat(path);
     } catch (error) {
       if (error && error.code === "ENOENT") return;
       throw error;
     }
-    if (current !== record.mtimeMs) return;
-  }
-  const next = { ...record.data, [record.entryKey]: entry };
-  const tmp = `${record.path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    // 原本 group/world 可读的源文件在写入新 token 后不应继续保持宽松权限。
-    const mode = typeof record.mode === "number" ? record.mode & 0o600 : 0o600;
-    await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: mode === 0 ? 0o600 : mode });
-    await rename(tmp, record.path);
-  } catch (error) {
-    try { await rm(tmp, { force: true }); } catch {}
-    throw error;
-  }
+    let diskData;
+    try {
+      diskData = JSON.parse(raw);
+    } catch {
+      throw new Error("grok auth.json is not valid JSON");
+    }
+    if (diskData === null || typeof diskData !== "object" || Array.isArray(diskData)) return;
+    const diskEntry = diskData[record.entryKey];
+    if (diskEntry === null || typeof diskEntry !== "object" || Array.isArray(diskEntry)) return;
+    const diskRefresh = typeof diskEntry.refresh_token === "string" ? diskEntry.refresh_token.trim() : "";
+    const burned = new Set(burnedTokens.filter((t) => typeof t === "string" && t !== ""));
+    if (diskRefresh !== "" && !burned.has(diskRefresh)) {
+      // 期间 grok CLI 已经写入了一个不同的新 refresh_token（或切换了账号），保留磁盘版本。
+      return;
+    }
+    if (diskRefresh === "" && typeof diskEntry.key === "string" && diskEntry.key.trim() !== record.value.key) {
+      return;
+    }
+
+    const mergedEntry = {
+      ...diskEntry,
+      key: entry.key,
+      expires_at: entry.expires_at,
+      ...(typeof entry.refresh_token === "string" && entry.refresh_token !== "" ? { refresh_token: entry.refresh_token } : {}),
+    };
+    const next = { ...diskData, [record.entryKey]: mergedEntry };
+    const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      // 原本 group/world 可读的源文件在写入新 token 后不应继续保持宽松权限。
+      const rawMode = (info.mode & 0o777) & 0o600;
+      const mode = rawMode === 0 ? 0o600 : rawMode;
+      await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode, flag: "wx" });
+      await rename(tmp, path);
+    } catch (error) {
+      try { await rm(tmp, { force: true }); } catch {}
+      throw error;
+    }
+  });
 }
 
-async function refreshGrokAccess(record, session) {
+async function refreshGrokAccess(record, session, options = {}) {
   if (!session.refreshToken) {
     throw refreshError("OAuth token expired — run grok login", "auth");
   }
+  const fetcher = options.fetcher ?? overseasFetch;
+  const now = typeof options.now === "function" ? options.now() : Date.now();
+  const burnedRefreshToken = session.refreshToken;
   let result;
   try {
     result = await postForm(GROK_TOKEN_URL, {
       grant_type: "refresh_token",
       client_id: GROK_CLIENT_ID,
-      refresh_token: session.refreshToken,
-    });
+      refresh_token: burnedRefreshToken,
+    }, fetcher);
   } catch (error) {
     throw refreshError(`Grok token refresh failed: ${error && error.message ? error.message : error}`, "transient");
   }
@@ -126,7 +155,7 @@ async function refreshGrokAccess(record, session) {
     const kind = result.status === 400 || result.status === 401 ? "auth" : "transient";
     throw refreshError(`OAuth refresh HTTP ${result.status}`, kind);
   }
-  const expiresAtMs = Date.now() + expiresIn * 1000;
+  const expiresAtMs = now + expiresIn * 1000;
   const refreshedToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
   const nextRefreshToken = refreshedToken !== "" ? refreshedToken : session.refreshToken;
   const entry = {
@@ -145,15 +174,18 @@ async function refreshGrokAccess(record, session) {
   };
   cachedGrok = nextSession;
   try {
-    await writeGrokAuthRecord(record, entry);
-  } catch {
-    // 回写失败不阻断本次读数；进程内 cachedGrok 保留最新凭据。
+    await writeGrokAuthRecord(record, entry, [burnedRefreshToken, nextSession.originRefreshToken]);
+  } catch (error) {
+    // 回写失败不阻断本次读数；进程内 cachedGrok 保留最新凭据，但清晰记录脱敏告警。
+    try {
+      console.warn(`[dsh-acp-client] failed to persist refreshed Grok credentials: ${safeMessage(error)}`);
+    } catch {}
   }
   return nextSession;
 }
 
-async function fetchGrokBilling(token) {
-  const response = await overseasFetch(GROK_BILLING_URL, {
+async function fetchGrokBilling(token, fetcher = overseasFetch) {
+  const response = await fetcher(GROK_BILLING_URL, {
     headers: {
       Authorization: `Bearer ${token}`,
       "x-xai-token-auth": "xai-grok-cli",
@@ -202,8 +234,11 @@ export function parseGrokBilling(body) {
   return { status: "ok", windows: [windowEntry(kind, remainingPercent, parseMs(end))] };
 }
 
-export async function loadGrok() {
-  const record = await readGrokAuthEntry();
+export async function loadGrok(options = {}) {
+  const fetcher = options.fetcher ?? overseasFetch;
+  const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
+  const path = join(grokHome(options.env ?? process.env, options.home ?? homedir()), "auth.json");
+  const record = await readGrokAuthEntry(path);
   if (record === undefined) {
     cachedGrok = undefined;
     return { status: "signed-out" };
@@ -217,25 +252,25 @@ export async function loadGrok() {
   }
   let refreshed = false;
   let lastRefreshError;
-  if (session.refreshToken !== "" && session.expiresAtMs > 0 && session.expiresAtMs - Date.now() <= REFRESH_SKEW_MS) {
+  if (session.refreshToken !== "" && session.expiresAtMs > 0 && session.expiresAtMs - nowFn() <= REFRESH_SKEW_MS) {
     refreshed = true;
     try {
-      session = await refreshGrokAccess(record, session);
+      session = await refreshGrokAccess(record, session, { fetcher, now: nowFn });
     } catch (error) {
       lastRefreshError = error;
-      if (Date.now() >= session.expiresAtMs) {
+      if (nowFn() >= session.expiresAtMs) {
         if (error && error.kind === "transient") return { status: "error", message: error.message };
         cachedGrok = undefined;
         return { status: "signed-out" };
       }
     }
   }
-  let result = await fetchGrokBilling(session.key);
+  let result = await fetchGrokBilling(session.key, fetcher);
   if (!result.ok && (result.status === 401 || result.status === 403) && session.refreshToken !== "" && !refreshed) {
     refreshed = true;
     try {
-      session = await refreshGrokAccess(record, session);
-      result = await fetchGrokBilling(session.key);
+      session = await refreshGrokAccess(record, session, { fetcher, now: nowFn });
+      result = await fetchGrokBilling(session.key, fetcher);
     } catch (error) {
       if (error && error.kind === "transient") return { status: "error", message: error.message };
       cachedGrok = undefined;

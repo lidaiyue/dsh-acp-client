@@ -223,66 +223,109 @@ export function findAppExecutable(
   return undefined;
 }
 
+const AT_REST_ENV_ALLOW = [
+  /^PATH$/i,
+  /^HOME$/i,
+  /^USER$/i,
+  /^LOGNAME$/i,
+  /^TMPDIR$/i,
+  /^TEMP$/i,
+  /^TMP$/i,
+  /^LANG$/i,
+  /^LC_[A-Z0-9_]+$/i,
+  /^TZ$/i,
+  /^XDG_[A-Z_]+$/i,
+  /^SystemRoot$/i,
+  /^SystemDrive$/i,
+  /^COMSPEC$/i,
+  /^PATHEXT$/i,
+  /^USERPROFILE$/i,
+  /^APPDATA$/i,
+  /^LOCALAPPDATA$/i,
+  /^PROGRAMDATA$/i,
+  /^PROGRAMFILES(?:\(X86\))?$/i,
+  /^HOMEDRIVE$/i,
+  /^HOMEPATH$/i,
+];
+
+export function atRestKeyEnv(source = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(source || {})) {
+    if (value === undefined) continue;
+    if (AT_REST_ENV_ALLOW.some((re) => re.test(key))) env[key] = value;
+  }
+  env.ELECTRON_RUN_AS_NODE = "1";
+  return env;
+}
+
 /** 成功缓存到进程结束；失败记一分钟，避免机器上没有 App 时每次刷新都起子进程。 */
 let cachedKey;
 let keyFailedAt = 0;
+let keyInflight;
 async function atRestKey() {
   if (cachedKey !== undefined) return cachedKey;
   if (keyFailedAt !== 0 && Date.now() - keyFailedAt < 60_000) return undefined;
+  if (keyInflight !== undefined) return keyInflight;
   const executable = findAppExecutable();
   if (executable === undefined) {
     keyFailedAt = Date.now();
     return undefined;
   }
-  let key;
-  try {
-    const payload = await new Promise((resolve, reject) => {
-      const source = "try{process.stdout.write(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet())}"
-        + "catch(e){process.exitCode=3;process.stderr.write(String(e&&e.message||e))}";
-      let settled = false;
-      let timer;
-      let child;
-      const finish = (fn, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        fn(value);
-      };
-      try {
-        child = execFile(executable, ["-e", source], {
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-          timeout: 0,
-          windowsHide: true,
-          maxBuffer: 1024 * 1024,
-        }, (error, stdout, stderr) => {
-          if (error !== null) {
-            finish(reject, new Error(`WorkBuddy app did not provide its at-rest key (${stderr.trim() || error.message})`));
-            return;
-          }
-          finish(resolve, stdout.trim());
-        });
-      } catch (error) {
-        finish(reject, error);
-        return;
-      }
-      timer = setTimeout(() => {
-        if (settled) return;
-        const error = new Error("WorkBuddy app timed out providing its at-rest key");
-        error.code = "ETIMEDOUT";
-        error.killed = true;
-        try { child.kill("SIGKILL"); } catch {}
-        finish(reject, error);
-      }, 10_000);
-      timer.unref?.();
-    });
-    key = deriveKey(payload);
-  } catch (error) {
-    keyFailedAt = Date.now();
-    throw error;
-  }
-  keyFailedAt = 0;
-  cachedKey = key;
-  return cachedKey;
+  const work = (async () => {
+    let key;
+    try {
+      const payload = await new Promise((resolve, reject) => {
+        const source = "try{process.stdout.write(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet())}"
+          + "catch(e){process.exitCode=3;process.stderr.write(String(e&&e.message||e))}";
+        let settled = false;
+        let timer;
+        let child;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn(value);
+        };
+        try {
+          child = execFile(executable, ["-e", source], {
+            env: atRestKeyEnv(process.env),
+            timeout: 0,
+            windowsHide: true,
+            maxBuffer: 1024 * 1024,
+          }, (error, stdout, stderr) => {
+            if (error !== null) {
+              finish(reject, new Error(`WorkBuddy app did not provide its at-rest key (${stderr.trim() || error.message})`));
+              return;
+            }
+            finish(resolve, stdout.trim());
+          });
+        } catch (error) {
+          finish(reject, error);
+          return;
+        }
+        timer = setTimeout(() => {
+          if (settled) return;
+          const error = new Error("WorkBuddy app timed out providing its at-rest key");
+          error.code = "ETIMEDOUT";
+          error.killed = true;
+          try { child.kill("SIGKILL"); } catch {}
+          finish(reject, error);
+        }, 10_000);
+        timer.unref?.();
+      });
+      key = deriveKey(payload);
+    } catch (error) {
+      keyFailedAt = Date.now();
+      throw error;
+    }
+    keyFailedAt = 0;
+    cachedKey = key;
+    return cachedKey;
+  })().finally(() => {
+    if (keyInflight === work) keyInflight = undefined;
+  });
+  keyInflight = work;
+  return work;
 }
 
 /** 解析一份 auth 文档；加密字段需要字段密钥。 */
@@ -410,7 +453,13 @@ async function refreshCredential(credential) {
   const accessToken = typeof body.data?.accessToken === "string" ? body.data.accessToken.trim() : "";
   const expiresIn = body.data?.expiresIn;
   if (!response.ok || body.code !== 0 || accessToken === "" || typeof expiresIn !== "number" || !Number.isFinite(expiresIn) || expiresIn <= 0) {
-    throw new Error(`WorkBuddy token refresh failed (HTTP ${response.status}, code ${body.code ?? "?"})`);
+    const err = new Error(`WorkBuddy token refresh failed (HTTP ${response.status}, code ${body.code ?? "?"})`);
+    err.status = response.status;
+    if (body && body.code !== undefined) err.bodyCode = body.code;
+    err.kind = response.status === 400 || response.status === 401 || response.status === 403 ? "auth" : "transient";
+    const retryAfterMs = parseRetryAfterMs(response.headers);
+    if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
+    throw err;
   }
   const refreshedToken = typeof body.data?.refreshToken === "string" ? body.data.refreshToken.trim() : "";
   const next = {
@@ -675,7 +724,13 @@ export async function loadCodebuddy() {
     }
     try {
       credential = await refreshCredential(credential);
-    } catch {
+    } catch (refreshError) {
+      const status = refreshError && typeof refreshError.status === "number" ? refreshError.status : undefined;
+      const isAuthFailure = (refreshError && refreshError.kind === "auth")
+        || status === 400 || status === 401 || status === 403;
+      if (!isAuthFailure) {
+        throw refreshError;
+      }
       refreshedCredential = undefined;
       return { status: "signed-out" };
     }

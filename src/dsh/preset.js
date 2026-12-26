@@ -224,11 +224,11 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
       // model/selection land together without flashing "请选择模型".
       applySelection();
       // Entering the preset is the moment its picker needs a current catalog.
-      // Force one read instead of relying on a timer; keep watching until it
-      // settles so a fresh catalog can replace any stale cached selection.
+      // Use cached/scheduled refresh so warm/prewarmed hosts supply models
+      // instead of spawning a cold disposable CLI probe on every select/open.
       if (catalog && typeof catalog.refresh === "function") {
         try {
-          Promise.resolve(catalog.refresh({ force: true }))
+          Promise.resolve(catalog.refresh({ force: false }))
             .catch(() => {})
             .finally(() => {
               refreshSettled = true;
@@ -250,10 +250,10 @@ export function bindPresetModelWatch(agent, presetId, { catalogs, watches, ordin
         if (cancelled || !sel || !trimmed(sel.provider) || !trimmed(sel.model) || isAcpProvider(sel.provider, config)) return;
         cancelRun = deferSelect(() => {
           cancelRun = undefined;
-          if (cancelled) return;
+          if (cancelled || agent.disposed) return;
           const latest = typeof agent.model.current === "function" ? agent.model.current() : undefined;
           if (latest && trimmed(latest.provider) !== "" && !isAcpProvider(latest.provider, config)) return;
-          agent.model.select(sel);
+          try { agent.model.select(sel); } catch {}
         });
       }).catch(() => {});
     }

@@ -146,7 +146,7 @@ function acquireRuntime(ctx, config) {
   });
   const updater = new AcpUpdater({ config, director });
   const boundAgents = new WeakSet();
-  const onExit = () => { try { director.dispose(); } catch {} };
+  const onExit = () => { try { director.dispose({ immediate: true }); } catch {} };
   try { process.once("exit", onExit); } catch {}
   runtime = {
     builtinKey: BUILTIN_RUNTIME_KEY,
@@ -212,11 +212,16 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
   if (!agentCtx || typeof agentCtx !== "object") return undefined;
   boundAgents.add(agent);
   const disposers = [];
+  let installDisposers = [];
   let disposed = false;
   const track = (d) => { if (typeof d === "function") disposers.push(d); };
 
   const install = (tools, scopedCtx) => {
     if (disposed || !tools || typeof tools !== "object") return;
+    for (const stop of installDisposers.splice(0)) {
+      try { stop(); } catch {}
+    }
+    const trackInstall = (d) => { if (typeof d === "function") installDisposers.push(d); };
     if (typeof tools.setExecutor === "function") {
       const executor = createAcpToolExecutor({
         agent,
@@ -252,7 +257,7 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
         : (typeof agentCtx.on === "function" ? agentCtx : undefined);
       if (eventCtx) {
         try {
-          track(eventCtx.on("tools/execute", async (exec, next) => {
+          trackInstall(eventCtx.on("tools/execute", async (exec, next) => {
             const res = await next();
             if (exec && exec.token !== undefined && failedOutcomes.has(exec.token)) {
               const exact = failedOutcomes.get(exec.token);
@@ -266,7 +271,7 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
           // Run outermost (`prepend: true`) so spurious additionalContexts
           // (e.g. repeat-tool-reminder) added by inner post-execute listeners
           // are stripped on ACP turns and never trigger a phantom extra step.
-          track(eventCtx.on("tools/post-execute", async (exec, _result, next) => {
+          trackInstall(eventCtx.on("tools/post-execute", async (exec, _result, next) => {
             const decision = await next();
             if (!registry.isAcpActive(exec && exec.agent)) return decision;
             if (decision && decision.kind === "accept" && Array.isArray(decision.additionalContexts) && decision.additionalContexts.length > 0) {
@@ -277,12 +282,12 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
           }, { prepend: true }));
         } catch {}
         try {
-          track(eventCtx.on("agent/turn-stopping", async () => {
+          trackInstall(eventCtx.on("agent/turn-stopping", async () => {
             await cleanupAcpTurn(agent, turnRegistry, { force: false });
           }));
         } catch {}
         try {
-          track(eventCtx.on("session/event", (session, event) => {
+          trackInstall(eventCtx.on("session/event", (session, event) => {
             if (session !== agent.session || !event) return;
             if (event.type === "turn/end") {
               void cleanupAcpTurn(agent, turnRegistry, { force: true }).catch(() => {});
@@ -315,6 +320,9 @@ function bindAcpToolExecutor(agent, preset, { boundAgents, turnRegistry, rootCtx
   return () => {
     if (disposed) return;
     disposed = true;
+    for (const stop of installDisposers.splice(0)) {
+      try { stop(); } catch {}
+    }
     for (const stop of disposers.splice(0)) {
       try { stop(); } catch {}
     }
@@ -471,42 +479,42 @@ export function apply(ctx, config = {}) {
         webCtx.webServer.register({
           kind: "exact",
           path: AGENTS_PATH,
-          handler: createAgentsRoute(ctx, config)
+          handler: createAgentsRoute(webCtx, config)
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: COMMANDS_PATH,
-          handler: createCommandsRoute(ctx, { director, commandStore, config, getAgents: () => agentsServiceRef })
+          handler: createCommandsRoute(webCtx, { director, commandStore, config, getAgents: () => agentsServiceRef })
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: PREWARM_PATH,
-          handler: createPrewarmRoute(ctx, { director, config, getAgents: () => agentsServiceRef })
+          handler: createPrewarmRoute(webCtx, { director, config, getAgents: () => agentsServiceRef })
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: MODELS_REFRESH_PATH,
-          handler: createModelsRefreshRoute(ctx, { director, catalogs, config })
+          handler: createModelsRefreshRoute(webCtx, { director, catalogs, config })
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: LIVE_STATS_PATH,
-          handler: createLiveStatsRoute(ctx, turnRegistry)
+          handler: createLiveStatsRoute(webCtx, turnRegistry)
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: UPDATES_PATH,
-          handler: createUpdatesRoute(ctx, updater)
+          handler: createUpdatesRoute(webCtx, updater)
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: UPDATES_CHECK_PATH,
-          handler: createUpdatesCheckRoute(ctx, updater)
+          handler: createUpdatesCheckRoute(webCtx, updater)
         }),
         webCtx.webServer.register({
           kind: "exact",
           path: UPDATES_APPLY_PATH,
-          handler: createUpdatesApplyRoute(ctx, updater)
+          handler: createUpdatesApplyRoute(webCtx, updater)
         })
       ];
       return () => {
@@ -645,6 +653,12 @@ export function apply(ctx, config = {}) {
         if (!agent) continue;
         const preset = presetOf(agent, initialPresets);
         if (isAcpPreset(preset, config)) bindAgentHooks(agent, preset);
+        else if (agent.id === undefined || !modelSelectStops.has(agent.id)) {
+          const stopModel = guardAgentModelSelect(agent, () => presetOf(agent, serviceOf(child, "agentPresets")), config);
+          if (typeof stopModel === "function" && agent.id !== undefined) {
+            modelSelectStops.set(agent.id, stopModel);
+          }
+        }
       }
 
       const onCreated = child.on("agent/created", (payload) => {

@@ -4,10 +4,15 @@
 
 import { randomBytes } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { isAbs, isObject, trimmed } from "../util.js";
 
-export const CLIENT_INFO = Object.freeze({ name: "dsh-acp-client", version: "0.5.0" });
+const require = createRequire(import.meta.url);
+const PKG_VERSION = (() => {
+  try { return String(require("../../package.json").version || "0.0.0"); } catch { return "0.0.0"; }
+})();
+const CLIENT_INFO = Object.freeze({ name: "dsh-acp-client", version: PKG_VERSION });
 export const DEFAULT_COMMAND = "codebuddy";
 export const DEFAULT_ARGS = Object.freeze(["--acp"]);
 export const DEFAULT_PERMISSION_TIMEOUT_MS = 0;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,6 +24,7 @@ import { settleUsage } from "../src/dsh/usage.js";
 import { startMirroredSubagent } from "../src/dsh/subagent-mirror.js";
 import { safeMessage, parseInstant } from "../src/quota/shared.js";
 import { loadClaude } from "../src/quota/providers/claude.js";
+import { loadGrok } from "../src/quota/providers/grok.js";
 
 function makeRes() {
   return {
@@ -569,6 +570,232 @@ test("P1: corrupt sessions.json is quarantined once instead of flooding .corrupt
     assert.equal(store.get("k3"), undefined);
     const quarantined = readdirSync(dir).filter((f) => f.includes(".corrupt-"));
     assert.equal(quarantined.length, 1, "corrupt sessions.json must be quarantined only once");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P0: rotating OAuth refresh persists across mtime bump and preserves newer disk refresh token (Claude & Grok)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oauth-rot-"));
+  try {
+    // 1. Claude: mtime bump with unrelated field while refresh is in-flight MUST still persist rotated refresh token
+    const claudeDir = join(dir, "claude-home", ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    const claudePath = join(claudeDir, ".credentials.json");
+    writeFileSync(claudePath, JSON.stringify({
+      claudeAiOauth: { accessToken: "old-a", refreshToken: "burned-r1", expiresAt: 1000 }
+    }), "utf8");
+    const c1 = await loadClaude(undefined, {
+      home: join(dir, "claude-home"),
+      env: {},
+      platform: "linux",
+      fetcher: async (url) => {
+        if (String(url).includes("/oauth/token")) {
+          // Simulate unrelated touch bumping mtime while disk still has burned-r1
+          writeFileSync(claudePath, JSON.stringify({
+            unrelatedMeta: "keep-me",
+            claudeAiOauth: { accessToken: "old-a", refreshToken: "burned-r1", expiresAt: 1000 }
+          }), "utf8");
+          return { ok: true, status: 200, json: async () => ({ access_token: "new-a", refresh_token: "rotated-r2", expires_in: 3600 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 10 } }) };
+      }
+    });
+    assert.equal(c1.status, "ok");
+    const savedClaude1 = JSON.parse(readFileSync(claudePath, "utf8"));
+    assert.equal(savedClaude1.unrelatedMeta, "keep-me");
+    assert.equal(savedClaude1.claudeAiOauth.refreshToken, "rotated-r2");
+
+    // 2. Claude: concurrent CLI rotation writes a DIFFERENT refreshToken on disk -> must NOT overwrite it
+    writeFileSync(claudePath, JSON.stringify({
+      claudeAiOauth: { accessToken: "old-b", refreshToken: "burned-r3", expiresAt: 1000 }
+    }), "utf8");
+    const c2 = await loadClaude(undefined, {
+      home: join(dir, "claude-home"),
+      env: {},
+      platform: "linux",
+      fetcher: async (url) => {
+        if (String(url).includes("/oauth/token")) {
+          writeFileSync(claudePath, JSON.stringify({
+            claudeAiOauth: { accessToken: "cli-a", refreshToken: "cli-newer-r4", expiresAt: Date.now() + 7200_000 }
+          }), "utf8");
+          return { ok: true, status: 200, json: async () => ({ access_token: "our-a", refresh_token: "our-r4", expires_in: 3600 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ five_hour: { utilization: 15 } }) };
+      }
+    });
+    assert.equal(c2.status, "ok");
+    const savedClaude2 = JSON.parse(readFileSync(claudePath, "utf8"));
+    assert.equal(savedClaude2.claudeAiOauth.refreshToken, "cli-newer-r4");
+
+    // 3. Grok: mtime bump with unrelated field still persists rotated refresh_token
+    const grokDir = join(dir, "grok-home", ".grok");
+    mkdirSync(grokDir, { recursive: true });
+    const grokPath = join(grokDir, "auth.json");
+    writeFileSync(grokPath, JSON.stringify({
+      "https://auth.x.ai": { key: "old-gk", refresh_token: "g-burned-1", expires_at: "2020-01-01T00:00:00.000Z" }
+    }), "utf8");
+    const g1 = await loadGrok({
+      home: join(dir, "grok-home"),
+      env: {},
+      fetcher: async (url) => {
+        if (String(url).includes("/oauth2/token")) {
+          writeFileSync(grokPath, JSON.stringify({
+            otherProvider: { kept: true },
+            "https://auth.x.ai": { key: "old-gk", refresh_token: "g-burned-1", expires_at: "2020-01-01T00:00:00.000Z" }
+          }), "utf8");
+          return { ok: true, status: 200, json: async () => ({ access_token: "new-gk", refresh_token: "g-rotated-2", expires_in: 3600 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ config: { creditUsagePercent: 20, currentPeriod: { type: "weekly" } } }) };
+      }
+    });
+    assert.equal(g1.status, "ok");
+    const savedGrok1 = JSON.parse(readFileSync(grokPath, "utf8"));
+    assert.deepEqual(savedGrok1.otherProvider, { kept: true });
+    assert.equal(savedGrok1["https://auth.x.ai"].refresh_token, "g-rotated-2");
+
+    // 4. Grok: concurrent CLI rotation writes a different refresh_token -> must NOT overwrite
+    writeFileSync(grokPath, JSON.stringify({
+      "https://auth.x.ai": { key: "old-gk2", refresh_token: "g-burned-3", expires_at: "2020-01-01T00:00:00.000Z" }
+    }), "utf8");
+    const g2 = await loadGrok({
+      home: join(dir, "grok-home"),
+      env: {},
+      fetcher: async (url) => {
+        if (String(url).includes("/oauth2/token")) {
+          writeFileSync(grokPath, JSON.stringify({
+            "https://auth.x.ai": { key: "cli-gk", refresh_token: "g-cli-newer-4", expires_at: "2099-01-01T00:00:00.000Z" }
+          }), "utf8");
+          return { ok: true, status: 200, json: async () => ({ access_token: "our-gk", refresh_token: "g-our-4", expires_in: 3600 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ config: { creditUsagePercent: 30, currentPeriod: { type: "weekly" } } }) };
+      }
+    });
+    assert.equal(g2.status, "ok");
+    const savedGrok2 = JSON.parse(readFileSync(grokPath, "utf8"));
+    assert.equal(savedGrok2["https://auth.x.ai"].refresh_token, "g-cli-newer-4");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1: setModel and setThoughtLevel time out instead of hanging forever", async () => {
+  const rt = new AcpSessionRuntime({ command: "node", args: [], configTimeoutMs: 40 });
+  rt.exited = false;
+  rt.sessionId = "s-timeout";
+  rt.generation = 1;
+  rt.writer = {
+    writableLength: 0,
+    destroyed: false,
+    writableEnded: false,
+    write(_line, cb) { if (typeof cb === "function") cb(null); return true; }
+  };
+  await assert.rejects(() => rt.setModel("claude-sonnet-4"), /timed out/i);
+  await assert.rejects(() => rt.setThoughtLevel("high"), /timed out/i);
+  rt.dispose();
+});
+
+test("P1: #ensureSession serializes cross-workspace starts and checks resume/persist compatibility", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "acp-ser-a-"));
+  const dirB = mkdtempSync(join(tmpdir(), "acp-ser-b-"));
+  try {
+    const script = join(dirA, "agent.mjs");
+    writeFileSync(script, `
+      import readline from "node:readline";
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          setTimeout(() => {
+            send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "ser" }, capabilities: { session: {} } } });
+          }, 60);
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sid-" + process.cwd() } });
+        }
+      });
+    `, "utf8");
+
+    const saved = new Map();
+    const sessionStore = {
+      get: (sid, aid) => saved.get(`${sid}::${aid}`),
+      save: (sid, aid, val) => saved.set(`${sid}::${aid}`, val),
+      markFresh() {}
+    };
+    const rt = new AcpSessionRuntime(
+      { command: process.execPath, args: [script] },
+      { sessionStore, dshSessionId: "d1", agentId: "claude" }
+    );
+    try {
+      // Concurrent starts across different workspaces must serialize and finish on dirB
+      const pA = rt.openSession(dirA, { resume: false, persist: false }).catch((err) => ({ err }));
+      await new Promise((r) => setTimeout(r, 15));
+      const pB = rt.openSession(dirB, { resume: false, persist: false });
+      const [resA, resB] = await Promise.all([pA, pB]);
+      assert.ok(resA && resA.err, "superseded dirA start must reject cleanly");
+      assert.ok(resB && resB.sessionId);
+      assert.equal(rt.cwd, dirB);
+
+      // Incompatible persist flag must not silently skip persisting
+      const rt2 = new AcpSessionRuntime(
+        { command: process.execPath, args: [script] },
+        { sessionStore, dshSessionId: "d2", agentId: "claude" }
+      );
+      try {
+        const noPersist = rt2.openSession(dirA, { resume: true, persist: false });
+        const withPersist = rt2.openSession(dirA, { resume: true, persist: true });
+        await Promise.all([noPersist, withPersist]);
+        assert.ok(saved.get("d2::claude"), "persist:true caller must persist even if coalescing after persist:false");
+      } finally {
+        rt2.dispose();
+      }
+    } finally {
+      rt.dispose();
+    }
+  } finally {
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("P1: dispose({ immediate: true }) SIGKILLs a child that ignores SIGTERM immediately", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acp-kill-"));
+  try {
+    const script = join(dir, "stubborn.mjs");
+    writeFileSync(script, `
+      import readline from "node:readline";
+      process.on("SIGTERM", () => {});
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "stubborn" }, capabilities: {} } });
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-stubborn" } });
+        }
+      });
+      setInterval(() => {}, 1000);
+    `, "utf8");
+    const rt = new AcpSessionRuntime({ command: process.execPath, args: [script] });
+    await rt.openSession(dir);
+    const child = rt.child;
+    assert.ok(child && child.pid > 0);
+    const t0 = Date.now();
+    rt.dispose({ immediate: true });
+    // Attach exit listener after dispose (dispose removes internal exit listeners).
+    const sig = child.signalCode || await new Promise((resolve, reject) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve(child.signalCode);
+        return;
+      }
+      const timer = setTimeout(() => reject(new Error("child did not exit promptly")), 700);
+      child.once("exit", (_code, signal) => { clearTimeout(timer); resolve(signal); });
+    });
+    assert.equal(sig, "SIGKILL");
+    assert.ok(Date.now() - t0 < 500, "immediate dispose must SIGKILL without waiting 1000ms SIGTERM grace");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

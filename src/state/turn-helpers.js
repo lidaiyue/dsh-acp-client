@@ -26,7 +26,6 @@ export const SIBLING_TOOL_COALESCE_MS = 15;
 export const WEAK_SUBAGENT_GUARD_MS = 150;
 export const STREAMING_ARGS_GUARD_MS = 2_500;
 export const PREFILL_TTFT_ESTIMATE_MS = 1_500;
-export const MIN_DECODE_SHARE = 0.05;
 export const MAX_TERMINAL_OUTPUTS = 64;
 export const CODEBUDDY_STEP1_USAGE_GRACE_MS = 300;
 const FULL_ACCESS_PRESET = "danger-full-access";
@@ -85,9 +84,10 @@ function isFullAccessSession(ctx, agent) {
   return false;
 }
 
-function allowDecision(options, fallback = "allow-once") {
-  const id = pickAllowOptionId(options);
-  return id === undefined ? fallback : (decisionNameForKind(kindOfOptionId(options, id)) || fallback);
+function allowDecision(options, fallback = "allow-once", { allowAlways = true } = {}) {
+  const id = pickAllowOptionId(options, { allowAlways });
+  if (id === undefined) return allowAlways ? fallback : undefined;
+  return decisionNameForKind(kindOfOptionId(options, id)) || fallback;
 }
 
 function rejectDecision(options, fallback = "reject") {
@@ -172,7 +172,9 @@ export async function decisionFromApproval(ctx, agent, event, signal, toolName, 
   };
   try {
     const outcome = await approval.request(req);
-    if (outcome === "allowed-once") return allowDecision(options, "allow-once");
+    if (outcome === "allowed-once") {
+      return allowDecision(options, "allow-once", { allowAlways: false }) ?? rejectDecision(options, "reject");
+    }
     if (outcome === "cancelled") return "cancelled";
     return rejectDecision(options, "reject");
   } catch (err) {

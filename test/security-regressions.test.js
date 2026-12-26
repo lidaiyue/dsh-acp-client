@@ -10,6 +10,9 @@ import { answerForm, optionForDecision } from "../src/protocol/permission.js";
 import { AcpSessionRuntime } from "../src/protocol/runtime.js";
 import { createSessionStore } from "../src/protocol/session-store.js";
 import { safeMessage } from "../src/quota/shared.js";
+import { redact } from "../src/util.js";
+import { atRestKeyEnv } from "../src/quota/providers/codebuddy.js";
+import { agySubprocessEnv, loadFromCli } from "../src/quota/providers/agy.js";
 import { proxiedFetch } from "../src/quota/proxy.js";
 import { AcpLlmAdapter } from "../src/dsh/adapter.js";
 import { AcpUpdater, readNpmRegistry } from "../src/dsh/updater.js";
@@ -55,8 +58,10 @@ test("checkTrust fails closed on untrusted null admission and thrown admit, fall
   assert.equal(checkTrust(loopbackReq, r2, { get: () => ({ admit: () => { throw new Error("boom"); } }) }), false);
   assert.equal(r2.statusCode, 403);
 
-  // uninjected ctx.get("connection") throwing falls back to loopbackRequest
-  assert.equal(checkTrust(loopbackReq, makeRes(), { get: () => { throw new Error("not injected"); } }), true);
+  // throwing ctx.get("connection") fails closed even on loopback
+  const r3Loopback = makeRes();
+  assert.equal(checkTrust(loopbackReq, r3Loopback, { get: () => { throw new Error("not injected"); } }), false);
+  assert.equal(r3Loopback.statusCode, 403);
   const r3 = makeRes();
   assert.equal(checkTrust(untrustedReq, r3, { get: () => { throw new Error("not injected"); } }), false);
   assert.equal(r3.statusCode, 403);
@@ -342,4 +347,80 @@ test("background-jobs rejects symlinked output_file pointing outside allowed roo
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("subprocess env allowlists strip unrelated host secrets for codebuddy and agy", async () => {
+  const hostEnv = {
+    PATH: "/usr/bin",
+    HOME: "/home/alice",
+    USER: "alice",
+    TMPDIR: "/tmp",
+    LANG: "en_US.UTF-8",
+    LC_ALL: "en_US.UTF-8",
+    LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+    AGY_BIN: "/opt/agy",
+    ANTIGRAVITY_ACCESS_TOKEN: "agy-tok",
+    GOOGLE_CLOUD_PROJECT: "proj-1",
+    GEMINI_API_KEY: "gem-key",
+    HTTPS_PROXY: "http://127.0.0.1:7890",
+    no_proxy: "localhost",
+    OPENAI_API_KEY: "sk-secret-openai",
+    ANTHROPIC_API_KEY: "sk-ant-secret",
+    AWS_SECRET_ACCESS_KEY: "aws-secret",
+    GITHUB_TOKEN: "ghp_secret123456",
+  };
+
+  const cbEnv = atRestKeyEnv(hostEnv);
+  assert.equal(cbEnv.ELECTRON_RUN_AS_NODE, "1");
+  assert.equal(cbEnv.PATH, "/usr/bin");
+  assert.equal(cbEnv.HOME, "/home/alice");
+  assert.equal(cbEnv.LOCALAPPDATA, "C:\\Users\\alice\\AppData\\Local");
+  assert.equal(cbEnv.OPENAI_API_KEY, undefined);
+  assert.equal(cbEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(cbEnv.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(cbEnv.GITHUB_TOKEN, undefined);
+  assert.equal(cbEnv.GEMINI_API_KEY, undefined);
+
+  const agyEnv = agySubprocessEnv(hostEnv);
+  assert.equal(agyEnv.PATH, "/usr/bin");
+  assert.equal(agyEnv.AGY_BIN, "/opt/agy");
+  assert.equal(agyEnv.ANTIGRAVITY_ACCESS_TOKEN, "agy-tok");
+  assert.equal(agyEnv.GOOGLE_CLOUD_PROJECT, "proj-1");
+  assert.equal(agyEnv.GEMINI_API_KEY, "gem-key");
+  assert.equal(agyEnv.HTTPS_PROXY, "http://127.0.0.1:7890");
+  assert.equal(agyEnv.no_proxy, "localhost");
+  assert.equal(agyEnv.OPENAI_API_KEY, undefined);
+  assert.equal(agyEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(agyEnv.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(agyEnv.GITHUB_TOKEN, undefined);
+
+  const prevLeak = process.env.DSH_TEST_UNRELATED_SECRET;
+  process.env.DSH_TEST_UNRELATED_SECRET = "must-not-leak";
+  try {
+    let seenEnv;
+    await loadFromCli(async (_cmd, _args, opts) => {
+      seenEnv = opts.env;
+      return JSON.stringify({
+        status: "SUCCESS",
+        command: { data: { groups: [{ name: "Gemini", buckets: [{ window: "5h", remaining_fraction: 0.9 }] }] } }
+      });
+    }, ["agy"]);
+    assert.ok(seenEnv && typeof seenEnv === "object");
+    assert.equal(seenEnv.DSH_TEST_UNRELATED_SECRET, undefined);
+  } finally {
+    if (prevLeak === undefined) delete process.env.DSH_TEST_UNRELATED_SECRET;
+    else process.env.DSH_TEST_UNRELATED_SECRET = prevLeak;
+  }
+});
+
+test("util.redact() redacts URL userinfo, OAuth query/pair secrets, Google refresh tokens, github_pat_, and GLM keys", () => {
+  const urlSecret = redact("proxy https://alice:topsecret@proxy.local:7890/api?refresh_token=r123&client_secret=cs456&access_token=at789&id_token=id000");
+  assert.doesNotMatch(urlSecret, /alice|topsecret|r123|cs456|at789|id000/);
+  assert.match(urlSecret, /https:\/\/\[redacted\]@proxy\.local:7890/);
+
+  const tokens = redact("g=1//0gABCDEF_xyz-12345 pat=github_pat_11ABCDEF_secret999 glm=0123456789abcdef0123456789abcdef.AbCdEfGhIjKlMnOp");
+  assert.doesNotMatch(tokens, /0gABCDEF|github_pat_11ABCDEF|0123456789abcdef|AbCdEfGhIjKlMnOp/);
+
+  const pairs = redact('{"refresh_token":"rt_abc","client_secret":"cs_xyz","id_token":"idt_999"}');
+  assert.doesNotMatch(pairs, /rt_abc|cs_xyz|idt_999/);
 });

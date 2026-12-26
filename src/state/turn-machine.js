@@ -14,8 +14,7 @@
 import { redact, serviceOf, trimmed } from "../util.js";
 import {
   answerFromQuestions,
-  isCancelledError,
-  questionKey
+  isCancelledError
 } from "../protocol/permission.js";
 import { WorkspaceError } from "../protocol/runtime-helpers.js";
 import { explainUnknownModelError, isUnknownModelError } from "../dsh/models.js";
@@ -86,7 +85,7 @@ export {
 };
 
 export class TurnMachine {
-  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow, modelCatalog }) {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow, modelCatalog, autoStart = true }) {
     this.host = host;
     this.sessionId = sessionId;
     this.agent = agent;
@@ -168,7 +167,6 @@ export class TurnMachine {
     this.stepUsageSigBySample = new WeakMap();
     this.stepUsagesEmitted = 0;
     this.recentStepUsageSignatures = [];
-    this.unbilledDecodeMs = 0;
     this.activePermissionCount = 0;
     this.permissionWaitStartedAt = 0;
     this.permissionWaitMs = 0;
@@ -213,7 +211,7 @@ export class TurnMachine {
       ? String(agent.id)
       : String(sessionId || "");
     ensureAcpJobController(agent);
-    this.backgroundJobs = attachBackgroundJobs(host, {
+    attachBackgroundJobs(host, {
       jobs: serviceOf(agent && agent.ctx, "jobs") || serviceOf(ctx, "jobs"),
       owner: ownerId,
       logger: (ctx && ctx.logger) || (agent && agent.ctx && agent.ctx.logger),
@@ -228,6 +226,13 @@ export class TurnMachine {
       }
       signal.addEventListener("abort", this._onAbort, { once: true });
     }
+    this._started = false;
+    if (autoStart) this.start();
+  }
+
+  start() {
+    if (this._started || this.finalized) return;
+    this._started = true;
     this.#startPrompt();
   }
 
@@ -527,7 +532,6 @@ export class TurnMachine {
       const tid = trimmed(item.terminalId);
       if (tid === "") continue;
       const cached = this.terminalOutputs.get(`${sid}::${tid}`)
-        || this.terminalOutputs.get(`${this.rootAcpSessionId}::${tid}`)
         || (this.host && typeof this.host.terminalOutputOf === "function" ? this.host.terminalOutputOf(sid, tid) : "");
       if (cached !== "") item.output = cached;
     }
@@ -1507,80 +1511,29 @@ function* emitStepUsage(turn) {
   }
   const usage = rawSamples.length === 1 ? rawSamples[0] : combineUsage(rawSamples);
   if (!usage) return false;
-  // Preserve provider-reported per-step billing instead of scaling outputTokens
-  // down when a debounced usage update arrives after an unbilled step.
-  turn.unbilledDecodeMs = 0;
   turn.stepUsagesEmitted += 1;
   yield { type: "usage", usage };
   return true;
 }
 
-function snapshotStepEnd(turn, state) {
-  if (!state || state.stepEndedAt !== undefined) return;
-  const now = Date.now();
-  state.stepEndedAt = now;
-  state.stepPermissionWaitEnd = turn && typeof turn.totalPermissionWaitMs === "function"
-    ? turn.totalPermissionWaitMs(now)
-    : (typeof state.stepPermissionWaitStart === "number" ? state.stepPermissionWaitStart : 0);
-}
-
-function stepDecodeWindowMs(state) {
-  if (!state || state.firstTokenAt === undefined) return 0;
-  const endAt = state.stepEndedAt !== undefined ? state.stepEndedAt : Date.now();
-  return Math.max(1, endAt - state.firstTokenAt);
-}
-
-function stepWallWindowMs(turn, state) {
-  if (!state || state.stepStartedAt === undefined) return 0;
-  const now = state.stepEndedAt !== undefined ? state.stepEndedAt : Date.now();
-  const promptSentAt = turn && typeof turn.turnPromptSentAt === "number" ? turn.turnPromptSentAt : 0;
-  const startedAt = Math.max(state.stepStartedAt, promptSentAt);
-  const rawWall = Math.max(0, now - startedAt);
-  const permStart = typeof state.stepPermissionWaitStart === "number" ? state.stepPermissionWaitStart : 0;
-  const permNow = state.stepPermissionWaitEnd !== undefined
-    ? state.stepPermissionWaitEnd
-    : (turn && typeof turn.totalPermissionWaitMs === "function" ? turn.totalPermissionWaitMs(now) : permStart);
-  const permWait = Math.max(0, permNow - permStart);
-  return Math.max(0, rawWall - permWait);
-}
-
-function stepEffectiveDecodeMs(turn, state, rawDecodeMs) {
-  const wallMs = stepWallWindowMs(turn, state);
-  if (wallMs <= rawDecodeMs) return rawDecodeMs;
-  const prefill = Math.min(PREFILL_TTFT_ESTIMATE_MS, wallMs * 0.5);
-  return Math.max(rawDecodeMs, Math.round(wallMs - prefill));
-}
-
 function* emitTurnUsage(turn) {
   if (turn.usageEmitted || turn.stepUsagesEmitted > 0) return false;
-  const u = usageWithOccupancy(turn.usage, turn.context);
+  const u = usageWithOccupancy(turn.usage);
   if (!u) return false;
   turn.usageEmitted = true;
   yield { type: "usage", usage: u };
   return true;
 }
 
-function* emitHandoffUsage(turn, state) {
+function* emitHandoffUsage(turn) {
   if (turn.usageEmitted) return;
-  if (yield* emitStepUsage(turn, state)) return;
-  const rawDecodeMs = stepDecodeWindowMs(state);
-  const closing = turn.settled && turn.streamQueue.length === 0;
-  if (closing) {
-    yield* emitTurnUsage(turn, state);
-    return;
-  }
+  if (yield* emitStepUsage(turn)) return;
   // Do not emit synthetic { inputTokens: 0, outputTokens: 0 } placeholders on
   // intermediate steps: last-wins contextPressure would drop the context ring
-  // to 0% mid-turn, and aborted/failed turns would dilute session tok/s with
-  // zero-token decode windows.
-  const effectiveDecodeMs = stepEffectiveDecodeMs(turn, state, rawDecodeMs);
-  if (effectiveDecodeMs > 0) {
-    turn.unbilledDecodeMs += effectiveDecodeMs;
+  // to 0% mid-turn, and aborted/failed turns would dilute session tok/s.
+  if (turn.settled && turn.streamQueue.length === 0) {
+    yield* emitTurnUsage(turn);
   }
-}
-
-function noteFirstToken(state) {
-  if (state.firstTokenAt === undefined) state.firstTokenAt = Date.now();
 }
 
 function* closeBlock(state, which, turn) {
@@ -1592,7 +1545,6 @@ function* closeBlock(state, which, turn) {
     const tail = state.text.normalizer ? state.text.normalizer.flush() : "";
     if (tail !== "") {
       state.text.text += tail;
-      noteFirstToken(state);
       if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(tail);
       yield { type: "text-delta", index: state.text.index, text: tail };
     }
@@ -1612,7 +1564,6 @@ function* emitPlainText(state, text, turn) {
   if (normalized !== "") {
     state.text.text += normalized;
     state.streamedContent = true;
-    noteFirstToken(state);
     if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(normalized);
     yield { type: "text-delta", index: state.text.index, text: normalized };
   }
@@ -1641,7 +1592,7 @@ function* closeOpenTools(state, turn) {
   }
 }
 
-async function* flushHandoffUsage(turn, state, { allowNonEmptyQueue = false, signal } = {}) {
+async function* flushHandoffUsage(turn, { allowNonEmptyQueue = false, signal } = {}) {
   if (
     (!turn.stepUsages || turn.stepUsages.length === 0)
     && (!turn.streamQueue || turn.streamQueue.length === 0)
@@ -1659,7 +1610,7 @@ async function* flushHandoffUsage(turn, state, { allowNonEmptyQueue = false, sig
   // belong to the same provider response; let drainTurnStep continue with them
   // instead of finalizing this step prematurely.
   if (!allowNonEmptyQueue && turn.streamQueue && turn.streamQueue.length > 0) return;
-  yield* emitHandoffUsage(turn, state);
+  yield* emitHandoffUsage(turn);
   if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
 }
 
@@ -1670,11 +1621,6 @@ export async function* drainTurnStep(turn, signal, label) {
     text: undefined,
     thought: undefined,
     openTools: new Map(),
-    stepStartedAt: Date.now(),
-    stepEndedAt: undefined,
-    stepPermissionWaitStart: typeof turn.totalPermissionWaitMs === "function" ? turn.totalPermissionWaitMs() : 0,
-    stepPermissionWaitEnd: undefined,
-    firstTokenAt: undefined,
     streamedContent: false
   };
   let emittedTools = 0;
@@ -1707,7 +1653,7 @@ export async function* drainTurnStep(turn, signal, label) {
           if (turn.streamQueue.length === 0 && turn.usage && !turn.settled) await Promise.resolve();
           if (isStopped()) break;
           if (turn.streamQueue.length > 0) continue;
-          yield* flushHandoffUsage(turn, state, { allowNonEmptyQueue: false, signal });
+          yield* flushHandoffUsage(turn, { allowNonEmptyQueue: false, signal });
           if (isStopped()) break;
           if (turn.streamQueue.length > 0) continue;
           handedOffToTools = true;
@@ -1722,7 +1668,7 @@ export async function* drainTurnStep(turn, signal, label) {
       const next = turn.streamQueue[0];
       if (emittedTools > 0 && state.openTools.size === 0 && next.type !== "tool" && next.type !== "tool_start") {
         yield* closeBlock(state, "all", turn);
-        yield* flushHandoffUsage(turn, state, { allowNonEmptyQueue: true, signal });
+        yield* flushHandoffUsage(turn, { allowNonEmptyQueue: true, signal });
         if (isStopped()) break;
         handedOffToTools = true;
         yield finishToolCalls();
@@ -1732,7 +1678,7 @@ export async function* drainTurnStep(turn, signal, label) {
         const peek = turn.rootTools.get(next.callId);
         if (peek && !peek.emitted && detectOfficialName(peek.entry) === "todo_write") {
           yield* closeBlock(state, "all", turn);
-          yield* flushHandoffUsage(turn, state, { allowNonEmptyQueue: true, signal });
+          yield* flushHandoffUsage(turn, { allowNonEmptyQueue: true, signal });
           if (isStopped()) break;
           handedOffToTools = true;
           yield finishToolCalls();
@@ -1751,7 +1697,6 @@ export async function* drainTurnStep(turn, signal, label) {
         state.thought.text += next.text;
         if (next.text !== "") {
           state.streamedContent = true;
-          noteFirstToken(state);
           if (typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(next.text);
         }
         yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
@@ -1772,7 +1717,6 @@ export async function* drainTurnStep(turn, signal, label) {
         state.openTools.set(next.callId, { index, id: mapped.id, name: mapped.name });
         state.streamedContent = true;
         yield { type: "block-start", index, blockType: "tool-call" };
-        noteFirstToken(state);
         yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: "" };
         continue;
       }
@@ -1805,7 +1749,6 @@ export async function* drainTurnStep(turn, signal, label) {
         } else {
           const index = state.nextIndex++;
           yield { type: "block-start", index, blockType: "tool-call" };
-          noteFirstToken(state);
           if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
           yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
           yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
@@ -1816,13 +1759,12 @@ export async function* drainTurnStep(turn, signal, label) {
     if (turn.steerPreempted && !(signal && signal.aborted)) {
       yield* closeOpenTools(state, turn);
       yield* closeBlock(state, "all", turn);
-      snapshotStepEnd(turn, state);
       if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
       cleanedUp = true;
       await turn.cleanup();
       if (!turn.usageEmitted) {
-        const stepEmitted = yield* emitStepUsage(turn, state);
-        if (!stepEmitted) yield* emitTurnUsage(turn, state);
+        const stepEmitted = yield* emitStepUsage(turn);
+        if (!stepEmitted) yield* emitTurnUsage(turn);
       }
       turn.finalized = true;
       yield finishStop();
@@ -1837,15 +1779,14 @@ export async function* drainTurnStep(turn, signal, label) {
     }
     yield* closeOpenTools(state, turn);
     yield* closeBlock(state, "all", turn);
-    snapshotStepEnd(turn, state);
     if (typeof turn.noteLiveStepEnd === "function") turn.noteLiveStepEnd();
 
     cleanedUp = true;
     await turn.cleanup();
 
     if (!turn.usageEmitted) {
-      const stepEmitted = yield* emitStepUsage(turn, state);
-      if (!stepEmitted) yield* emitTurnUsage(turn, state);
+      const stepEmitted = yield* emitStepUsage(turn);
+      if (!stepEmitted) yield* emitTurnUsage(turn);
     }
     turn.finalized = true;
 

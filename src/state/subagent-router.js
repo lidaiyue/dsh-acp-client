@@ -168,7 +168,7 @@ export class SubagentRouter {
     for (const [k, v] of this.byToolCallId.entries()) {
       if (v === node) this.byToolCallId.delete(k);
     }
-    if (node.name && !/^agent-\d+$/.test(node.name)) {
+    if (node.name) {
       this.usedNames.delete(node.name);
     }
     if (node.tools) {

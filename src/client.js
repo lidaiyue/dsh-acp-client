@@ -77,7 +77,7 @@ window.__ModuleLoader__.load({
       qianwen: "qianwen"
     };
 
-    const QUOTA_AGENT_IDS = ["codebuddy", "claude", "codex", "grok", "agy", "kimi", "glm", "minimax", "qianwen"];
+    const QUOTA_AGENT_IDS = Object.keys(DEFAULT_ACP_PROVIDERS);
     const QUOTA_PENDING_POLL_MS = 1500;
     const QUOTA_RESET_REFRESH_DELAY_MS = 2500;
     const QUOTA_FETCH_CONCURRENCY = 4;
@@ -109,7 +109,6 @@ window.__ModuleLoader__.load({
 
     const COPY = {
       zh: {
-        updatesNav: "ACP 更新",
         updatesTitle: "ACP 组件与插件更新",
         updatesIntro: "检查并一键更新 dsh-acp-client 插件及各 ACP Agent CLI / 适配器。",
         checkNow: "检查更新",
@@ -138,7 +137,6 @@ window.__ModuleLoader__.load({
         liveContextEst: "ACP 实时上下文占用（{used} / {size}）",
         pluginGroup: "插件本体",
         agentsGroup: "ACP Agent 与 CLI",
-        close: "关闭",
         acpCommandsAllSection: "{name} 指令与技能",
         acpCommandsSection: "{name} 指令",
         acpSkillsSection: "{name} 技能",
@@ -193,7 +191,6 @@ window.__ModuleLoader__.load({
         quotaUpdatedAt: "{time} 更新"
       },
       en: {
-        updatesNav: "ACP Updates",
         updatesTitle: "ACP Plugin & CLI Updates",
         updatesIntro: "Check for updates and upgrade dsh-acp-client or ACP agent CLIs and adapters with one click.",
         checkNow: "Check Updates",
@@ -222,7 +219,6 @@ window.__ModuleLoader__.load({
         liveContextEst: "Live ACP context usage ({used} / {size})",
         pluginGroup: "Plugin",
         agentsGroup: "ACP Agents & CLIs",
-        close: "Close",
         acpCommandsAllSection: "{name} Commands & Skills",
         acpCommandsSection: "{name} Commands",
         acpSkillsSection: "{name} Skills",
@@ -549,11 +545,35 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function applyReport(payload) {
+    function applyReport(payload, { merge = false } = {}) {
       if (!payload || typeof payload !== "object") return;
       if (typeof payload.checkedAt === "number") updateState.checkedAt = payload.checkedAt;
-      if (typeof payload.availableCount === "number") updateState.availableCount = payload.availableCount;
-      if (Array.isArray(payload.items)) updateState.items = payload.items;
+      if (Array.isArray(payload.items)) {
+        if ((merge || payload.partial === true) && updateState.items.length > 0) {
+          const byId = new Map();
+          for (const item of payload.items) {
+            if (item && item.id) byId.set(item.id, item);
+          }
+          const seen = new Set();
+          const merged = updateState.items.map((item) => {
+            if (item && item.id && byId.has(item.id)) {
+              seen.add(item.id);
+              return byId.get(item.id);
+            }
+            return item;
+          });
+          for (const item of payload.items) {
+            if (item && item.id && !seen.has(item.id)) merged.push(item);
+          }
+          updateState.items = merged;
+          updateState.availableCount = merged.filter((i) => i && i.updateAvailable === true).length;
+        } else {
+          updateState.items = payload.items;
+          if (typeof payload.availableCount === "number") updateState.availableCount = payload.availableCount;
+        }
+      } else if (typeof payload.availableCount === "number") {
+        updateState.availableCount = payload.availableCount;
+      }
       updateState.status = "ready";
       updateState.error = "";
     }
@@ -640,7 +660,7 @@ window.__ModuleLoader__.load({
         }, 120000);
         const data = res ? await res.json().catch(() => null) : null;
         if (!res || !data) throw new Error("Empty response from updater");
-        if (data.report) applyReport(data.report);
+        if (data.report) applyReport(data.report, { merge: !isAll });
         if (Array.isArray(data.results)) {
           for (const r of data.results) {
             if (r && r.targetId) {
@@ -1318,6 +1338,8 @@ window.__ModuleLoader__.load({
         });
       };
 
+      const hadOwnDirectoryFor = Object.prototype.hasOwnProperty.call(models, "directoryFor");
+      const rawDirectoryFor = hadOwnDirectoryFor ? models.directoryFor : undefined;
       const original = models.directoryFor.bind(models);
       const wrappedByDirectory = new WeakMap();
       models.directoryFor = (sessionId) => {
@@ -1383,7 +1405,10 @@ window.__ModuleLoader__.load({
       };
       models.__dshAcpCatalogScoped = true;
       return () => {
-        try { models.directoryFor = original; } catch {}
+        try {
+          if (hadOwnDirectoryFor) models.directoryFor = rawDirectoryFor;
+          else delete models.directoryFor;
+        } catch {}
         try { delete models.__dshAcpCatalogScoped; } catch {}
       };
     }
@@ -1720,9 +1745,13 @@ window.__ModuleLoader__.load({
         };
       }, [activeNeed, sessionId, running]);
 
+      const inlineTpsTextRef = React.useRef(inlineTpsText);
+      inlineTpsTextRef.current = inlineTpsText;
+      const applyTpsPatchRef = React.useRef(null);
+
       React.useEffect(() => {
         const root = rootRef.current;
-        if (!root || !inlineTpsText || typeof document === "undefined" || typeof document.createTreeWalker !== "function") {
+        if (!root || !activeNeed || !isRollup || typeof document === "undefined" || typeof document.createTreeWalker !== "function") {
           if (root) root.removeAttribute("data-acp-tps-inlined");
           return undefined;
         }
@@ -1733,12 +1762,17 @@ window.__ModuleLoader__.load({
         }
         let targetNode = null;
         let savedOriginal = "";
+        let appliedText = "";
         let targetButton = null;
         let savedAriaLabel = "";
+        let appliedAriaLabel = "";
         let targetDialogNode = null;
         let savedDialogOriginal = "";
+        let appliedDialogText = "";
         let dockObserver = null;
         let bodyObserver = null;
+        let patching = false;
+        const curText = () => inlineTpsTextRef.current || "";
 
         const findTpsTextNode = (container) => {
           if (!container) return null;
@@ -1753,20 +1787,31 @@ window.__ModuleLoader__.load({
           return last;
         };
 
+        const restoreTargetNode = () => {
+          if (targetNode && savedOriginal && appliedText !== "" && targetNode.nodeValue === appliedText) {
+            try { targetNode.nodeValue = savedOriginal; } catch {}
+          }
+          targetNode = null;
+          savedOriginal = "";
+          appliedText = "";
+        };
+
         const restoreDialogNode = () => {
-          if (targetDialogNode && savedDialogOriginal && targetDialogNode.nodeValue === inlineTpsText) {
+          if (targetDialogNode && savedDialogOriginal && appliedDialogText !== "" && targetDialogNode.nodeValue === appliedDialogText) {
             try { targetDialogNode.nodeValue = savedDialogOriginal; } catch {}
           }
           targetDialogNode = null;
           savedDialogOriginal = "";
+          appliedDialogText = "";
         };
 
         const restoreButtonAria = () => {
-          if (targetButton && savedAriaLabel && targetButton.getAttribute("aria-label") === replaceTpsInText(savedAriaLabel, inlineTpsText)) {
+          if (targetButton && savedAriaLabel && appliedAriaLabel !== "" && targetButton.getAttribute("aria-label") === appliedAriaLabel) {
             try { targetButton.setAttribute("aria-label", savedAriaLabel); } catch {}
           }
           targetButton = null;
           savedAriaLabel = "";
+          appliedAriaLabel = "";
         };
 
         const findOpenStatsDialog = (activity) => {
@@ -1791,77 +1836,95 @@ window.__ModuleLoader__.load({
         };
 
         const applyPatch = () => {
-          const activity = dock.querySelector("[data-composer-stat=\"activity\"]");
-          if (!activity) {
-            restoreButtonAria();
-            restoreDialogNode();
-            root.removeAttribute("data-acp-tps-inlined");
-            return;
-          }
-          const node = findTpsTextNode(activity);
-          if (!node) {
-            restoreButtonAria();
-            restoreDialogNode();
-            root.removeAttribute("data-acp-tps-inlined");
-            return;
-          }
-          if (node !== targetNode) {
-            if (targetNode && savedOriginal && targetNode.nodeValue !== savedOriginal) {
-              try { targetNode.nodeValue = savedOriginal; } catch {}
-            }
-            targetNode = node;
-            savedOriginal = node.nodeValue || "";
-          } else if (node.nodeValue !== inlineTpsText) {
-            savedOriginal = node.nodeValue || "";
-          }
-          if (node.nodeValue !== inlineTpsText) {
-            node.nodeValue = inlineTpsText;
-          }
-          root.setAttribute("data-acp-tps-inlined", "true");
-
-          const btn = activity.querySelector("button[aria-label]");
-          if (!btn) {
-            targetButton = null;
-            savedAriaLabel = "";
-          } else {
-            const curAria = btn.getAttribute("aria-label") || "";
-            if (btn !== targetButton) {
-              if (targetButton && savedAriaLabel) {
-                try { targetButton.setAttribute("aria-label", savedAriaLabel); } catch {}
-              }
-              targetButton = btn;
-              savedAriaLabel = curAria;
-            }
-            const nextAria = replaceTpsInText(curAria, inlineTpsText);
-            if (nextAria !== curAria) {
-              savedAriaLabel = curAria;
-              btn.setAttribute("aria-label", nextAria);
-            }
-          }
-
-          const dialogList = findOpenStatsDialog(activity);
-          const dialogNode = dialogList ? findTpsTextNode(dialogList) : null;
-          if (!dialogNode) {
-            restoreDialogNode();
-          } else {
-            if (dialogNode !== targetDialogNode) {
+          const text = curText();
+          patching = true;
+          try {
+            if (!text) {
+              restoreTargetNode();
+              restoreButtonAria();
               restoreDialogNode();
-              targetDialogNode = dialogNode;
-              savedDialogOriginal = dialogNode.nodeValue || "";
-            } else if (dialogNode.nodeValue !== inlineTpsText) {
-              savedDialogOriginal = dialogNode.nodeValue || "";
+              root.removeAttribute("data-acp-tps-inlined");
+              return;
             }
-            if (dialogNode.nodeValue !== inlineTpsText) {
-              dialogNode.nodeValue = inlineTpsText;
+            const activity = dock.querySelector("[data-composer-stat=\"activity\"]");
+            if (!activity) {
+              restoreTargetNode();
+              restoreButtonAria();
+              restoreDialogNode();
+              root.removeAttribute("data-acp-tps-inlined");
+              return;
             }
+            const node = findTpsTextNode(activity);
+            if (!node) {
+              restoreTargetNode();
+              restoreButtonAria();
+              restoreDialogNode();
+              root.removeAttribute("data-acp-tps-inlined");
+              return;
+            }
+            if (node !== targetNode) {
+              restoreTargetNode();
+              targetNode = node;
+              savedOriginal = node.nodeValue || "";
+              appliedText = "";
+            } else if (node.nodeValue !== text && node.nodeValue !== appliedText) {
+              savedOriginal = node.nodeValue || "";
+            }
+            if (node.nodeValue !== text) {
+              node.nodeValue = text;
+              appliedText = text;
+            }
+            root.setAttribute("data-acp-tps-inlined", "true");
+
+            const btn = activity.querySelector("button[aria-label]");
+            if (!btn) {
+              restoreButtonAria();
+            } else {
+              const curAria = btn.getAttribute("aria-label") || "";
+              if (btn !== targetButton) {
+                restoreButtonAria();
+                targetButton = btn;
+                savedAriaLabel = curAria;
+                appliedAriaLabel = "";
+              } else if (curAria !== appliedAriaLabel) {
+                savedAriaLabel = curAria;
+              }
+              const nextAria = replaceTpsInText(savedAriaLabel, text);
+              if (nextAria !== curAria) {
+                btn.setAttribute("aria-label", nextAria);
+                appliedAriaLabel = nextAria;
+              }
+            }
+
+            const dialogList = findOpenStatsDialog(activity);
+            const dialogNode = dialogList ? findTpsTextNode(dialogList) : null;
+            if (!dialogNode) {
+              restoreDialogNode();
+            } else {
+              if (dialogNode !== targetDialogNode) {
+                restoreDialogNode();
+                targetDialogNode = dialogNode;
+                savedDialogOriginal = dialogNode.nodeValue || "";
+                appliedDialogText = "";
+              } else if (dialogNode.nodeValue !== text && dialogNode.nodeValue !== appliedDialogText) {
+                savedDialogOriginal = dialogNode.nodeValue || "";
+              }
+              if (dialogNode.nodeValue !== text) {
+                dialogNode.nodeValue = text;
+                appliedDialogText = text;
+              }
+            }
+          } finally {
+            patching = false;
           }
         };
 
+        applyTpsPatchRef.current = applyPatch;
         applyPatch();
         let disposed = false;
         let patchQueued = false;
         const schedulePatch = () => {
-          if (disposed || patchQueued) return;
+          if (disposed || patching || patchQueued) return;
           patchQueued = true;
           const run = () => {
             patchQueued = false;
@@ -1886,30 +1949,25 @@ window.__ModuleLoader__.load({
         }
         return () => {
           disposed = true;
+          if (applyTpsPatchRef.current === applyPatch) applyTpsPatchRef.current = null;
           if (dockObserver) {
             try { dockObserver.disconnect(); } catch {}
           }
           if (bodyObserver) {
             try { bodyObserver.disconnect(); } catch {}
           }
-          if (targetNode && savedOriginal && targetNode.nodeValue === inlineTpsText) {
-            try { targetNode.nodeValue = savedOriginal; } catch {}
-          }
+          restoreTargetNode();
           restoreButtonAria();
           restoreDialogNode();
           root.removeAttribute("data-acp-tps-inlined");
         };
-      }, [
-        inlineTpsText,
-        sessionStats && sessionStats.steps,
-        sessionStats && sessionStats.llmMs,
-        sessionStats && sessionStats.ttftMs,
-        sessionStats && sessionStats.ttftSteps,
-        sessionStats && sessionStats.decodeMs,
-        sessionStats && sessionStats.decodeTokens,
-        isRollup,
-        activeNeed
-      ]);
+      }, [isRollup, activeNeed]);
+
+      React.useEffect(() => {
+        if (typeof applyTpsPatchRef.current === "function") {
+          applyTpsPatchRef.current();
+        }
+      }, [inlineTpsText, isRollup, activeNeed]);
 
       if (!activeNeed || (!showTpsPill && !showCtxPill)) return null;
 
@@ -2721,6 +2779,32 @@ window.__ModuleLoader__.load({
       return typeof item.group === "string" && item.group !== "" ? item.group + " · " + base : base;
     }
 
+    function filterAgyQuotaWindows(windows) {
+      if (!Array.isArray(windows)) return [];
+      const list = windows.filter((item) => item && typeof item === "object");
+      return list.filter((item) => {
+        if (typeof item.group !== "string" || item.group === "" || item.group === "Gemini") return true;
+        return !/claude/i.test(item.group);
+      });
+    }
+
+    /** agy 只展示 Gemini 自身额度：过滤上游捆绑的 Claude 第三方组，去掉组名前缀并按 5h、周排序，与 codex / glm 卡片一致。 */
+    function displayQuotaWindows(windows, providerId) {
+      if (!Array.isArray(windows)) return [];
+      const list = windows.filter((item) => item && typeof item === "object");
+      if (providerId !== "agy") return list;
+      const own = filterAgyQuotaWindows(list);
+      const rank = (item) => (item.kind === "5h" ? 0 : item.kind === "week" ? 1 : 2);
+      return own
+        .map((item, index) => ({ item, index }))
+        .sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index)
+        .map(({ item }) => {
+          if (typeof item.group !== "string" || item.group === "") return item;
+          const { group: _group, ...rest } = item;
+          return rest;
+        });
+    }
+
     function primaryQuotaWindow(windows, providerId) {
       if (!Array.isArray(windows) || windows.length === 0) return undefined;
       let scope = windows.filter(Boolean);
@@ -2729,6 +2813,10 @@ window.__ModuleLoader__.load({
         const geminiWeekly = gemini.filter((item) => item.kind === "week");
         if (geminiWeekly.length > 0) scope = geminiWeekly;
         else if (gemini.length > 0) scope = gemini;
+        else {
+          scope = filterAgyQuotaWindows(scope);
+          if (scope.length === 0) return undefined;
+        }
       }
       const weekly = scope.filter((item) => item.kind === "week");
       const fiveHour = scope.filter((item) => item.kind === "5h");
@@ -2950,12 +3038,13 @@ window.__ModuleLoader__.load({
       const name = acpAgentNames[id] || id;
       const rawStatus = data && typeof data.status === "string" ? data.status : "";
       const status = rawStatus === "quota-loading" || rawStatus === "" ? "loading" : rawStatus;
-      const windows = status === "ok" && Array.isArray(data.windows) ? data.windows : [];
+      const rawWindows = status === "ok" ? data.windows : [];
+      const windows = displayQuotaWindows(rawWindows, id);
       const credits = status === "ok" && data.credits && typeof data.credits === "object"
         && typeof data.credits.total === "number" ? data.credits : undefined;
       const usage = status === "ok" && data.usage && typeof data.usage === "object"
         && typeof data.usage.monthTokens === "number" ? data.usage : undefined;
-      const primary = primaryQuotaWindow(windows, id);
+      const primary = primaryQuotaWindow(rawWindows, id);
       let extra = "dsh-acp-quota-muted";
       let mainText = tr("quotaLoading");
       let expireText = "";
@@ -3419,6 +3508,10 @@ window.__ModuleLoader__.load({
           for (const id of Object.keys(quotaProviderListeners)) {
             delete quotaProviderListeners[id];
           }
+          for (const id of Object.keys(quotaInflight)) delete quotaInflight[id];
+          for (const id of Object.keys(quotaInflightForced)) delete quotaInflightForced[id];
+          for (const id of Object.keys(quotaPendingForced)) delete quotaPendingForced[id];
+          prewarmCooldowns.clear();
         });
       }
     }
@@ -3426,7 +3519,6 @@ window.__ModuleLoader__.load({
     exports.apply = apply;
     exports.name = "dsh-acp-client-web";
     exports.DEFAULT_ACP_PROVIDERS = DEFAULT_ACP_PROVIDERS;
-    exports.AGENTS_PATH = AGENTS_PATH;
     exports.COMMANDS_PATH = COMMANDS_PATH;
     exports.MODELS_REFRESH_PATH = MODELS_REFRESH_PATH;
     exports.LIVE_STATS_PATH = LIVE_STATS_PATH;
@@ -3436,6 +3528,8 @@ window.__ModuleLoader__.load({
     exports.QUOTA_STATUS_PATH = QUOTA_STATUS_PATH;
     exports.PRESETS_PATH = PRESETS_PATH;
     exports._quotaInternals = {
+      displayQuotaWindows,
+      primaryQuotaWindow,
       formatQuotaRemain,
       loadQuotaOne,
       pendingQuotaIds,
@@ -3455,7 +3549,6 @@ window.__ModuleLoader__.load({
     exports.bindAcpSlashCommands = bindAcpSlashCommands;
     exports.filterAcpCommands = filterAcpCommands;
     exports.formatAcpCommandCandidates = formatAcpCommandCandidates;
-    exports.parseFileUri = parseFileUri;
     exports.formatTps = formatTps;
     exports.formatCompactTokens = formatCompactTokens;
     exports.shouldShowLiveStats = shouldShowLiveStats;

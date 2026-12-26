@@ -246,3 +246,57 @@ test("proxiedFetch tolerates a literal percent in proxy credentials", async () =
     await close(target);
   }
 });
+
+test("proxiedFetch handles immediate proxy TCP RST after CONNECT 200 without crashing", async () => {
+  const proxy = connectProxy((req, clientSocket) => {
+    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n", () => {
+      if (typeof clientSocket.resetAndDestroy === "function") clientSocket.resetAndDestroy();
+      else clientSocket.destroy();
+    });
+  });
+  const proxyPort = await listen(proxy);
+  let uncaught = null;
+  const onUncaught = (err) => { uncaught = err; };
+  process.on("uncaughtException", onUncaught);
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      proxiedFetch("https://127.0.0.1:443/rst", {}, new URL(`http://127.0.0.1:${proxyPort}`)),
+    );
+    assert.ok(Date.now() - t0 < 2000, "RST must fail promptly");
+    await assert.rejects(
+      proxiedFetch("http://127.0.0.1:80/rst", {}, new URL(`http://127.0.0.1:${proxyPort}`)),
+    );
+    assert.equal(uncaught, null, "socket RST during handoff must not throw uncaughtException");
+  } finally {
+    process.removeListener("uncaughtException", onUncaught);
+    await close(proxy);
+  }
+});
+
+test("proxiedFetch fails promptly on clean EOF before TLS handshake completes", async () => {
+  const sockets = [];
+  const proxy = connectProxy((req, clientSocket) => {
+    sockets.push(clientSocket);
+    clientSocket.resume();
+    clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    clientSocket.end();
+  });
+  const proxyPort = await listen(proxy);
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      proxiedFetch("https://127.0.0.1:443/eof", {}, new URL(`http://127.0.0.1:${proxyPort}`)),
+    );
+    assert.ok(Date.now() - t0 < 2000, "clean EOF during TLS handshake must not hang until TIMEOUT_MS");
+
+    const t1 = Date.now();
+    await assert.rejects(
+      proxiedFetch("http://127.0.0.1:80/eof", {}, new URL(`http://127.0.0.1:${proxyPort}`)),
+    );
+    assert.ok(Date.now() - t1 < 2000, "clean EOF on HTTP tunnel must fail promptly");
+  } finally {
+    for (const s of sockets) s.destroy();
+    await close(proxy);
+  }
+});

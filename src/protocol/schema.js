@@ -520,16 +520,19 @@ export function eventFromUpdate(update) {
 export function mergeToolContent(target, event) {
   if (!isObject(event)) return false;
   let changed = false;
-  if (event.contentAppend && Array.isArray(event.content)) {
-    target.content = [...(Array.isArray(target.content) ? target.content : []), ...event.content];
+  const contentList = Array.isArray(event.content)
+    ? event.content
+    : (isObject(event.content) ? [event.content] : null);
+  if (event.contentAppend && contentList !== null) {
+    target.content = [...(Array.isArray(target.content) ? target.content : []), ...contentList];
     changed = true;
   } else if (event.content === null) {
     if (!Array.isArray(target.content) || target.content.length > 0) {
       target.content = [];
       changed = true;
     }
-  } else if (Array.isArray(event.content)) {
-    target.content = event.content.slice();
+  } else if (contentList !== null) {
+    target.content = contentList.slice();
     changed = true;
   }
   if (Object.hasOwn(event, "rawOutput")) {

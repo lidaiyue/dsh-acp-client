@@ -17,6 +17,7 @@
  */
 
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { open as openFile, realpath as realpathAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
 import { applyTerminalUpdate, trailingIncompleteUtf8Start } from "../protocol/terminal-staging.js";
@@ -178,7 +179,7 @@ function skipLeadingUtf8Continuations(buf) {
   return start > 0 ? buf.subarray(start) : buf;
 }
 
-function readFileRange(fd, start, len) {
+function readFileRangeSync(fd, start, len) {
   const buf = Buffer.allocUnsafe(len);
   let offset = 0;
   while (offset < len) {
@@ -189,7 +190,7 @@ function readFileRange(fd, start, len) {
   return buf.subarray(0, offset);
 }
 
-function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAIL_BYTES, allowedRoots) {
+function pollOutputFileStateSync(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAIL_BYTES, allowedRoots) {
   const path = trimmed(filePath);
   if (path === "" || isUnsafeSystemPath(path)) return { changed: false, state: prevState };
   let fd;
@@ -200,6 +201,71 @@ function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAI
     const flags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
     fd = openSync(real, flags);
     const info = fstatSync(fd);
+    if (!info.isFile()) return { changed: false, state: prevState };
+    if (rootKind === "default" && typeof process.getuid === "function" && info.uid !== process.getuid()) {
+      return { changed: false, state: prevState };
+    }
+    if (prevState && prevState.path === path && prevState.ino === info.ino && prevState.size === info.size && prevState.mtimeMs === info.mtimeMs) {
+      return { changed: false, state: prevState };
+    }
+    if (info.size <= 0) {
+      return { changed: false, state: { path, ino: info.ino, size: 0, mtimeMs: info.mtimeMs, pendingBytes: undefined } };
+    }
+    const canAppend = Boolean(prevState && prevState.path === path && prevState.ino === info.ino && info.size > prevState.size);
+    if (canAppend && info.size - prevState.size <= maxBytes) {
+      const raw = readFileRangeSync(fd, prevState.size, info.size - prevState.size);
+      const bytes = prevState.pendingBytes && prevState.pendingBytes.length > 0 ? Buffer.concat([Buffer.from(prevState.pendingBytes), raw]) : raw;
+      const completeEnd = trailingIncompleteUtf8Start(bytes);
+      return {
+        changed: true,
+        mode: "append",
+        text: bytes.subarray(0, completeEnd).toString("utf8"),
+        gap: false,
+        state: { path, ino: info.ino, size: prevState.size + raw.length, mtimeMs: info.mtimeMs, pendingBytes: completeEnd < bytes.length ? Uint8Array.from(bytes.subarray(completeEnd)) : undefined }
+      };
+    }
+    const start = Math.max(0, info.size - maxBytes);
+    const raw = readFileRangeSync(fd, start, info.size - start);
+    const aligned = start > 0 ? skipLeadingUtf8Continuations(raw) : raw;
+    const completeEnd = trailingIncompleteUtf8Start(aligned);
+    return {
+      changed: true,
+      mode: canAppend ? "jump" : "snapshot",
+      text: aligned.subarray(0, completeEnd).toString("utf8"),
+      gap: canAppend,
+      state: { path, ino: info.ino, size: start + raw.length, mtimeMs: info.mtimeMs, pendingBytes: completeEnd < aligned.length ? Uint8Array.from(aligned.subarray(completeEnd)) : undefined }
+    };
+  } catch {
+    return { changed: false, state: prevState };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+async function readFileRangeAsync(handle, start, len) {
+  const buf = Buffer.allocUnsafe(len);
+  let offset = 0;
+  while (offset < len) {
+    const { bytesRead } = await handle.read(buf, offset, len - offset, start + offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return buf.subarray(0, offset);
+}
+
+async function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAIL_BYTES, allowedRoots) {
+  const path = trimmed(filePath);
+  if (path === "" || isUnsafeSystemPath(path)) return { changed: false, state: prevState };
+  let handle;
+  try {
+    const real = await realpathAsync(path);
+    const rootKind = classifyOutputRealpath(real, allowedRoots);
+    if (!rootKind) return { changed: false, state: prevState };
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
+    handle = await openFile(real, flags);
+    const info = await handle.stat();
     if (!info.isFile()) return { changed: false, state: prevState };
     if (rootKind === "default" && typeof process.getuid === "function" && info.uid !== process.getuid()) {
       return { changed: false, state: prevState };
@@ -228,7 +294,7 @@ function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAI
     );
 
     if (canAppend && info.size - prevState.size <= maxBytes) {
-      const raw = readFileRange(fd, prevState.size, info.size - prevState.size);
+      const raw = await readFileRangeAsync(handle, prevState.size, info.size - prevState.size);
       const bytes = prevState.pendingBytes && prevState.pendingBytes.length > 0
         ? Buffer.concat([Buffer.from(prevState.pendingBytes), raw])
         : raw;
@@ -247,7 +313,7 @@ function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAI
     }
 
     const start = Math.max(0, info.size - maxBytes);
-    const raw = readFileRange(fd, start, info.size - start);
+    const raw = await readFileRangeAsync(handle, start, info.size - start);
     const aligned = start > 0 ? skipLeadingUtf8Continuations(raw) : raw;
     const completeEnd = trailingIncompleteUtf8Start(aligned);
     const text = aligned.subarray(0, completeEnd).toString("utf8");
@@ -264,8 +330,8 @@ function pollOutputFileState(filePath, prevState, maxBytes = OUTPUT_FILE_MAX_TAI
   } catch {
     return { changed: false, state: prevState };
   } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch {}
+    if (handle !== undefined) {
+      try { await handle.close(); } catch {}
     }
   }
 }
@@ -940,6 +1006,8 @@ export class BackgroundJobs {
             outputFilePath: "",
             outputFileTimer: null,
             outputFileIdle: 0,
+            outputFileEpoch: 0,
+            outputFilePollToken: 0,
             fileState: null
           };
           this.live.set(item.key, entry);
@@ -978,6 +1046,11 @@ export class BackgroundJobs {
     if (!entry || entry.settled || !meta || !meta.outputFile) return;
     const fileChanged = entry.outputFilePath !== meta.outputFile;
     if (entry.outputFileTimer !== null && !fileChanged) return;
+    if (fileChanged) {
+      entry.outputFileEpoch = (entry.outputFileEpoch || 0) + 1;
+      entry.outputFilePolling = false;
+      entry.fileState = null;
+    }
     entry.outputFilePath = meta.outputFile;
     this.#pollOutputFile(entry);
     entry.outputFileIdle = 0;
@@ -987,31 +1060,32 @@ export class BackgroundJobs {
   #scheduleOutputFilePoller(entry) {
     if (!entry || entry.settled || this.pollIntervalMs <= 0) return;
     if (entry.outputFileTimer !== null) clearTimeout(entry.outputFileTimer);
+    const epoch = entry.outputFileEpoch || 0;
     const idle = Math.max(0, Number(entry.outputFileIdle) || 0);
     const cap = Math.max(this.pollIntervalMs, OUTPUT_FILE_IDLE_POLL_MAX_MS);
     const delay = Math.min(cap, this.pollIntervalMs * 2 ** Math.min(idle, 10));
     const timer = setTimeout(() => {
       if (entry.outputFileTimer === timer) entry.outputFileTimer = null;
-      if (entry.settled) return;
-      this.#pollOutputFile(entry);
-      this.#scheduleOutputFilePoller(entry);
+      if (entry.settled || (entry.outputFileEpoch || 0) !== epoch) return;
+      Promise.resolve(this.#pollOutputFileAsync(entry)).finally(() => {
+        if (entry.settled || (entry.outputFileEpoch || 0) !== epoch || entry.outputFileTimer !== null) return;
+        this.#scheduleOutputFilePoller(entry);
+      });
     }, delay);
     if (typeof timer.unref === "function") timer.unref();
     entry.outputFileTimer = timer;
   }
 
   #clearOutputFilePoller(entry) {
-    if (entry && entry.outputFileTimer !== null) {
+    if (!entry) return;
+    entry.outputFileEpoch = (entry.outputFileEpoch || 0) + 1;
+    if (entry.outputFileTimer !== null) {
       clearTimeout(entry.outputFileTimer);
       entry.outputFileTimer = null;
     }
   }
 
-  #pollOutputFile(entry) {
-    if (!entry || entry.settled) return;
-    const meta = this.meta.get(entry.key);
-    if (!meta || !meta.outputFile) return;
-    const res = pollOutputFileState(meta.outputFile, entry.fileState, OUTPUT_FILE_MAX_TAIL_BYTES, this.allowedRoots);
+  #applyPollResult(entry, meta, res) {
     entry.fileState = res.state;
     if (!res.changed || res.text === "") {
       entry.outputFileIdle = Math.min(10, (Number(entry.outputFileIdle) || 0) + 1);
@@ -1029,6 +1103,37 @@ export class BackgroundJobs {
       meta.output = boundedTail(res.text);
       this.#push(entry, res.text);
     }
+  }
+
+  #pollOutputFile(entry) {
+    if (!entry || entry.settled) return;
+    const meta = this.meta.get(entry.key);
+    if (!meta || !meta.outputFile) return;
+    const res = pollOutputFileStateSync(meta.outputFile, entry.fileState, OUTPUT_FILE_MAX_TAIL_BYTES, this.allowedRoots);
+    this.#applyPollResult(entry, meta, res);
+  }
+
+  #pollOutputFileAsync(entry) {
+    if (!entry || entry.settled || entry.outputFilePolling) return undefined;
+    const meta = this.meta.get(entry.key);
+    if (!meta || !meta.outputFile) return undefined;
+    const pollPath = meta.outputFile;
+    const pollEpoch = entry.outputFileEpoch || 0;
+    const pollToken = (entry.outputFilePollToken || 0) + 1;
+    entry.outputFilePollToken = pollToken;
+    entry.outputFilePolling = true;
+    return pollOutputFileState(pollPath, entry.fileState, OUTPUT_FILE_MAX_TAIL_BYTES, this.allowedRoots)
+      .then((res) => {
+        if (!entry || entry.settled) return;
+        if ((entry.outputFileEpoch || 0) !== pollEpoch || entry.outputFilePath !== pollPath) return;
+        const curMeta = this.meta.get(entry.key);
+        if (!curMeta || curMeta.outputFile !== pollPath) return;
+        this.#applyPollResult(entry, curMeta, res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (entry.outputFilePollToken === pollToken) entry.outputFilePolling = false;
+      });
   }
 
   #refresh(key) {

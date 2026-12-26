@@ -5,11 +5,11 @@
 import { textOf, trimmed } from "../util.js";
 
 const IMAGE_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-export const MAX_IMAGE_PAYLOAD_BYTES = 12 * 1024 * 1024;
+const MAX_IMAGE_PAYLOAD_BYTES = 12 * 1024 * 1024;
 export const MAX_NOTICE_CHARS = 600;
 export const NO_WORKSPACE_MESSAGE = "当前会话没有工作区，请先打开一个项目目录。";
 export const IMAGE_READ_ERROR = "无法读取用户图片，已中止本轮。请重新添加后再试。";
-export const IMAGE_TOO_LARGE_ERROR = "图片总大小超过限制，已中止本轮。请压缩或减少图片后再试。";
+const IMAGE_TOO_LARGE_ERROR = "图片总大小超过限制，已中止本轮。请压缩或减少图片后再试。";
 
 export function noPromptMessage(label = "ACP") {
   const who = trimmed(label) || "ACP";

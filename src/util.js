@@ -102,16 +102,24 @@ export function isAbs(path) {
   return typeof path === "string" && (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path));
 }
 
-export function redact(text) {
-  return String(text ?? "")
+export function redact(text, options) {
+  const maxLen = options && typeof options.maxLength === "number" && Number.isFinite(options.maxLength) && options.maxLength >= 0
+    ? Math.floor(options.maxLength)
+    : 400;
+  const fromEnd = Boolean(options && options.fromEnd);
+  const cleaned = String(text ?? "")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@/\s]+@/gi, "$1[redacted]@")
     .replace(/\b(Bearer|Basic)\s+[^\s"',;]+/gi, "$1 [redacted]")
     .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted-token]")
     .replace(/[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[redacted-token]")
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{8,})/g, "[redacted-key]")
-    .replace(/([?&](?:api[_-]?key|access_token|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")
-    .replace(/("(?:api[_-]?key|access[_-]?token|token|secret|password|authorization)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
-    .replace(/("?(?:api[_-]?key|access[_-]?token|token|secret|password|authorization)"?\s*[:=]\s*)(?!Bearer \[redacted\]|Basic \[redacted\]|"\[redacted\]"|\[redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)/gi, "$1[redacted]")
-    .slice(0, 400);
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]+)/g, "[redacted-key]")
+    .replace(/\b[0-9a-f]{20,}\.[A-Za-z0-9_-]{10,}/gi, "[redacted-key]")
+    .replace(/([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|key|token|secret|password|auth)=)[^&#\s"']+/gi, "$1[redacted]")
+    .replace(/("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password|authorization)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
+    .replace(/("?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password|authorization)"?\s*[:=]\s*)(?!Bearer \[redacted\]|Basic \[redacted\]|"\[redacted\]"|\[redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}]+)/gi, "$1[redacted]")
+    .replace(/\b(auth=)[^\s&#"';]+/gi, "$1[redacted]");
+  if (cleaned.length <= maxLen) return cleaned;
+  return fromEnd ? cleaned.slice(-maxLen) : cleaned.slice(0, maxLen);
 }
 
 /**

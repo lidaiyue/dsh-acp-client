@@ -210,11 +210,10 @@ export function readUsageUpdate(update) {
   return out;
 }
 
-export function usageWithOccupancy(billing, _context, _opts = {}) {
-  // Preserve provider-reported cumulative billing instead of scaling prompt
-  // buckets down to single-request context occupancy or shrinking outputTokens
-  // by decode share, and never fabricate uncached input usage from bare
-  // context occupancy when no bill arrived.
+export function usageWithOccupancy(billing) {
+  // Preserve provider-reported cumulative billing and drop impossible
+  // reasoningTokens > outputTokens; never fabricate uncached input usage
+  // from bare context occupancy when no bill arrived.
   if (!billing || !isFiniteNonNeg(billing.inputTokens) || !isFiniteNonNeg(billing.outputTokens)) {
     return null;
   }
@@ -225,25 +224,6 @@ export function usageWithOccupancy(billing, _context, _opts = {}) {
     return rest;
   }
   return billing;
-}
-
-export function scaleUsageOutput(usage, decodeShare) {
-  if (!usage || !isFiniteNonNeg(usage.outputTokens)) return usage;
-  if (typeof decodeShare !== "number" || !Number.isFinite(decodeShare) || decodeShare <= 0 || decodeShare >= 1) {
-    return usage;
-  }
-  const outputTokens = Math.max(0, Math.round(toTokens(usage.outputTokens) * decodeShare));
-  const out = { ...usage, outputTokens };
-  if (isFiniteNonNeg(usage.reasoningTokens)) {
-    out.reasoningTokens = Math.min(outputTokens, Math.max(0, Math.round(toTokens(usage.reasoningTokens) * decodeShare)));
-  }
-  if (isFiniteNonNeg(usage.totalTokens) && isFiniteNonNeg(usage.inputTokens)) {
-    const promptTotal = toTokens(usage.inputTokens)
-      + (isFiniteNonNeg(usage.cacheReadTokens) ? toTokens(usage.cacheReadTokens) : 0)
-      + (isFiniteNonNeg(usage.cacheWriteTokens) ? toTokens(usage.cacheWriteTokens) : 0);
-    out.totalTokens = promptTotal + outputTokens;
-  }
-  return out;
 }
 
 /**

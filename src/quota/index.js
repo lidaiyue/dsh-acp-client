@@ -152,30 +152,36 @@ export function createSnapshotStore(loader = loadQuotaProvider, now = () => Date
     return pending;
   }
 
+  function cooldownHit(slot, force) {
+    const t = now();
+    const effectiveCooldownUntil = force
+      ? Math.min(slot.cooldownUntil, slot.rateLimitedAt + FORCE_RATE_LIMIT_COOLDOWN_MS)
+      : slot.cooldownUntil;
+    if (slot.value !== undefined && slot.cooldownUntil > 0 && t < effectiveCooldownUntil) {
+      return {
+        value: slot.value,
+        fetchedAt: slot.at,
+        refreshError: slot.rateLimitError ?? "rate limited",
+      };
+    }
+    return undefined;
+  }
+
   function snapshot(id, credentials, force = false) {
     const slot = slotOf(id);
     if (slot.inflight !== undefined) {
       if (!force || slot.inflightForced) return slot.inflight;
       if (slot.pendingForced !== undefined) return slot.pendingForced;
       const queued = slot.inflight
-        .then(() => start(slot, id, credentials, true))
+        .then(() => cooldownHit(slot, true) ?? start(slot, id, credentials, true))
         .finally(() => {
           if (slot.pendingForced === queued) slot.pendingForced = undefined;
         });
       slot.pendingForced = queued;
       return queued;
     }
-    const t = now();
-    const effectiveCooldownUntil = force
-      ? Math.min(slot.cooldownUntil, slot.rateLimitedAt + FORCE_RATE_LIMIT_COOLDOWN_MS)
-      : slot.cooldownUntil;
-    if (slot.value !== undefined && slot.cooldownUntil > 0 && t < effectiveCooldownUntil) {
-      return Promise.resolve({
-        value: slot.value,
-        fetchedAt: slot.at,
-        refreshError: slot.rateLimitError ?? "rate limited",
-      });
-    }
+    const cached = cooldownHit(slot, force);
+    if (cached !== undefined) return Promise.resolve(cached);
     return start(slot, id, credentials, force);
   }
 

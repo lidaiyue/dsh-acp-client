@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { bindPresetModelWatch } from "../src/dsh/preset.js";
 import { ModelCatalog } from "../src/dsh/models.js";
 
-test("entering an ACP preset forces one catalog refresh", () => {
+test("entering an ACP preset requests a cached catalog refresh", () => {
   const calls = [];
   const catalog = {
     refresh: (opts) => { calls.push(opts); return Promise.resolve(); },
@@ -18,7 +18,7 @@ test("entering an ACP preset forces one catalog refresh", () => {
     config: {}
   });
 
-  assert.deepEqual(calls, [{ force: true }]);
+  assert.deepEqual(calls, [{ force: false }]);
   stop();
 });
 

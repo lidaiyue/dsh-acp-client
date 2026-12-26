@@ -273,7 +273,6 @@ test("intermediate tool steps omit placeholder usage so context ring never drops
     assert.deepEqual(usagesOf(step1), []);
     assert.equal(step1.at(-1).reason.kind, "tool-calls");
     assert.equal(opened.turn.usageEmitted, false);
-    assert.ok(opened.turn.unbilledDecodeMs > 0);
 
     opened.turn.onEvent({ type: "thought", text: "look again" });
     opened.turn.onEvent(toolEvent("c2"));
@@ -301,7 +300,6 @@ test("multi-step turn rollup emits exact cumulative billing without shrinking", 
     opened.turn.onEvent(toolEvent("c1"));
     const step1 = await collect(drainTurnStep(opened.turn, undefined, "ACP"));
     assert.deepEqual(usagesOf(step1), []);
-    assert.ok(opened.turn.unbilledDecodeMs > 0);
 
     opened.turn.onEvent({ type: "text", text: "done" });
     opened.turn.onEvent({ type: "usage", usage: rollup, singleRequest: false });
@@ -442,7 +440,6 @@ test("late per-step usage preserves exact outputTokens instead of shrinking", as
     opened.turn.onEvent(toolEvent("c1"));
     const step1 = await step1Promise;
     assert.deepEqual(usagesOf(step1), []);
-    assert.ok(opened.turn.unbilledDecodeMs >= 200);
 
     // Step 1's late step_usage (10,000 output tokens) arrives before Step 2 finishes (~30ms).
     const lateStep1Usage = {
@@ -460,24 +457,6 @@ test("late per-step usage preserves exact outputTokens instead of shrinking", as
     assert.equal(emitted.length, 1);
     assert.deepEqual(emitted[0], lateStep1Usage);
     assert.equal(hostWouldKeep(emitted[0]), true);
-    assert.equal(opened.turn.unbilledDecodeMs, 0);
-  } finally {
-    await opened.close();
-  }
-});
-
-test("buffered tool-only intermediate steps contribute estimated decode time to unbilledDecodeMs for turn rollups", async () => {
-  const opened = openTurn();
-  try {
-    // Step 1 has NO thought/text; agent spends ~240ms generating a buffered tool call.
-    const step1Promise = collect(drainTurnStep(opened.turn, undefined, "Antigravity"));
-    await new Promise((r) => setTimeout(r, 240));
-    opened.turn.onEvent(toolEvent("c-buffered"));
-    await step1Promise;
-    assert.ok(
-      opened.turn.unbilledDecodeMs >= 100,
-      `expected buffered tool-only step to record >=100ms unbilledDecodeMs, got ${opened.turn.unbilledDecodeMs}`
-    );
   } finally {
     await opened.close();
   }

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { readFile, stat, writeFile, rename, rm } from "node:fs/promises";
 
-import { QUOTA_REQUEST_TIMEOUT_MS, REFRESH_SKEW_MS, clampPercent, expandHome, parseFiniteNumber, parseInstant, parseMs, parseRetryAfterMs, refreshError, windowEntry } from "../shared.js";
+import { QUOTA_REQUEST_TIMEOUT_MS, REFRESH_SKEW_MS, clampPercent, expandHome, parseFiniteNumber, parseInstant, parseMs, parseRetryAfterMs, refreshError, safeMessage, windowEntry, withPathLock } from "../shared.js";
 import { overseasFetch } from "../http.js";
 
 const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
@@ -144,31 +144,49 @@ function updateClaudeTokenBlock(base, credential) {
   return updated;
 }
 
-async function persistClaudeFile(record, credential) {
+async function persistClaudeFile(record, credential, burnedRefreshToken) {
   if (record.source !== "file" || typeof record.path !== "string") return;
-  if (typeof record.mtimeMs === "number") {
+  const path = record.path;
+  await withPathLock(path, async () => {
+    let diskDoc;
     try {
-      if ((await stat(record.path)).mtimeMs !== record.mtimeMs) return;
-    } catch {
+      const raw = await readFile(path, "utf8");
+      diskDoc = JSON.parse(raw);
+    } catch (error) {
+      if (error && error.code === "ENOENT") return;
+      try {
+        console.warn(`[dsh-acp-client] failed to re-read Claude credentials before persist: ${safeMessage(error)}`);
+      } catch {}
       return;
     }
-  }
-  const document = record.document && typeof record.document === "object" && !Array.isArray(record.document)
-    ? record.document
-    : {};
-  const isNested = Boolean(
-    document.claudeAiOauth && typeof document.claudeAiOauth === "object" && !Array.isArray(document.claudeAiOauth),
-  );
-  const next = isNested
-    ? { ...document, claudeAiOauth: updateClaudeTokenBlock(document.claudeAiOauth, credential) }
-    : updateClaudeTokenBlock(document, credential);
-  const tmp = `${record.path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-    await rename(tmp, record.path);
-  } catch {
-    try { await rm(tmp, { force: true }); } catch {}
-  }
+    const diskCred = parseClaudeCredentialDocument(diskDoc);
+    if (diskCred === undefined) return;
+    const burned = new Set([burnedRefreshToken, credential.originRefreshToken].filter((t) => typeof t === "string" && t !== ""));
+    if (diskCred.refreshToken !== undefined && diskCred.refreshToken !== "" && !burned.has(diskCred.refreshToken)) {
+      // Disk already holds a different (newer or other-account) refresh token; preserve it.
+      return;
+    }
+    if ((diskCred.refreshToken === undefined || diskCred.refreshToken === "") && diskCred.accessToken !== record.credential.accessToken) {
+      return;
+    }
+    const baseDoc = diskDoc && typeof diskDoc === "object" && !Array.isArray(diskDoc) ? diskDoc : {};
+    const isNested = Boolean(
+      baseDoc.claudeAiOauth && typeof baseDoc.claudeAiOauth === "object" && !Array.isArray(baseDoc.claudeAiOauth),
+    );
+    const next = isNested
+      ? { ...baseDoc, claudeAiOauth: updateClaudeTokenBlock(baseDoc.claudeAiOauth, credential) }
+      : updateClaudeTokenBlock(baseDoc, credential);
+    const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      await rename(tmp, path);
+    } catch (error) {
+      try { await rm(tmp, { force: true }); } catch {}
+      try {
+        console.warn(`[dsh-acp-client] failed to persist refreshed Claude credentials: ${safeMessage(error)}`);
+      } catch {}
+    }
+  });
 }
 
 async function refreshClaude(record, credential, options = {}) {
@@ -202,6 +220,7 @@ async function refreshClaude(record, credential, options = {}) {
     const kind = response.status === 400 || response.status === 401 ? "auth" : "transient";
     throw refreshError(`Claude token refresh failed (HTTP ${response.status})`, kind);
   }
+  const burnedRefreshToken = credential.refreshToken;
   const next = {
     ...credential,
     accessToken,
@@ -211,7 +230,7 @@ async function refreshClaude(record, credential, options = {}) {
   const refreshedToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
   if (refreshedToken !== "") next.refreshToken = refreshedToken;
   cachedClaude = next;
-  await persistClaudeFile(record, next);
+  await persistClaudeFile(record, next, burnedRefreshToken);
   return next;
 }
 

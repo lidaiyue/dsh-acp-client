@@ -14,7 +14,6 @@
  */
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 
 import { deferred, isObject, redact, sleep, textOf, trimmed } from "../util.js";
 import { FrameDecoder, MAX_FRAME_BYTES, StderrRing } from "./framing.js";
@@ -58,8 +57,6 @@ import {
   CANCEL_ACK_GRACE_MS,
   CANCEL_WAIT_MS,
   CODEBUDDY_POST_CANCEL_SETTLE_MS,
-  DEFAULT_ARGS,
-  DEFAULT_COMMAND,
   DEFAULT_PERMISSION_TIMEOUT_MS,
   INIT_TIMEOUT_MS,
   MAX_CHILD_SESSIONS,
@@ -81,6 +78,9 @@ import {
   resolveRuntimeConfig,
   unwrapUpdateParams
 } from "./runtime-helpers.js";
+
+const MAX_PENDING_INTERACTIONS = 128;
+const V2_IDLE_GRACE_MS = 250;
 
 export {
   DEFAULT_PERMISSION_TIMEOUT_MS,
@@ -162,6 +162,7 @@ export class AcpSessionRuntime {
     this.idleToolGraceMs = Number.isFinite(config.idleToolGraceMs) ? Math.max(0, Number(config.idleToolGraceMs)) : 1_500;
     this.idleQuietMs = Number.isFinite(config.idleQuietMs) ? Math.max(0, Number(config.idleQuietMs)) : 50;
     this.idleToolFallbackMs = Number.isFinite(config.idleToolFallbackMs) ? Math.max(0, Number(config.idleToolFallbackMs)) : 15_000;
+    this.v2IdleGraceMs = Number.isFinite(config.v2IdleGraceMs) ? Math.max(0, Number(config.v2IdleGraceMs)) : V2_IDLE_GRACE_MS;
     this.cancelAckGraceMs = Number.isFinite(config.cancelAckGraceMs) ? Math.max(0, Number(config.cancelAckGraceMs)) : CANCEL_ACK_GRACE_MS;
     this.postCancelSettleMs = Number.isFinite(config.postCancelSettleMs)
       ? Math.max(0, Number(config.postCancelSettleMs))
@@ -172,6 +173,9 @@ export class AcpSessionRuntime {
     this.permissionTimeoutMs = Number.isFinite(config.permissionTimeoutMs)
       ? Math.max(0, Number(config.permissionTimeoutMs))
       : DEFAULT_PERMISSION_TIMEOUT_MS;
+    this.configTimeoutMs = Number.isFinite(config.configTimeoutMs) && config.configTimeoutMs > 0
+      ? Number(config.configTimeoutMs)
+      : 15_000;
 
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
     this.onContextWindow = typeof hooks.onContextWindow === "function" ? hooks.onContextWindow : undefined;
@@ -207,6 +211,9 @@ export class AcpSessionRuntime {
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const workspace = await assertWorkspace(cwd);
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    if (this.busy && this.cwd !== null && this.cwd !== workspace) {
+      throw new WorkspaceError("busy", "a turn is already in progress");
+    }
     const result = await this.#ensureSession(workspace, { resume, persist });
     const grace = Number.isFinite(waitForCommandsMs) ? Math.max(0, Number(waitForCommandsMs)) : 0;
     if (grace > 0 && this.availableCommands === null && !this.exited) {
@@ -230,6 +237,9 @@ export class AcpSessionRuntime {
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     const workspace = await assertWorkspace(cwd);
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    if (this.busy && this.cwd !== null && this.cwd !== workspace) {
+      throw new WorkspaceError("busy", "a turn is already in progress");
+    }
     const result = await this.#ensureSession(workspace, { resume: true, persist: true });
     this.lastActivityAt = Date.now();
     return result;
@@ -350,22 +360,6 @@ export class AcpSessionRuntime {
     }
   }
 
-  /**
-   * Cancel a specific announced child subagent when it advertised `capabilities.cancel`.
-   */
-  cancelChildSession(childSessionId) {
-    const id = trimmed(childSessionId);
-    if (id === "") return false;
-    const info = this.childSessions.get(id);
-    if (!info || !info.cancellable) return false;
-    try {
-      this.#notify("session/cancel", { sessionId: id });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   async resolvePermission({ id, decision, optionId, answers } = {}) {
     const key = typeof id === "string" ? id : "";
     const entry = this.permissions.get(key);
@@ -477,7 +471,7 @@ export class AcpSessionRuntime {
     const useSetModel = this.modelSwitchMethod === "session/set_model" || this.configOptionSupported === false;
     if (!useSetModel) {
       try {
-        const result = await this.#request("session/set_config_option", this.#configOptionParams("model", id));
+        const result = await this.#request("session/set_config_option", this.#configOptionParams("model", id), this.configTimeoutMs);
         this.modelSwitchMethod = "session/set_config_option";
         this.configOptionSupported = true;
         this.lastActivityAt = Date.now();
@@ -490,7 +484,7 @@ export class AcpSessionRuntime {
       }
     }
 
-    const result = await this.#request("session/set_model", { sessionId: this.sessionId, model: id });
+    const result = await this.#request("session/set_model", { sessionId: this.sessionId, model: id }, this.configTimeoutMs);
     this.modelSwitchMethod = "session/set_model";
     this.lastActivityAt = Date.now();
     applyResult(result);
@@ -507,7 +501,7 @@ export class AcpSessionRuntime {
 
     const configId = this.thoughtConfigId || "thought_level";
     try {
-      const result = await this.#request("session/set_config_option", this.#configOptionParams(configId, value));
+      const result = await this.#request("session/set_config_option", this.#configOptionParams(configId, value), this.configTimeoutMs);
       this.configOptionSupported = true;
       const parsed = parseModelCatalog(result);
       this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(result), value);
@@ -570,7 +564,7 @@ export class AcpSessionRuntime {
     const sid = trimmed(sessionId) || this.sessionId || "";
     const tid = trimmed(terminalId);
     if (tid === "") return "";
-    const state = this.terminals.get(`${sid}::${tid}`) || this.terminals.get(`${this.sessionId || ""}::${tid}`);
+    const state = this.terminals.get(`${sid}::${tid}`);
     return state && typeof state.output === "string" ? state.output : "";
   }
 
@@ -625,19 +619,19 @@ export class AcpSessionRuntime {
     return false;
   }
 
-  dispose() {
+  dispose({ immediate = false } = {}) {
     this.disposed = true;
     try { if (this.backgroundJobs && typeof this.backgroundJobs.close === "function") this.backgroundJobs.close("session closed"); } catch {}
     this.backgroundJobs = null;
     this.onSessionEvent = undefined;
     this.#cancelWaiters("disposed", { notify: false });
     // Graceful ACP v2 session/close (best-effort, non-blocking) before SIGTERM.
-    if (this.generation === 2 && this.sessionId && this.child && !this.exited) {
+    if (!immediate && this.generation === 2 && this.sessionId && this.child && !this.exited) {
       try {
         this.#write({ jsonrpc: "2.0", id: this.nextId++, method: "session/close", params: { sessionId: this.sessionId } });
       } catch {}
     }
-    this.#killChild();
+    this.#killChild({ immediate });
   }
 
   #configOptionParams(configId, value) {
@@ -700,25 +694,56 @@ export class AcpSessionRuntime {
     });
   }
 
-  async #ensureSession(workspace, options = {}) {
-    const signal = options && options.signal;
-    const inflight = this._ensureInflight;
-    if (inflight && inflight.workspace === workspace) {
-      if (!signal) return inflight.promise;
-      if (signal.aborted) {
-        throw Object.assign(new Error("cancelled"), { code: "cancelled" });
-      }
-      return await new Promise((resolve, reject) => {
-        const onAbort = () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" }));
-        signal.addEventListener("abort", onAbort, { once: true });
-        inflight.promise.then(
-          (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
-          (err) => { signal.removeEventListener("abort", onAbort); reject(err); }
-        );
-      });
+  async #awaitWithSignal(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      throw Object.assign(new Error("cancelled"), { code: "cancelled" });
     }
-    const entry = { workspace, promise: null };
-    const promise = this.#ensureSessionOnce(workspace, options);
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error("cancelled"), { code: "cancelled" }));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
+        (err) => { signal.removeEventListener("abort", onAbort); reject(err); }
+      );
+    });
+  }
+
+  async #ensureSession(workspace, options = {}) {
+    const resume = Boolean(options && options.resume);
+    const persist = Boolean(options && options.persist);
+    const signal = options && options.signal;
+
+    while (this._ensureInflight !== null) {
+      if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+      const inflight = this._ensureInflight;
+      const compatible = inflight.workspace === workspace
+        && inflight.resume === resume
+        && (!persist || inflight.persist);
+      if (compatible) {
+        return await this.#awaitWithSignal(inflight.promise, signal);
+      }
+      // Serialize incompatible or cross-workspace startups: tear down a prior
+      // start for a different workspace and wait for it to finish before starting anew.
+      if (inflight.workspace !== workspace) {
+        if (this.busy) {
+          throw new WorkspaceError("busy", "a turn is already in progress");
+        }
+        inflight.superseded = true;
+        if (this.child !== null && !this.exited) {
+          try { this.#killChild(); } catch {}
+        }
+      }
+      await this.#awaitWithSignal(inflight.promise.catch(() => {}), signal);
+    }
+
+    if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    if (signal && signal.aborted) {
+      throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+    }
+
+    const entry = { workspace, resume, persist, superseded: false, promise: null };
+    const promise = this.#ensureSessionOnce(workspace, { resume, persist, signal, entry });
     entry.promise = promise;
     this._ensureInflight = entry;
     try {
@@ -745,9 +770,10 @@ export class AcpSessionRuntime {
     this.lastActivityAt = Date.now();
   }
 
-  async #ensureSessionOnce(workspace, { resume = false, persist = false, signal } = {}) {
+  async #ensureSessionOnce(workspace, { resume = false, persist = false, signal, entry } = {}) {
     const startedAt = Date.now();
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    if (entry && entry.superseded) throw Object.assign(new Error("cancelled"), { code: "cancelled" });
     if (this.child !== null && !this.exited && this._awaitingCancelAck !== null) {
       if (signal && signal.aborted) {
         throw Object.assign(new Error("cancelled"), { code: "cancelled" });
@@ -782,10 +808,17 @@ export class AcpSessionRuntime {
         throw Object.assign(new Error("cancelled"), { code: "cancelled" });
       }
       if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+      if (entry && entry.superseded) throw Object.assign(new Error("cancelled"), { code: "cancelled" });
       if (this._awaitingCancelAck !== null && !this.exited) this.#killChild();
     }
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
+    if (entry && entry.superseded) throw Object.assign(new Error("cancelled"), { code: "cancelled" });
     if (this.child !== null && !this.exited && this.cwd === workspace && this.sessionId) {
+      if (persist && this.sessionStore && typeof this.sessionStore.save === "function") {
+        try {
+          this.sessionStore.save(this.dshSessionId, this.agentId, { acpSessionId: this.sessionId, cwd: workspace });
+        } catch {}
+      }
       return this.sessionResult;
     }
 
@@ -794,8 +827,23 @@ export class AcpSessionRuntime {
       try { saved = this.sessionStore.get(this.dshSessionId, this.agentId); } catch {}
     }
 
-    if (this.child !== null) this.#killChild();
+    const throwIfSuperseded = () => {
+      if (this.disposed) {
+        try { this.#killChild(); } catch {}
+        throw new WorkspaceError("disposed", "disposed");
+      }
+      if (entry && entry.superseded) {
+        try { this.#killChild(); } catch {}
+        throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+      }
+    };
+
+    if (this.child !== null) {
+      if (this.busy && !this.exited) throw new WorkspaceError("busy", "a turn is already in progress");
+      this.#killChild();
+    }
     await this.#spawn(workspace);
+    throwIfSuperseded();
 
     let init;
     let initializeMs = 0;
@@ -807,6 +855,7 @@ export class AcpSessionRuntime {
       try { this.#killChild(); } catch {}
       throw err;
     }
+    throwIfSuperseded();
     const negotiated = negotiateInitialize(init);
     this.generation = negotiated.generation;
     this.loadSessionSupported = negotiated.loadSession;
@@ -844,6 +893,7 @@ export class AcpSessionRuntime {
           mcpServers: this.mcpServers
         }, INIT_TIMEOUT_MS);
         const sessionMs = Date.now() - sessionStartedAt;
+        throwIfSuperseded();
         this.cwd = workspace;
         const staged = this.pendingUpdates.take(reqId, saved.acpSessionId);
         for (const p of staged) this.#dispatchSessionUpdate(p, { fromStaging: true });
@@ -861,6 +911,7 @@ export class AcpSessionRuntime {
           replayWaitMs = Date.now() - waitStartedAt;
           if (timer !== undefined) clearTimeout(timer);
         }
+        throwIfSuperseded();
         this.replaying = false;
         this.replayCompleted.clear();
         if (this._replayDone === replayDone) this._replayDone = null;
@@ -886,7 +937,7 @@ export class AcpSessionRuntime {
         this.replaying = false;
         this.replayCompleted.clear();
         if (this._replayDone === replayDone) this._replayDone = null;
-        if (isCancelledError(err, signal)) {
+        if (this.disposed || isCancelledError(err, signal) || (entry && entry.superseded)) {
           try { this.#killChild(); } catch {}
           throw err;
         }
@@ -913,6 +964,10 @@ export class AcpSessionRuntime {
       this.pendingUpdates.finish(createReqId);
       try { this.#killChild(); } catch {}
       throw err;
+    }
+    if (this.disposed || (entry && entry.superseded)) {
+      this.pendingUpdates.finish(createReqId);
+      throwIfSuperseded();
     }
     const sessionId = trimmed(created && created.sessionId);
     if (sessionId === "") {
@@ -1000,6 +1055,9 @@ export class AcpSessionRuntime {
     let idleTimer;
     let toolFallbackTimer;
     let turnStarted = false;
+    let sawIdle = false;
+    let sawIdleReason;
+    let sawIdleUsage = null;
     let pendingIdleReason;
     // Root-only open tools: child session tools and backgrounded items MUST NOT block root idle.
     const rootOpenTools = new Set();
@@ -1118,6 +1176,9 @@ export class AcpSessionRuntime {
         }
         if (state && state !== "idle") {
           turnStarted = true;
+          sawIdle = false;
+          sawIdleReason = undefined;
+          sawIdleUsage = null;
           pendingIdleReason = undefined;
           clearIdleTimers();
         }
@@ -1138,7 +1199,14 @@ export class AcpSessionRuntime {
         const stateUsage = (isObject(parsed.usage) ? parsed.usage : null)
           || (isObject(update && update.usage) ? update.usage : null);
         if (state === "idle" && v2Idle !== undefined) {
-          if (!turnStarted && stop === "") return;
+          if (!turnStarted && stop === "") {
+            if (!isSessionReplaying) {
+              sawIdle = true;
+              sawIdleReason = undefined;
+              if (stateUsage !== null) sawIdleUsage = stateUsage;
+            }
+            return;
+          }
           if (stateUsage !== null) this.#noteStateUsage(stateUsage, record);
           considerIdle(stop || "end_turn");
           return;
@@ -1261,12 +1329,38 @@ export class AcpSessionRuntime {
         prompt
       });
       if (this._inflightPromptId === promptId) this._inflightPromptId = null;
-      if (result && typeof result.stopReason === "string") stopReason = result.stopReason;
+      const hasRpcStopReason = Boolean(result && typeof result.stopReason === "string" && result.stopReason !== "");
+      if (hasRpcStopReason) stopReason = result.stopReason;
       this.#notePromptUsage(result, record);
 
       if (this.generation === 2 && v2Idle !== undefined) {
         turnStarted = true;
-        stopReason = await v2Idle.promise;
+        if (!v2Idle.settled && sawIdle) {
+          if (sawIdleUsage !== null) this.#noteStateUsage(sawIdleUsage, record);
+          considerIdle(sawIdleReason || stopReason || "end_turn");
+        }
+        if (hasRpcStopReason && !v2Idle.settled) {
+          let graceTimer;
+          try {
+            const waited = await Promise.race([
+              v2Idle.promise.then((reason) => ({ settled: true, reason })),
+              new Promise((resolve) => {
+                graceTimer = setTimeout(() => resolve({ settled: false }), this.v2IdleGraceMs);
+                if (typeof graceTimer.unref === "function") graceTimer.unref();
+              })
+            ]);
+            if (waited.settled) {
+              stopReason = waited.reason;
+            } else if (rootOpenTools.size > 0 || pendingIdleReason !== undefined || idleTimer !== undefined || toolFallbackTimer !== undefined) {
+              if (pendingIdleReason === undefined) considerIdle(stopReason);
+              stopReason = await v2Idle.promise;
+            }
+          } finally {
+            if (graceTimer !== undefined) clearTimeout(graceTimer);
+          }
+        } else {
+          stopReason = await v2Idle.promise;
+        }
       }
       this._v2TurnActive = false;
       this.#clearCancelAck();
@@ -1511,7 +1605,7 @@ export class AcpSessionRuntime {
   }
 
   #onPermissionRequest(rpcId, params) {
-    if (typeof this._onPermission !== "function") {
+    if (typeof this._onPermission !== "function" || this.permissions.size >= MAX_PENDING_INTERACTIONS) {
       try { this.#respond(rpcId, cancelledOutcome()); } catch {}
       return;
     }
@@ -1552,7 +1646,7 @@ export class AcpSessionRuntime {
   }
 
   #onCodeBuddyQuestionRequest(rpcId, params) {
-    if (typeof this._onPermission !== "function") {
+    if (typeof this._onPermission !== "function" || this.permissions.size >= MAX_PENDING_INTERACTIONS) {
       try { this.#respond(rpcId, { outcome: "cancelled" }); } catch {}
       return;
     }
@@ -1604,7 +1698,7 @@ export class AcpSessionRuntime {
   }
 
   #onElicitationRequest(rpcId, params) {
-    if (typeof this._onPermission !== "function") {
+    if (typeof this._onPermission !== "function" || this.elicitations.size >= MAX_PENDING_INTERACTIONS) {
       try { this.#respond(rpcId, { action: "cancel" }); } catch {}
       return;
     }
@@ -1802,7 +1896,7 @@ export class AcpSessionRuntime {
     try { child.kill(sig); } catch {}
   }
 
-  #killChild() {
+  #killChild({ immediate = false } = {}) {
     this._spawnGen += 1;
     if (this._clearExitFallback) {
       try { this._clearExitFallback(); } catch {}
@@ -1849,6 +1943,10 @@ export class AcpSessionRuntime {
     try { child.stdout?.destroy(); } catch {}
     try { child.stderr?.destroy(); } catch {}
     if (child.exitCode !== null || child.signalCode !== null) return;
+    if (immediate) {
+      this.#signalChild(child, "SIGKILL");
+      return;
+    }
     this.#signalChild(child, "SIGTERM");
     const killer = setTimeout(() => this.#signalChild(child, "SIGKILL"), 1000);
     if (typeof killer.unref === "function") killer.unref();

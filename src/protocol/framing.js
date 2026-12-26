@@ -26,6 +26,8 @@ export class FrameDecoder {
     this.chunks = [];
     this.length = 0;
     this.scanned = 0;
+    this.scanChunkIdx = 0;
+    this.scanChunkBase = 0;
     this.mode = "unknown";
     this.onMessage = onMessage;
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_FRAME_BYTES;
@@ -78,17 +80,31 @@ export class FrameDecoder {
     }
     this.length = Math.max(0, this.length - n);
     this.scanned = Math.max(0, this.scanned - n);
+    this.scanChunkIdx = 0;
+    this.scanChunkBase = 0;
   }
 
   #indexOf(byteVal, from = 0) {
+    let idx = 0;
     let base = 0;
-    for (const chunk of this.chunks) {
+    if (from >= this.scanChunkBase && this.scanChunkIdx < this.chunks.length) {
+      idx = this.scanChunkIdx;
+      base = this.scanChunkBase;
+    }
+    for (; idx < this.chunks.length; idx++) {
+      const chunk = this.chunks[idx];
       if (base + chunk.length > from) {
         const at = chunk.indexOf(byteVal, Math.max(0, from - base));
-        if (at !== -1) return base + at;
+        if (at !== -1) {
+          this.scanChunkIdx = idx;
+          this.scanChunkBase = base;
+          return base + at;
+        }
       }
       base += chunk.length;
     }
+    this.scanChunkIdx = Math.max(0, this.chunks.length - 1);
+    this.scanChunkBase = Math.max(0, base - (this.chunks.length > 0 ? this.chunks[this.chunks.length - 1].length : 0));
     return -1;
   }
 
@@ -96,6 +112,8 @@ export class FrameDecoder {
     this.chunks = [];
     this.length = 0;
     this.scanned = 0;
+    this.scanChunkIdx = 0;
+    this.scanChunkBase = 0;
     this.mode = "unknown";
     if (this.onOverflow) this.onOverflow(message);
   }
@@ -249,6 +267,6 @@ export class StderrRing {
     const raw = this.chunks.join("");
     const bounded = raw.length > STDERR_MAX ? raw.slice(-STDERR_MAX) : raw;
     const lines = bounded.split(/\r?\n/).filter((line) => line.trim() !== "");
-    return this.redactFn(lines.slice(-STDERR_LINES).join("\n"));
+    return this.redactFn(lines.slice(-STDERR_LINES).join("\n"), { fromEnd: true });
   }
 }

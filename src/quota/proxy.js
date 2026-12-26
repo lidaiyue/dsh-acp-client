@@ -13,6 +13,7 @@ const MAX_AGENTS = 16;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const ENV_KEYS = ["DSH_QUOTA_PROXY", "HTTPS_PROXY", "https_proxy"];
 const idleBoundSockets = new WeakSet();
+const noop = () => {};
 
 export function resolveProxyUrl(env = process.env) {
   for (const key of ENV_KEYS) {
@@ -113,6 +114,19 @@ function connectTunnel(proxy, authority, signal) {
       finish(reject, error);
     });
     req.on("connect", (res, socket, head) => {
+      // Immediately attach error/close listeners before resolving so a proxy TCP RST
+      // during async handoff cannot become an unhandled 'error' event and crash the host.
+      let handoffError = null;
+      let handoffClosed = false;
+      const onHandoffError = (error) => {
+        if (handoffError === null) handoffError = error;
+      };
+      const onHandoffClose = () => {
+        handoffClosed = true;
+      };
+      socket.on("error", onHandoffError);
+      socket.once("close", onHandoffClose);
+
       if (settled) {
         socket.destroy();
         return;
@@ -126,6 +140,15 @@ function connectTunnel(proxy, authority, signal) {
       // 必须先 pause 再立刻 unshift，防止在切入 exchange 之前丢字节或被提前到来的 FIN 截断。
       socket.pause();
       if (head && head.length > 0) socket.unshift(head);
+      socket.__dshHandoff = {
+        get error() { return handoffError; },
+        get closed() { return handoffClosed; },
+        detach() {
+          socket.removeListener("error", onHandoffError);
+          socket.removeListener("close", onHandoffClose);
+          delete socket.__dshHandoff;
+        },
+      };
       finish(resolve, socket);
     });
     req.on("timeout", () => req.destroy(new Error("quota proxy CONNECT timed out")));
@@ -285,6 +308,8 @@ class ProxiedHttpsAgent extends https.Agent {
     let rawSocket;
     let tlsSocket;
     let handshakeTimer;
+    let cleanupEarlyListeners = () => {};
+    let cleanupErrorListeners = () => {};
     let unbindAbort = () => {};
     let releaseSlot = () => {};
 
@@ -292,24 +317,51 @@ class ProxiedHttpsAgent extends https.Agent {
       if (settled) return;
       settled = true;
       clearTimeout(handshakeTimer);
+      cleanupEarlyListeners();
       unbindAbort();
       releaseSlot();
-      if (error) callback(error);
-      else callback(null, socket);
+      if (error) {
+        // Keep a noop error listener on dying sockets so deferred TLS errors
+        // (e.g. TLSSocket.onConnectEnd in nextTick) can never become uncaught exceptions.
+        rawSocket?.on("error", noop);
+        tlsSocket?.on("error", noop);
+        cleanupErrorListeners();
+        callback(error);
+      } else {
+        callback(null, socket);
+        cleanupErrorListeners();
+      }
     };
 
     runTrackedTunnel(this, callerSignal, (error) => settle(error), (signal, release) => {
       releaseSlot = release;
       unbindAbort = bindSignal(signal, (error) => {
-        tlsSocket?.destroy(error);
-        rawSocket?.destroy(error);
+        cleanupEarlyListeners();
+        rawSocket?.on("error", noop);
+        tlsSocket?.on("error", noop);
+        tlsSocket?.destroy();
+        rawSocket?.destroy();
         settle(error);
       });
 
       connectTunnel(this.proxy, authority, signal).then((raw) => {
         rawSocket = raw;
+        const handoff = raw.__dshHandoff;
         if (settled) {
+          raw.on("error", noop);
+          handoff?.detach();
           raw.destroy();
+          return;
+        }
+        if (handoff?.error || handoff?.closed || raw.destroyed || raw.readableEnded) {
+          const earlyError = handoff?.error || Object.assign(
+            new Error("quota proxy tunnel closed before TLS handshake"),
+            { code: "ECONNRESET" },
+          );
+          raw.on("error", noop);
+          handoff?.detach();
+          raw.destroy();
+          settle(earlyError);
           return;
         }
         const servername = stripBrackets(options.servername || options.host || "");
@@ -320,22 +372,63 @@ class ProxiedHttpsAgent extends https.Agent {
         if (servername !== "" && net.isIP(servername) === 0) {
           tlsOptions.servername = servername;
         }
-        const socket = tls.connect(tlsOptions);
+        let socket;
+        try {
+          socket = tls.connect(tlsOptions);
+        } catch (error) {
+          raw.on("error", noop);
+          handoff?.detach();
+          raw.destroy();
+          settle(error);
+          return;
+        }
         tlsSocket = socket;
+        const onEarlyClose = () => {
+          const error = new Error("quota proxy TLS handshake closed prematurely");
+          error.code = "ECONNRESET";
+          raw.on("error", noop);
+          socket.on("error", noop);
+          socket.destroy();
+          raw.destroy();
+          settle(error);
+        };
+        const onSocketError = (error) => {
+          raw.on("error", noop);
+          socket.on("error", noop);
+          socket.destroy();
+          raw.destroy();
+          settle(error);
+        };
+        cleanupEarlyListeners = () => {
+          raw.removeListener("close", onEarlyClose);
+          raw.removeListener("end", onEarlyClose);
+          socket.removeListener("close", onEarlyClose);
+          socket.removeListener("end", onEarlyClose);
+        };
+        cleanupErrorListeners = () => {
+          raw.removeListener("error", onSocketError);
+          socket.removeListener("error", onSocketError);
+        };
+        raw.on("error", onSocketError);
+        handoff?.detach();
+        socket.on("error", onSocketError);
+        raw.once("close", onEarlyClose);
+        raw.once("end", onEarlyClose);
+        socket.once("close", onEarlyClose);
+        socket.once("end", onEarlyClose);
+
         handshakeTimer = setTimeout(() => {
           const error = new Error("quota proxy TLS handshake timed out");
           error.code = "ETIMEDOUT";
-          socket.destroy(error);
-          raw.destroy(error);
+          raw.on("error", noop);
+          socket.on("error", noop);
+          socket.destroy();
+          raw.destroy();
           settle(error);
         }, TIMEOUT_MS);
         handshakeTimer.unref?.();
-        raw.resume();
         socket.once("secureConnect", () => settle(null, socket));
-        socket.once("error", (error) => {
-          raw.destroy();
-          settle(error);
-        });
+        raw.resume();
       }, (error) => settle(error));
     });
   }
@@ -373,17 +466,33 @@ class ProxiedHttpAgent extends http.Agent {
     runTrackedTunnel(this, callerSignal, (error) => settle(error), (signal, release) => {
       releaseSlot = release;
       unbindAbort = bindSignal(signal, (error) => {
-        rawSocket?.destroy(error);
+        rawSocket?.on("error", noop);
+        rawSocket?.destroy();
         settle(error);
       });
 
       connectTunnel(this.proxy, authority, signal).then((raw) => {
         rawSocket = raw;
+        const handoff = raw.__dshHandoff;
         if (settled) {
+          raw.on("error", noop);
+          handoff?.detach();
           raw.destroy();
           return;
         }
+        if (handoff?.error || handoff?.closed || raw.destroyed || raw.readableEnded) {
+          const earlyError = handoff?.error || Object.assign(
+            new Error("quota proxy tunnel closed prematurely"),
+            { code: "ECONNRESET" },
+          );
+          raw.on("error", noop);
+          handoff?.detach();
+          raw.destroy();
+          settle(earlyError);
+          return;
+        }
         settle(null, raw);
+        handoff?.detach();
         // CONNECT 200 可能和上游响应粘在同一个包里；等客户端把解析器挂上后再恢复读取。
         setImmediate(() => {
           if (!raw.destroyed) raw.resume();

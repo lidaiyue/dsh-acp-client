@@ -67,6 +67,59 @@ let cliInflight;
 let cachedHttp;
 let httpInflight;
 
+const OS_ENV_ALLOW = [
+  /^PATH$/i,
+  /^HOME$/i,
+  /^USER$/i,
+  /^LOGNAME$/i,
+  /^SHELL$/i,
+  /^TMPDIR$/i,
+  /^TEMP$/i,
+  /^TMP$/i,
+  /^LANG$/i,
+  /^LC_[A-Z0-9_]+$/i,
+  /^TZ$/i,
+  /^XDG_[A-Z_]+$/i,
+  /^SystemRoot$/i,
+  /^SystemDrive$/i,
+  /^COMSPEC$/i,
+  /^PATHEXT$/i,
+  /^USERPROFILE$/i,
+  /^APPDATA$/i,
+  /^LOCALAPPDATA$/i,
+  /^PROGRAMDATA$/i,
+  /^PROGRAMFILES(?:\(X86\))?$/i,
+  /^HOMEDRIVE$/i,
+  /^HOMEPATH$/i,
+];
+
+const AGY_ENV_ALLOW = [
+  ...OS_ENV_ALLOW,
+  /^NODE_EXTRA_CA_CERTS$/i,
+  /^HTTPS?_PROXY$/i,
+  /^ALL_PROXY$/i,
+  /^NO_PROXY$/i,
+  /^(?:AGY|ANTIGRAVITY|GOOGLE|GEMINI)_/i,
+];
+
+export function agySubprocessEnv(source = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(source || {})) {
+    if (value === undefined) continue;
+    if (AGY_ENV_ALLOW.some((re) => re.test(key))) env[key] = value;
+  }
+  return env;
+}
+
+function minimalOsEnv(source = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(source || {})) {
+    if (value === undefined) continue;
+    if (OS_ENV_ALLOW.some((re) => re.test(key))) env[key] = value;
+  }
+  return env;
+}
+
 /**
  * 跑一个短命令并保证在 `timeout` 后 settle：
  * execFile 自带的 timeout 只发 SIGTERM，且要等 stdio 全部关闭才回调；
@@ -91,6 +144,7 @@ export function run(command, args, options = {}) {
     try {
       child = execFile(command, args, {
         maxBuffer: 1024 * 1024,
+        env: agySubprocessEnv(process.env),
         ...execOptions,
         timeout: 0,
       }, (error, stdout) => {
@@ -209,6 +263,7 @@ export async function loadFromCli(runner = run, candidates = agyCandidates()) {
         timeout: CLI_TIMEOUT_MS,
         maxBuffer: 8 * 1024 * 1024,
         cwd: tmpdir(),
+        env: agySubprocessEnv(process.env),
       });
     } catch (error) {
       lastError = error;
@@ -288,7 +343,9 @@ async function readKeychainCredential() {
   if (process.platform !== "darwin") return undefined;
   let text;
   try {
-    text = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"]);
+    text = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"], {
+      env: minimalOsEnv(process.env),
+    });
   } catch {
     return undefined;
   }
@@ -308,7 +365,7 @@ async function readCredential() {
   return readKeychainCredential();
 }
 
-export async function refreshAccess(credential, fetcher, env = process.env) {
+export async function refreshAccess(credential, fetcher, env = process.env, now = () => Date.now()) {
   if (credential.refreshToken === undefined) {
     throw refreshError("Antigravity session expired — open agy to sign in again", "auth");
   }
@@ -344,7 +401,7 @@ export async function refreshAccess(credential, fetcher, env = process.env) {
   const next = {
     ...credential,
     accessToken,
-    expiresAtMs: Date.now() + expiresIn * 1000,
+    expiresAtMs: now() + expiresIn * 1000,
     originRefreshToken: credential.originRefreshToken ?? credential.refreshToken,
   };
   const refreshedToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
@@ -394,8 +451,20 @@ export function parseQuotaSummary(body) {
   return windows;
 }
 
-/** Gemini 组：`retrieveUserQuota` 里 Gemini 模型最紧的那条 5 小时余额。 */
-export function parseGeminiQuota(body) {
+/** 超过 6 小时后才重置的 Gemini 桶视为周限额（5h 窗口含时钟偏差不会超过 6 小时）。 */
+const FIVE_HOUR_MAX_MS = 6 * 60 * 60 * 1000;
+const REAL_CLOCK_EPOCH_MS = Date.UTC(2000, 0, 1);
+
+function inferGeminiWindowKind(resetsAtMs, nowMs) {
+  if (typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs > REAL_CLOCK_EPOCH_MS
+    && typeof resetsAtMs === "number" && Number.isFinite(resetsAtMs)) {
+    return resetsAtMs - nowMs > FIVE_HOUR_MAX_MS ? "week" : "5h";
+  }
+  return "5h";
+}
+
+/** Gemini 组：`retrieveUserQuota` 里 Gemini 模型最紧的那条当前瓶颈余额（可能是 5h 或周限额）。 */
+export function parseGeminiQuota(body, nowMs = Date.now()) {
   const buckets = body && Array.isArray(body.buckets) ? body.buckets : [];
   let best;
   for (const bucket of buckets) {
@@ -411,14 +480,14 @@ export function parseGeminiQuota(body) {
   }
   if (best === undefined) return undefined;
   return {
-    kind: "5h",
+    kind: inferGeminiWindowKind(best.resetsAtMs, nowMs),
     remainingPercent: clampPercent(best.fraction * 100),
     resetsAtMs: best.resetsAtMs,
     group: "Gemini",
   };
 }
 
-async function loadFromHttp(fetcher) {
+async function loadFromHttp(fetcher, now = () => Date.now()) {
   const stored = await readCredential().catch(() => undefined);
   let credential = selectCredential(stored, cachedCredential);
   if (credential === undefined) {
@@ -434,7 +503,7 @@ async function loadFromHttp(fetcher) {
     if (refreshAttempted) return false;
     refreshAttempted = true;
     try {
-      credential = await refreshAccess(credential, fetcher);
+      credential = await refreshAccess(credential, fetcher, process.env, now);
       return true;
     } catch (error) {
       lastRefreshError = error;
@@ -442,7 +511,7 @@ async function loadFromHttp(fetcher) {
     }
   };
   if (credential.refreshToken !== undefined && credential.expiresAtMs !== undefined
-    && credential.expiresAtMs - Date.now() <= REFRESH_SKEW_MS) {
+    && credential.expiresAtMs - now() <= REFRESH_SKEW_MS) {
     // 刷新失败但旧 token 可能还没过期，继续试一次。
     await tryRefresh();
   }
@@ -474,7 +543,7 @@ async function loadFromHttp(fetcher) {
     };
   }
   const windows = parseQuotaSummary(summary.body);
-  const gemini = userQuota && userQuota.ok ? parseGeminiQuota(userQuota.body) : undefined;
+  const gemini = userQuota && userQuota.ok ? parseGeminiQuota(userQuota.body, now()) : undefined;
   if (gemini !== undefined) windows.unshift(gemini);
   if (windows.length === 0) return { status: "error", message: "no quota windows returned" };
   return { status: "ok", windows };
@@ -522,7 +591,7 @@ function loadFastHttp(fetcher, now, useCache) {
   }
   if (httpInflight !== undefined) return httpInflight;
   const pending = Promise.resolve()
-    .then(() => loadFromHttp(fetcher))
+    .then(() => loadFromHttp(fetcher, now))
     .then((value) => {
       cachedHttp = { value, at: now() };
       return value;
@@ -543,15 +612,37 @@ function cachedCliFresh(now, ttl) {
   return cachedCli !== undefined && now >= cachedCli.at && now - cachedCli.at < ttl;
 }
 
-/** HTTP 快速结果没有 Gemini 周限额；缓存里有就拼上，避免 pending 期间主显示来回跳。 */
-function withCachedGeminiWeekly(windows) {
-  if (!Array.isArray(windows) || !cachedCli || !cachedCli.value || !Array.isArray(cachedCli.value.windows)) {
-    return windows;
+/**
+ * HTTP 快速结果只带 Gemini 当前更紧的那一条窗口（可能是 `week` 也可能是 `5h`）；
+ * 从最近一次 CLI 缓存里只补「缺失的那一种窗口」，不拿旧缓存覆盖新鲜 HTTP 数据，
+ * 同时保持 Gemini 组内「周在前、5 小时在后」并跳过已过重置时间的过期缓存。
+ */
+function withCachedGeminiWindows(windows, nowMs) {
+  if (!Array.isArray(windows)) return windows;
+  const freshGemini = windows.filter((item) => item && item.group === "Gemini");
+  const rest = windows.filter((item) => !(item && item.group === "Gemini"));
+  const freshByKind = new Map();
+  for (const item of freshGemini) {
+    if (item.kind && !freshByKind.has(item.kind)) freshByKind.set(item.kind, item);
   }
-  const weekly = cachedCli.value.windows.filter((item) => item && item.group === "Gemini" && item.kind === "week");
-  if (weekly.length === 0) return windows;
-  const rest = windows.filter((item) => !(item && item.group === "Gemini" && item.kind === "week"));
-  return [...weekly, ...rest];
+  const cachedByKind = new Map();
+  if (cachedCli && cachedCli.value && Array.isArray(cachedCli.value.windows)) {
+    const checkExpiry = typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs > REAL_CLOCK_EPOCH_MS;
+    for (const item of cachedCli.value.windows) {
+      if (!item || item.group !== "Gemini" || !item.kind) continue;
+      if (checkExpiry && typeof item.resetsAtMs === "number" && item.resetsAtMs <= nowMs) continue;
+      if (!cachedByKind.has(item.kind)) cachedByKind.set(item.kind, item);
+    }
+  }
+  const mergedGemini = [];
+  for (const kind of ["week", "5h"]) {
+    const pick = freshByKind.get(kind) ?? cachedByKind.get(kind);
+    if (pick !== undefined) mergedGemini.push(pick);
+  }
+  for (const item of freshGemini) {
+    if (item.kind !== "week" && item.kind !== "5h") mergedGemini.push(item);
+  }
+  return [...mergedGemini, ...rest];
 }
 
 /**
@@ -584,8 +675,8 @@ export async function loadAgy(fetcher = fetch, now = () => Date.now(), cliLoader
   }
   if (fast !== undefined && fast.status === "ok") {
     cliLastError = undefined;
-    const windows = withCachedGeminiWeekly(fast.windows);
     const current = now();
+    const windows = withCachedGeminiWindows(fast.windows, current);
     const coolingDown = cliFailedAt !== 0 && current >= cliFailedAt && current - cliFailedAt < CLI_FAILURE_COOLDOWN_MS;
     if (needCli && cliInflight !== undefined && (force || !coolingDown)) {
       return { ...fast, windows, partial: true };
@@ -600,7 +691,12 @@ export async function loadAgy(fetcher = fetch, now = () => Date.now(), cliLoader
     : undefined;
   if (fast !== undefined && fast.status === "error") {
     const base = fast.message || "quota unavailable";
-    return { status: "error", message: cliReason === undefined ? base : `${base} (CLI: ${cliReason})` };
+    return {
+      status: "error",
+      message: cliReason === undefined ? base : `${base} (CLI: ${cliReason})`,
+      ...(fast.statusCode !== undefined ? { statusCode: fast.statusCode } : {}),
+      ...(fast.retryAfterMs !== undefined ? { retryAfterMs: fast.retryAfterMs } : {}),
+    };
   }
   return fast;
 }

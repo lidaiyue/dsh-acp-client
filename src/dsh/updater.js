@@ -99,9 +99,62 @@ export function detectPackageManager(binRealpath) {
   return "native";
 }
 
+function parseIpv4Octets(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const octets = m.slice(1).map((p) => Number(p));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function normalizeHostForIpCheck(hostname) {
+  const raw = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (raw === "") return "";
+  // Strip IPv6 zone ID if present (e.g. fe80::1%eth0) and trailing DNS dot(s) (e.g. localhost.)
+  const host = raw.split("%")[0].replace(/\.+$/, "");
+  // Normalize IPv4-mapped IPv6 in dotted form: ::ffff:127.0.0.1
+  const mappedDotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+  if (mappedDotted) return mappedDotted[1];
+  // Normalize IPv4-mapped IPv6 in hex form (WHATWG URL normalizes ::ffff:127.0.0.1 to ::ffff:7f00:1)
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return host;
+}
+
 function isLoopbackHost(hostname) {
-  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  const host = normalizeHostForIpCheck(hostname);
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1") return true;
+  const v4 = parseIpv4Octets(host);
+  return v4 !== null && v4[0] === 127;
+}
+
+function isPrivateOrLoopbackHost(hostname) {
+  const host = normalizeHostForIpCheck(hostname);
+  if (host === "") return false;
+  if (isLoopbackHost(host) || host === "::") return true;
+  const v4 = parseIpv4Octets(host);
+  if (v4 !== null) {
+    const [a, b] = v4;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  }
+  // IPv6 ULA (fc00::/7 -> fc/fd prefix) and link-local (fe80::/10 -> fe8..feb prefix)
+  if (host.includes(":")) {
+    const first = host.split(":")[0];
+    if (/^[0-9a-f]{4}$/.test(first)) {
+      const val = parseInt(first, 16);
+      if ((val & 0xfe00) === 0xfc00) return true;
+      if ((val & 0xffc0) === 0xfe80) return true;
+    }
+  }
+  return false;
 }
 
 function isAllowedUrl(raw) {
@@ -551,8 +604,8 @@ export class AcpUpdater {
       if (curUrl.protocol === "https:" && nextParsed.protocol !== "https:") {
         throw new Error("disallowed protocol downgrade on redirect");
       }
-      if (!isLoopbackHost(curUrl.hostname) && isLoopbackHost(nextParsed.hostname)) {
-        throw new Error("disallowed redirect to loopback");
+      if (!isPrivateOrLoopbackHost(curUrl.hostname) && isPrivateOrLoopbackHost(nextParsed.hostname)) {
+        throw new Error("disallowed redirect to private or loopback host");
       }
       return this.#fetchJson(nextParsed.href, timeoutMs, redirectsLeft - 1);
     }
@@ -919,6 +972,7 @@ export class AcpUpdater {
     return {
       checkedAt: report.checkedAt,
       availableCount: report.availableCount,
+      ...(report.partial === true ? { partial: true } : {}),
       updating: [...this.updating],
       items: report.items.map((item) => ({ ...item }))
     };
@@ -956,6 +1010,7 @@ export class AcpUpdater {
       const singleReport = {
         checkedAt,
         availableCount: updatedItem.updateAvailable === true ? 1 : 0,
+        partial: true,
         items: [updatedItem]
       };
       return this.#formatReport(singleReport);
@@ -1065,7 +1120,8 @@ export class AcpUpdater {
       const rollback = async () => {
         await this.#exec("git", ["reset", "--hard", oldHead], {
           cwd: this.pluginRoot,
-          timeoutMs: 10_000
+          timeoutMs: 10_000,
+          signal: AbortSignal.timeout(10_000)
         });
       };
 
@@ -1099,7 +1155,8 @@ export class AcpUpdater {
             : ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"];
           const recoverRes = await this.#exec("npm", recoverArgs, {
             cwd: this.pluginRoot,
-            timeoutMs: UPDATE_TIMEOUT_MS
+            timeoutMs: UPDATE_TIMEOUT_MS,
+            signal: AbortSignal.timeout(UPDATE_TIMEOUT_MS)
           });
           const recoverFailed = recoverRes.status !== 0 || Boolean(recoverRes.error) || Boolean(recoverRes.timedOut);
           const baseMsg = npmRes.timedOut ? "安装依赖超时，已回滚到更新前提交" : "安装依赖失败，已回滚到更新前提交";
