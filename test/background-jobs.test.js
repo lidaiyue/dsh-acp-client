@@ -863,3 +863,21 @@ test("BackgroundJobs preserves numeric exitCode on JobOutcome, avoids echoing la
     assert.equal(grokRec.outcome.detail, "exit code: 1");
   });
 });
+
+test("BackgroundJobs treats v0.4 'session stopped' kill reason as teardown even for non-cancellable jobs", async () => {
+  const jobs = createMemoryJobs();
+  const host = { agentId: "claude", sessionId: "root" };
+  const bridge = attachBackgroundJobs(host, { jobs, owner: "dsh-1" });
+
+  // Non-cancellable tool_call background job (no cancel capability).
+  feed(bridge, {
+    sessionUpdate: "state_update",
+    state: "running",
+    background: [{ type: "tool_call", toolCallId: "tc-nc", title: "long build" }]
+  });
+  const rec = [...jobs.records.values()][0];
+  assert.ok(rec, "job should be registered");
+  assert.doesNotThrow(() => jobs.kill(rec.id, "dsh-1", "session stopped"));
+  await flush();
+  assert.equal(rec.status, "killed");
+});

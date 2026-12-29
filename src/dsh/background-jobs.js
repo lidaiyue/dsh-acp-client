@@ -29,6 +29,7 @@ const TEARDOWN_REASONS = new Set([
   "owner disposed",
   "jobs service disposed",
   "session archived",
+  "session stopped",
   "session closed"
 ]);
 

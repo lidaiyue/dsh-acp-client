@@ -1494,23 +1494,39 @@ window.__ModuleLoader__.load({
       return path.split("/").map((seg) => encodeURIComponent(seg).replace(/%3A/gi, ":")).join("/");
     }
 
-    function fileAddressFor(sessionId, cwd, filePath) {
+    function fileAddressFor(sessionId, cwd, filePath, hostId) {
       const normalized = normalizeSlashPath(filePath);
       if (hasDotDotSegment(normalized)) return undefined;
       if (typeof sessionId !== "string" || sessionId === "") {
         return "dsh-resource://file/absolute/" + encodePath(normalized.replace(/^\/+/, ""));
       }
-      const isAbs = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized);
+      const isAbs = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized) || normalized.startsWith("//");
       const encSid = encodeURIComponent(sessionId).replace(/%3A/gi, ":");
-      if (!isAbs) return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized.replace(/^(?:\.\/)+/, ""));
-      const root = typeof cwd === "string" && cwd.trim() !== ""
-        ? normalizeSlashPath(cwd).replace(/\/+$/, "")
-        : "";
-      if (root !== "" && normalized === root) return "dsh-resource://file/session/" + encSid + "/";
-      if (root !== "" && normalized.startsWith(root + "/")) {
-        return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized.slice(root.length + 1));
+      let target = normalized;
+      if (!isAbs) {
+        const clean = normalized.replace(/^(?:\.\/)+/, "");
+        const root = typeof cwd === "string" && cwd.trim() !== ""
+          ? normalizeSlashPath(cwd).replace(/\/+$/, "")
+          : "";
+        target = root !== "" ? (clean !== "" ? root + "/" + clean : root) : clean;
       }
-      return "dsh-resource://file/session/" + encSid + "/" + encodePath(normalized);
+      const query = typeof hostId === "string" && hostId !== "" ? "?host=" + encodeURIComponent(hostId) : "";
+      return "dsh-resource://file/session/" + encSid + "/" + encodePath(target) + query;
+    }
+
+    function sessionHostOf(sessions, sessionId) {
+      if (!sessions || typeof sessions.get !== "function" || typeof sessionId !== "string" || sessionId === "") return undefined;
+      try {
+        const live = sessions.get(sessionId);
+        const face = live && live.projections && typeof live.projections.faceOf === "function"
+          ? live.projections.faceOf("workingDirectoryHost")
+          : undefined;
+        const host = face && typeof face.getSnapshot === "function" ? face.getSnapshot() : undefined;
+        if (host && typeof host === "object" && typeof host.id === "string" && host.id !== "") {
+          return { id: host.id, cwd: typeof host.cwd === "string" ? host.cwd : undefined };
+        }
+      } catch {}
+      return undefined;
     }
 
     function activeSessionOf(ctx, sidebarRight) {
@@ -1532,7 +1548,9 @@ window.__ModuleLoader__.load({
       let snap;
       try { snap = sessions && sessions.list && typeof sessions.list.getSnapshot === "function" ? sessions.list.getSnapshot() : undefined; } catch {}
       const entry = sessionId !== undefined && snap && snap.byId ? snap.byId[sessionId] : undefined;
-      return { id: sessionId, cwd: entry && typeof entry.cwd === "string" ? entry.cwd : undefined };
+      const host = sessionHostOf(sessions, sessionId);
+      const cwd = (host && host.cwd) || (entry && typeof entry.cwd === "string" ? entry.cwd : undefined);
+      return { id: sessionId, cwd, hostId: host ? host.id : undefined };
     }
 
     function bindFileLinkClicks(ctx, doc) {
@@ -1549,7 +1567,7 @@ window.__ModuleLoader__.load({
         const sidebarRight = serviceOf(ctx, "sidebarRight");
         if (!sidebarRight || typeof sidebarRight.openResource !== "function") return;
         const session = activeSessionOf(ctx, sidebarRight);
-        const address = fileAddressFor(session.id, session.cwd, parsed.path);
+        const address = fileAddressFor(session.id, session.cwd, parsed.path, session.hostId);
         if (!address) return;
         try {
           if (parsed.line === undefined) sidebarRight.openResource(address);

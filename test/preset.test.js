@@ -344,3 +344,73 @@ test("DSH 0.3 compaction guard skips ACP agents while preserving standard compac
   assert.deepEqual(await engine.compactIfNeeded(acpAgent), { shadowedSeqs: [1] });
   assert.deepEqual(calls.at(-1), ["if-needed", "acp-1"]);
 });
+
+test("apply() listens to workspace/session-stop and immediately releases matching ACP sessions", () => {
+  const listeners = new Map();
+  const released = [];
+  const runtimeKey = Symbol.for("dsh-acp-client.runtime.v1");
+  const rootSym = Symbol.for("cordis.root");
+  const fakeDirector = {
+    updateConfig() {},
+    release(id) { released.push(["director", id]); },
+    dispose() {}
+  };
+  const fakeTurnRegistry = {
+    turns: new Map(),
+    get() { return undefined; },
+    release(id) { released.push(["turn", id]); }
+  };
+  const fakeCommandStore = {
+    record() {},
+    releaseSession(id) { released.push(["cmd", id]); }
+  };
+  const builtinKey = BUILTIN_AGENTS.map((a) => a.id).join(",");
+  const host = {
+    [runtimeKey]: {
+      director: fakeDirector,
+      turnRegistry: fakeTurnRegistry,
+      commandStore: fakeCommandStore,
+      updater: null,
+      boundAgents: new Map(),
+      builtinKey,
+      owners: 1,
+      finalized: false,
+      detachTimer: null,
+      onFinalize: new Set()
+    }
+  };
+  let cleanup;
+  const ctx = {
+    [rootSym]: host,
+    logger: { info() {}, warn() {}, error() {} },
+    effect(fn) { const res = fn(); if (typeof res === "function") cleanup = res; },
+    emit() {},
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.includes("agents")) {
+        cb({
+          agents: { list: () => [], get: () => undefined },
+          effect(fn) { const res = fn(); if (typeof res === "function") cleanup = res; },
+          on(event, listener) {
+            listeners.set(event, listener);
+            return () => { if (listeners.get(event) === listener) listeners.delete(event); };
+          },
+          get: () => undefined
+        });
+      }
+    }
+  };
+  apply(ctx, {});
+  const stopListener = listeners.get("workspace/session-stop");
+  assert.equal(typeof stopListener, "function", "workspace/session-stop listener must be registered");
+  stopListener({ sessionIds: ["s1", "s2"] });
+  assert.deepEqual(released, [
+    ["turn", "s1"], ["cmd", "s1"], ["director", "s1"],
+    ["turn", "s2"], ["cmd", "s2"], ["director", "s2"]
+  ]);
+  released.length = 0;
+  // v0.3 single-session fallback shape
+  stopListener({ sessionId: "s3" });
+  assert.deepEqual(released, [["turn", "s3"], ["cmd", "s3"], ["director", "s3"]]);
+  if (typeof cleanup === "function") cleanup();
+  assert.equal(listeners.has("workspace/session-stop"), false);
+});

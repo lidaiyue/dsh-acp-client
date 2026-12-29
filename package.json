@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/index.js",
     "./client": "./src/client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*": "./locale/*"
   },
   "scripts": {
     "test": "node --test test/*.test.js"
@@ -18,9 +19,12 @@
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
-    "LICENSE"
+    "LICENSE",
+    "icon.svg",
+    "locale"
   ],
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -48,7 +52,8 @@
     "url": "https://github.com/lidaiyue/dsh-acp-client/issues"
   },
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22.19.0",
+    "dsh": "^0.1.5-rc.2 || ^0.2.0-rc.1 || ^0.3.0-rc.1 || ^0.4.0-rc.1"
   },
   "keywords": [
     "dsh",
@@ -81,9 +86,10 @@
   "peerDependencies": {
     "react": "^18.2.0 || ^19.3.1",
     "react-dom": "^18.2.0 || ^19.3.1",
-    "@deepseek-ai/dsh-llm": "^0.1.5-rc.2 || ^0.2.0-rc.1 || ^0.3.0-rc.1"
+    "@deepseek-ai/dsh-llm": "^0.1.5-rc.2 || ^0.2.0-rc.1 || ^0.3.0-rc.1 || ^0.4.0-rc.1"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.9.1"
-  }
+  },
+  "icon": "./icon.svg"
 }

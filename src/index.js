@@ -676,21 +676,33 @@ export function apply(ctx, config = {}) {
         requestPrewarm(director, config, agent, preset, sessionId);
       });
 
+      const releaseSession = (id) => {
+        if (id === undefined || id === null || id === "") return;
+        const stop = selections.get(id);
+        if (typeof stop === "function") { try { stop(); } catch {} }
+        selections.delete(id);
+        const stopTools = toolExecutorStops.get(id);
+        if (typeof stopTools === "function") { try { stopTools(); } catch {} }
+        toolExecutorStops.delete(id);
+        const stopModel = modelSelectStops.get(id);
+        if (typeof stopModel === "function") { try { stopModel(); } catch {} }
+        modelSelectStops.delete(id);
+        try { turnRegistry.release(id); } catch {}
+        try { commandStore.releaseSession(id); } catch {}
+        try { director.release(id); } catch {}
+      };
+
       const onDisposed = child.on("agent/disposed", (payload) => {
         const id = payload && payload.agent && payload.agent.id;
-        if (id !== undefined) {
-          const stop = selections.get(id);
-          if (typeof stop === "function") { try { stop(); } catch {} }
-          selections.delete(id);
-          const stopTools = toolExecutorStops.get(id);
-          if (typeof stopTools === "function") { try { stopTools(); } catch {} }
-          toolExecutorStops.delete(id);
-          const stopModel = modelSelectStops.get(id);
-          if (typeof stopModel === "function") { try { stopModel(); } catch {} }
-          modelSelectStops.delete(id);
-          turnRegistry.release(id);
-          commandStore.releaseSession(id);
-          director.release(id);
+        if (id !== undefined) releaseSession(id);
+      });
+
+      const onSessionStop = child.on("workspace/session-stop", (req) => {
+        const ids = Array.isArray(req && req.sessionIds)
+          ? req.sessionIds
+          : (req && req.sessionId !== undefined ? [req.sessionId] : []);
+        for (const id of ids) {
+          releaseSession(id);
         }
       });
 
@@ -705,6 +717,7 @@ export function apply(ctx, config = {}) {
         try { if (typeof onCreated === "function") onCreated(); } catch {}
         try { if (typeof onSelected === "function") onSelected(); } catch {}
         try { if (typeof onDisposed === "function") onDisposed(); } catch {}
+        try { if (typeof onSessionStop === "function") onSessionStop(); } catch {}
       };
     }, "dsh-acp-client: session hooks");
   });
