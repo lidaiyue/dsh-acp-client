@@ -15,6 +15,7 @@ import {
   CODEBUDDY_ID,
   CLAUDE_ID,
   CODEX_ID,
+  DOUBAO_ID,
   GLM_ID,
   GROK_ID,
   KIMI_ID,
@@ -503,6 +504,16 @@ export function buildUpdateTargets() {
       npmPackage: "@qwen-code/qwen-code",
       binaries: ["qwen"],
       nativeUpdateArgs: ["update"],
+      npxFallback: true
+    },
+    {
+      id: "doubao",
+      kind: "agent",
+      group: "agent",
+      agentId: DOUBAO_ID,
+      name: "Doubao CLI",
+      npmPackage: "@bytedance/doubao-cli",
+      binaries: ["doubao"],
       npxFallback: true
     }
   ];

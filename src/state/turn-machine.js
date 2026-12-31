@@ -184,10 +184,15 @@ export class TurnMachine {
       firstTokenAt: undefined,
       lastTokenAt: undefined,
       stepStartedAt: undefined,
+      lastStepEndedAt: undefined,
+      lastStepEndedPermWait: 0,
+      lastToolSettledAt: undefined,
+      lastToolSettledPermWait: 0,
       stepPermissionWaitStart: 0,
       stepFirstTokenAt: undefined,
       stepLastTokenAt: undefined,
       stepDeltaCount: 0,
+      stepTokensEst: 0,
       priorDecodeMs: 0,
       priorEffectiveDecodeMs: 0,
       outputTokensEst: 0,
@@ -294,6 +299,9 @@ export class TurnMachine {
   }
 
   #enqueueItem(item) {
+    if (item && typeof item === "object" && item.at === undefined) {
+      item.at = Date.now();
+    }
     this.streamQueue.push(item);
     this.#bump();
     this.#wakeStepUsage();
@@ -917,7 +925,8 @@ export class TurnMachine {
     const prevTrack = existingKey !== "" ? this.rootTools.get(existingKey) : undefined;
     const wasStreamingArgs = Boolean(prevTrack && prevTrack.streamingArgs);
 
-    const { track, inputChanged, newlyLinkedSessionIds } = this.rootTools.upsert(event);
+    const { track, inputChanged, newlyLinkedSessionIds, becameTerminal } = this.rootTools.upsert(event);
+    if (becameTerminal) this.noteRootToolSettled();
     const entry = track.entry;
     this.#enrichTerminalContent(entry, event.sessionId);
 
@@ -1152,12 +1161,13 @@ export class TurnMachine {
 
     if (event.status === "done" || event.status === "failed" || event.status === "cancelled") {
       if (node.parentToolCallId === `subagent:${childSid}` && this.rootTools.get(node.parentToolCallId)) {
-        this.rootTools.upsert({
+        const { becameTerminal } = this.rootTools.upsert({
           toolCallId: node.parentToolCallId,
           status: event.status === "done" ? "completed" : event.status,
           ...(node.summary ? { rawOutput: node.summary } : {}),
           ...(event.error ? { error: event.error } : {})
         });
+        if (becameTerminal) this.noteRootToolSettled();
       }
       this.#endChildNodeTurn(node, {
         text: node.summary,
@@ -1284,26 +1294,68 @@ export class TurnMachine {
     });
   }
 
+  noteRootToolSettled(now = Date.now()) {
+    const t = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+    if (this.liveMetrics.lastToolSettledAt === undefined || t >= this.liveMetrics.lastToolSettledAt) {
+      this.liveMetrics.lastToolSettledAt = t;
+      this.liveMetrics.lastToolSettledPermWait = this.totalPermissionWaitMs(t);
+    }
+  }
+
+  #fallbackStepAnchor(beforeAt) {
+    let at = this.liveMetrics.startedAt;
+    let permWait = 0;
+    if (
+      this.liveMetrics.lastStepEndedAt !== undefined
+      && this.liveMetrics.lastStepEndedAt >= at
+      && (beforeAt === undefined || this.liveMetrics.lastStepEndedAt <= beforeAt)
+    ) {
+      at = this.liveMetrics.lastStepEndedAt;
+      permWait = this.liveMetrics.lastStepEndedPermWait ?? 0;
+    }
+    if (
+      this.liveMetrics.lastToolSettledAt !== undefined
+      && this.liveMetrics.lastToolSettledAt >= at
+      && (beforeAt === undefined || this.liveMetrics.lastToolSettledAt <= beforeAt)
+    ) {
+      at = this.liveMetrics.lastToolSettledAt;
+      permWait = this.liveMetrics.lastToolSettledPermWait ?? 0;
+    }
+    return { at, permWait };
+  }
+
   noteLiveStepStart(now = Date.now()) {
     this.liveMetrics.stepStartedAt = now;
     this.liveMetrics.stepPermissionWaitStart = this.totalPermissionWaitMs(now);
     this.liveMetrics.stepFirstTokenAt = undefined;
     this.liveMetrics.stepLastTokenAt = undefined;
     this.liveMetrics.stepDeltaCount = 0;
+    this.liveMetrics.stepTokensEst = 0;
   }
 
-  noteLiveDelta(text) {
+  noteLiveDelta(text, at) {
     if (typeof text !== "string" || text.length === 0) return;
-    const now = Date.now();
+    const now = typeof at === "number" && Number.isFinite(at) ? at : Date.now();
     if (this.liveMetrics.stepStartedAt === undefined) {
-      this.liveMetrics.stepStartedAt = this.liveMetrics.startedAt;
-      this.liveMetrics.stepPermissionWaitStart = 0;
+      const anchor = this.#fallbackStepAnchor(now);
+      this.liveMetrics.stepStartedAt = anchor.at;
+      this.liveMetrics.stepPermissionWaitStart = anchor.permWait;
     }
-    this.liveMetrics.outputTokensEst += estimateOutputTokens(text);
-    if (this.liveMetrics.firstTokenAt === undefined) this.liveMetrics.firstTokenAt = now;
-    this.liveMetrics.lastTokenAt = now;
-    if (this.liveMetrics.stepFirstTokenAt === undefined) this.liveMetrics.stepFirstTokenAt = now;
-    this.liveMetrics.stepLastTokenAt = now;
+    const est = estimateOutputTokens(text);
+    this.liveMetrics.outputTokensEst += est;
+    this.liveMetrics.stepTokensEst += est;
+    if (this.liveMetrics.firstTokenAt === undefined || now < this.liveMetrics.firstTokenAt) {
+      this.liveMetrics.firstTokenAt = now;
+    }
+    if (this.liveMetrics.lastTokenAt === undefined || now > this.liveMetrics.lastTokenAt) {
+      this.liveMetrics.lastTokenAt = now;
+    }
+    if (this.liveMetrics.stepFirstTokenAt === undefined || now < this.liveMetrics.stepFirstTokenAt) {
+      this.liveMetrics.stepFirstTokenAt = now;
+    }
+    if (this.liveMetrics.stepLastTokenAt === undefined || now > this.liveMetrics.stepLastTokenAt) {
+      this.liveMetrics.stepLastTokenAt = now;
+    }
     this.liveMetrics.stepDeltaCount += 1;
   }
 
@@ -1315,21 +1367,36 @@ export class TurnMachine {
     }
     const endAt = closing
       ? last
-      : (now - last <= 1_500 && !this.settled ? now : last);
+      : (now - last <= 1_500 && !this.settled ? Math.max(now, last) : last);
     const rawDecodeMs = Math.max(1, endAt - first);
     const promptSentAt = typeof this.turnPromptSentAt === "number" ? this.turnPromptSentAt : 0;
-    const baseStart = this.liveMetrics.stepStartedAt !== undefined
+    const rawBaseStart = this.liveMetrics.stepStartedAt !== undefined
       ? this.liveMetrics.stepStartedAt
       : this.liveMetrics.startedAt;
-    const startedAt = Math.max(baseStart, promptSentAt);
-    const permStart = typeof this.liveMetrics.stepPermissionWaitStart === "number"
+    let baseStart = rawBaseStart;
+    let permStart = typeof this.liveMetrics.stepPermissionWaitStart === "number"
       ? this.liveMetrics.stepPermissionWaitStart
       : 0;
+    // Chunks queued while the previous step or tool call was finishing carry an
+    // enqueue timestamp earlier than drainTurnStep's stepStartedAt. Anchor to the
+    // latest completed root tool or previous step end <= first (along with its
+    // permission-wait baseline) so tool execution and inter-step permission wait
+    // are excluded from this step's wallMs.
+    if (first < rawBaseStart) {
+      const anchor = this.#fallbackStepAnchor(first);
+      baseStart = anchor.at;
+      permStart = anchor.permWait;
+    }
+    const startedAt = Math.max(baseStart, promptSentAt);
     const permWait = Math.max(0, this.totalPermissionWaitMs(endAt) - permStart);
     const wallMs = Math.max(rawDecodeMs, Math.max(0, endAt - startedAt - permWait));
     const prefill = Math.min(PREFILL_TTFT_ESTIMATE_MS, wallMs * 0.5);
     const effectiveDecodeMs = Math.max(rawDecodeMs, Math.round(wallMs - prefill));
-    const buffered = this.liveMetrics.stepDeltaCount <= 2;
+    const stepTokens = this.liveMetrics.stepTokensEst > 0 ? this.liveMetrics.stepTokensEst : 0;
+    const rawImpliedTps = rawDecodeMs > 0 ? stepTokens / (rawDecodeMs / 1000) : Infinity;
+    const buffered = this.liveMetrics.stepDeltaCount <= 2
+      || rawDecodeMs < 150
+      || (rawImpliedTps > 400 && wallMs > rawDecodeMs * 1.5);
     return {
       liveDecodeMs: buffered ? effectiveDecodeMs : rawDecodeMs,
       effectiveDecodeMs
@@ -1340,11 +1407,17 @@ export class TurnMachine {
     const { liveDecodeMs, effectiveDecodeMs } = this.#computeStepDecodeWindow(now, { closing: true });
     if (liveDecodeMs > 0) this.liveMetrics.priorDecodeMs += liveDecodeMs;
     if (effectiveDecodeMs > 0) this.liveMetrics.priorEffectiveDecodeMs += effectiveDecodeMs;
+    const endedAt = this.liveMetrics.stepLastTokenAt !== undefined ? this.liveMetrics.stepLastTokenAt : now;
+    if (this.liveMetrics.lastStepEndedAt === undefined || endedAt >= this.liveMetrics.lastStepEndedAt) {
+      this.liveMetrics.lastStepEndedAt = endedAt;
+      this.liveMetrics.lastStepEndedPermWait = this.totalPermissionWaitMs(endedAt);
+    }
     this.liveMetrics.stepStartedAt = undefined;
     this.liveMetrics.stepPermissionWaitStart = 0;
     this.liveMetrics.stepFirstTokenAt = undefined;
     this.liveMetrics.stepLastTokenAt = undefined;
     this.liveMetrics.stepDeltaCount = 0;
+    this.liveMetrics.stepTokensEst = 0;
     this.liveMetrics.steps += 1;
   }
 
@@ -1545,7 +1618,7 @@ function* closeBlock(state, which, turn) {
     const tail = state.text.normalizer ? state.text.normalizer.flush() : "";
     if (tail !== "") {
       state.text.text += tail;
-      if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(tail);
+      if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(tail, state.text.lastAt);
       yield { type: "text-delta", index: state.text.index, text: tail };
     }
     yield { type: "block-end", index: state.text.index, block: { type: "text", text: state.text.text } };
@@ -1553,18 +1626,19 @@ function* closeBlock(state, which, turn) {
   }
 }
 
-function* emitPlainText(state, text, turn) {
+function* emitPlainText(state, text, turn, at) {
   if (typeof text !== "string" || text === "") return;
   yield* closeBlock(state, "thought", turn);
   if (state.text === undefined) {
-    state.text = { index: state.nextIndex++, text: "", normalizer: createFileLinkNormalizer() };
+    state.text = { index: state.nextIndex++, text: "", normalizer: createFileLinkNormalizer(), lastAt: at };
     yield { type: "block-start", index: state.text.index, blockType: "text" };
   }
+  if (at !== undefined) state.text.lastAt = at;
   const normalized = state.text.normalizer.push(text);
   if (normalized !== "") {
     state.text.text += normalized;
     state.streamedContent = true;
-    if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(normalized);
+    if (turn && typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(normalized, at);
     yield { type: "text-delta", index: state.text.index, text: normalized };
   }
 }
@@ -1697,14 +1771,14 @@ export async function* drainTurnStep(turn, signal, label) {
         state.thought.text += next.text;
         if (next.text !== "") {
           state.streamedContent = true;
-          if (typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(next.text);
+          if (typeof turn.noteLiveDelta === "function") turn.noteLiveDelta(next.text, next.at);
         }
         yield { type: "reasoning-delta", index: state.thought.index, text: next.text };
         continue;
       }
 
       if (next.type === "text") {
-        yield* emitPlainText(state, next.text, turn);
+        yield* emitPlainText(state, next.text, turn, next.at);
         continue;
       }
 
@@ -1737,7 +1811,7 @@ export async function* drainTurnStep(turn, signal, label) {
         if (mapped.name === "todo_write") emittedTodoWrite = true;
         if (open !== undefined) {
           state.openTools.delete(openKey);
-          if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
+          if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments, next.at);
           yield {
             type: "tool-call-delta",
             index: open.index,
@@ -1749,7 +1823,7 @@ export async function* drainTurnStep(turn, signal, label) {
         } else {
           const index = state.nextIndex++;
           yield { type: "block-start", index, blockType: "tool-call" };
-          if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments);
+          if (typeof turn.noteLiveDelta === "function" && mapped.arguments !== "") turn.noteLiveDelta(mapped.arguments, next.at);
           yield { type: "tool-call-delta", index, id: mapped.id, name: mapped.name, argumentsDelta: mapped.arguments };
           yield { type: "block-end", index, block: { type: "tool-call", id: mapped.id, name: mapped.name, arguments: mapped.arguments } };
         }

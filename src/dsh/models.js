@@ -153,7 +153,8 @@ function compactCredit(raw) {
   return t;
 }
 
-function creditBadgeFromText(...parts) {
+function creditBadgeFromText(description, ...rest) {
+  const parts = [description, ...rest];
   const text = parts.filter((p) => typeof p === "string" && p.trim() !== "").join(" ");
   if (text.trim() === "") return undefined;
   const hasFree = /(?:^|[^\p{L}\p{N}])(?:free|免费)(?:$|[^\p{L}\p{N}])/iu.test(text);
@@ -172,6 +173,14 @@ function creditBadgeFromText(...parts) {
   if (xCredits) return { text: `x${xCredits[1]}`, tone: "neutral" };
   const plainCredits = text.match(/\b(\d+(?:\.\d+)?)\s*credits?\b/i);
   if (plainCredits) return { text: `x${plainCredits[1]}`, tone: "neutral" };
+  // Bare multiplier descriptions (e.g. CodeBuddy `deepseek-v4.1-flash-paid`: "x0.11", `glm-5.3-flash-paid`: "x0.08")
+  if (typeof description === "string") {
+    const bare = description.trim().match(/^x\s*(\d+(?:\.\d+)?)$/i);
+    if (bare) {
+      const value = Number(bare[1]);
+      return { text: `x${bare[1]}`, tone: Number.isFinite(value) && value === 0 ? "success" : "neutral" };
+    }
+  }
   return undefined;
 }
 
@@ -221,6 +230,24 @@ function modelEntry(id, name, description, meta = {}) {
   return entry;
 }
 
+function disambiguateDuplicateModelNames(models) {
+  if (!Array.isArray(models) || models.length < 2) return models;
+  const counts = new Map();
+  for (const m of models) {
+    const key = trimmed(m.name).toLowerCase();
+    if (key !== "") counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const ids = new Set(models.map((m) => m.id));
+  for (const m of models) {
+    const key = trimmed(m.name).toLowerCase();
+    if ((counts.get(key) || 0) < 2) continue;
+    if (/-paid$/i.test(m.id) && ids.has(m.id.replace(/-paid$/i, "")) && !/\bpaid\b/i.test(m.name)) {
+      m.name = `${m.name} (paid)`;
+    }
+  }
+  return models;
+}
+
 function modelsFromList(list, primaryKey) {
   if (!Array.isArray(list)) return [];
   const models = [];
@@ -234,7 +261,7 @@ function modelsFromList(list, primaryKey) {
     seen.add(id);
     models.push(modelEntry(id, item.name, item.description, modelMetaFromItem(item)));
   }
-  return models;
+  return disambiguateDuplicateModelNames(models);
 }
 
 function normalizeConfigKey(v) {

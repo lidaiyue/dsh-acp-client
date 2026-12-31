@@ -318,3 +318,139 @@ test("TurnMachine streaming step with slow TTFT keeps rawDecodeMs and ignores po
   resolvePrompt({ stopReason: "end_turn" });
   await turn.cleanup();
 });
+
+test("TurnMachine uses enqueue timestamps and burst fallback so queued multi-chunk steps never spike above 1000 tok/s", async () => {
+  const registry = new TurnRegistry();
+  let resolvePrompt;
+  const host = {
+    agentId: "agy",
+    cwd: process.cwd(),
+    command: "agy",
+    prompt: () => new Promise((r) => { resolvePrompt = r; })
+  };
+  const turn = new TurnMachine({
+    host,
+    sessionId: "agy-queued-burst",
+    agent: { id: "agy-queued-burst" },
+    ctx: {},
+    label: "Antigravity",
+    registry,
+    prompt: "write code",
+    model: "gemini-4-neon"
+  });
+  registry.set("agy-queued-burst", turn);
+
+  const t0 = Date.now();
+  turn.turnPromptSentAt = t0 - 2000;
+  turn.liveMetrics.startedAt = t0 - 2000;
+  // Simulate 4 chunks arriving over 1.2s before drainTurnStep enters the step.
+  turn.noteLiveStepStart(t0);
+  const chunk = "a".repeat(200); // ~50 est tokens each -> ~200 est tokens total
+  turn.noteLiveDelta(chunk, t0 - 1200);
+  turn.noteLiveDelta(chunk, t0 - 800);
+  turn.noteLiveDelta(chunk, t0 - 400);
+  turn.noteLiveDelta(chunk, t0);
+  turn.noteLiveStepEnd(t0);
+
+  const queued = registry.liveStats("agy-queued-burst");
+  assert.equal(queued.decodeMs, 1200, "queued chunks should use enqueue span rather than drain time");
+  assert.ok(queued.tps > 0 && queued.tps < 250, `expected reasonable queued tps, got ${queued.tps}`);
+
+  // Simulate a fast burst (4 chunks in 10ms after a 2s wall window).
+  turn.noteLiveStepStart(t0 + 100);
+  turn.noteLiveDelta(chunk, t0 + 2100);
+  turn.noteLiveDelta(chunk, t0 + 2103);
+  turn.noteLiveDelta(chunk, t0 + 2106);
+  turn.noteLiveDelta(chunk, t0 + 2110);
+  turn.noteLiveStepEnd(t0 + 2110);
+
+  const burst = registry.liveStats("agy-queued-burst");
+  assert.ok(burst.tps > 0 && burst.tps < 400, `burst step should fall back to effectiveDecodeMs, got ${burst.tps}`);
+
+  resolvePrompt({ stopReason: "end_turn" });
+  await turn.cleanup();
+});
+
+test("TurnMachine excludes inter-step root tool execution and permission wait when Step 2 chunks queue early", async () => {
+  const registry = new TurnRegistry();
+  const resolvers = [];
+  const host = {
+    agentId: "agy",
+    cwd: process.cwd(),
+    command: "agy",
+    prompt: () => new Promise((r) => { resolvers.push(r); })
+  };
+  const turn = new TurnMachine({
+    host,
+    sessionId: "agy-step2-anchor",
+    agent: { id: "agy-step2-anchor" },
+    ctx: {},
+    label: "Antigravity",
+    registry,
+    prompt: "run tool then answer",
+    model: "gemini-4-neon"
+  });
+  registry.set("agy-step2-anchor", turn);
+
+  const t0 = Date.now();
+  turn.turnPromptSentAt = t0 - 35_000;
+  turn.liveMetrics.startedAt = t0 - 35_000;
+
+  // Step 1 ended 31s ago (20s tool run + 10s permission wait + 1s Step 2 response).
+  turn.noteLiveStepStart(t0 - 35_000);
+  turn.noteLiveDelta("Checking...", t0 - 34_000);
+  turn.noteLiveStepEnd(t0 - 31_000);
+
+  // 10s permission wait occurred while the root tool ran before settling at t0 - 1_000.
+  turn.permissionWaitMs = 10_000;
+  turn.noteRootToolSettled(t0 - 1_000);
+
+  // Step 2 chunks arrive between t0 - 800 and t0 - 790 (queued before drainTurnStep enters Step 2 at t0).
+  const chunk = "a".repeat(200); // ~50 est tokens each -> ~200 est tokens total
+  turn.noteLiveStepStart(t0);
+  turn.noteLiveDelta(chunk, t0 - 800);
+  turn.noteLiveDelta(chunk, t0 - 797);
+  turn.noteLiveDelta(chunk, t0 - 794);
+  turn.noteLiveDelta(chunk, t0 - 790);
+  turn.noteLiveStepEnd(t0 - 790);
+
+  // Step 1 (500ms) + Step 2 wallMs ~210ms (effective 105ms) => ~605ms, NOT >15,000ms.
+  const snap = registry.liveStats("agy-step2-anchor");
+  assert.ok(snap.decodeMs < 1_000, `expected Step 2 decodeMs to exclude tool & permission wait, got ${snap.decodeMs}`);
+
+  // Also test permission wait between root tool settlement and Step 2 first chunk.
+  const turn2 = new TurnMachine({
+    host,
+    sessionId: "agy-step2-perm",
+    agent: { id: "agy-step2-perm" },
+    ctx: {},
+    label: "Antigravity",
+    registry,
+    prompt: "perm wait",
+    model: "gemini-4-neon"
+  });
+  registry.set("agy-step2-perm", turn2);
+  turn2.turnPromptSentAt = t0 - 20_000;
+  turn2.liveMetrics.startedAt = t0 - 20_000;
+  turn2.noteLiveStepStart(t0 - 20_000);
+  turn2.noteLiveDelta("Start", t0 - 19_000);
+  turn2.noteLiveStepEnd(t0 - 18_000);
+  // 10s permission wait started after Step 1 ended and finished before Step 2 tokens.
+  turn2.permissionWaitMs = 0;
+  turn2.noteRootToolSettled(t0 - 12_000);
+  turn2.permissionWaitMs = 10_000;
+  turn2.noteLiveStepStart(t0);
+  turn2.noteLiveDelta(chunk, t0 - 500);
+  turn2.noteLiveDelta(chunk, t0 - 497);
+  turn2.noteLiveDelta(chunk, t0 - 494);
+  turn2.noteLiveDelta(chunk, t0 - 490);
+  turn2.noteLiveStepEnd(t0 - 490);
+
+  // Step 1 (500ms) + Step 2 wallMs 1_510ms (effective 755ms) => ~1_255ms, NOT >5,000ms.
+  const snap2 = registry.liveStats("agy-step2-perm");
+  assert.ok(snap2.decodeMs < 2_000, `expected inter-step permission wait to be subtracted, got ${snap2.decodeMs}`);
+
+  for (const r of resolvers) r({ stopReason: "end_turn" });
+  await turn.cleanup();
+  await turn2.cleanup();
+});

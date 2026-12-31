@@ -1,4 +1,4 @@
-# ACP client plus CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen Agent presets.
+# ACP client plus CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, Qwen, and Doubao Agent presets.
 #
 # The host plugin registers one model adapter per official ACP agent. Choosing
 # a preset on a new session routes the main DSH composer through that agent's
@@ -7,7 +7,7 @@
 # Optional config (all values are optional):
 #
 #   command / args / env     overlay for CodeBuddy only
-#   agents.<id>:             overlay for one agent (`codebuddy`, `claude`, `codex`, `grok`, `agy`, `kimi`, `glm`, `minimax`, `qianwen`)
+#   agents.<id>:             overlay for one agent (`codebuddy`, `claude`, `codex`, `grok`, `agy`, `kimi`, `glm`, `minimax`, `qianwen`, `doubao`)
 #     command, args, env
 - insert:
     - id: acp-client
@@ -83,4 +83,12 @@
         name: Qwen Code
         description: ''
         order: 14
+        plugins: []
+    - id: preset-doubao
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: doubao
+        name: Doubao
+        description: ''
+        order: 15
         plugins: []

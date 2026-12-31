@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "ACP 智能体客户端",
-    "description": "在 DSH 预设选择器与主对话中接入 CodeBuddy、Claude、Codex、Grok、Antigravity、Kimi、GLM、MiniMax 和 Qwen，并显示订阅额度。"
+    "description": "在 DSH 预设选择器与主对话中接入 CodeBuddy、Claude、Codex、Grok、Antigravity、Kimi、GLM、MiniMax、Qwen 和豆包，并显示订阅额度。"
   }
 }

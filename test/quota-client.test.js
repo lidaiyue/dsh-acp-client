@@ -7,6 +7,24 @@ function loadClient(overrides = {}) {
   const source = readFileSync(new URL("../src/client.js", import.meta.url), "utf8");
   let loaded;
   const noop = () => {};
+  const defaultDocument = {
+    visibilityState: "visible",
+    body: {},
+    head: { appendChild: noop },
+    createElement: () => ({ dataset: {}, isConnected: false, remove: noop }),
+    addEventListener: noop,
+    removeEventListener: noop
+  };
+  const defaultWindow = {
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: noop,
+    removeEventListener: noop
+  };
   const sandbox = {
     console,
     Date,
@@ -23,25 +41,16 @@ function loadClient(overrides = {}) {
     decodeURIComponent,
     isFinite,
     fetch: overrides.fetch ?? (async () => ({ ok: true, status: 200, json: async () => ({ ok: true, providers: {}, meta: {} }) })),
-    document: {
-      visibilityState: "visible",
-      head: { appendChild: noop },
-      createElement: () => ({ dataset: {}, isConnected: false, remove: noop }),
-      addEventListener: noop,
-      removeEventListener: noop
-    },
+    document: overrides.document ? { ...defaultDocument, ...overrides.document } : defaultDocument,
     setTimeout,
     clearTimeout,
     setInterval,
     clearInterval,
     window: {
-      setTimeout,
-      clearTimeout,
-      setInterval,
-      clearInterval,
+      ...(overrides.window ? { ...defaultWindow, ...overrides.window } : defaultWindow),
       __ModuleLoader__: {
         load(definition) {
-          loaded = definition.factory(() => null);
+          loaded = definition.factory(overrides.require ?? (() => null));
         }
       }
     }
@@ -183,31 +192,49 @@ test("running-session tracking refreshes every stopped session provider even whi
   assert.deepEqual(Array.from(quotaRefreshTargets(["", "codebuddy"], ids, (id) => id === "codex")), ["codebuddy", "agy"]);
 });
 
-test("client keeps polling pending providers until CLI fills in", async () => {
-  let calls = 0;
+test("client loads complete agy quota in a single shot without pending polling", async () => {
+  const requests = [];
+  let fail = false;
   const mod = loadClient({
-    fetch: async () => {
-      calls++;
+    fetch: async (url, init) => {
+      requests.push({ url, init });
+      if (fail) throw new Error("network down");
       return {
         ok: true,
         status: 200,
         json: async () => ({
           ok: true,
-          providers: { agy: { status: "ok", windows: [{ kind: "week", remainingPercent: 50 }] } },
-          meta: { agy: { fetchedAt: Date.now(), pending: calls === 1 } }
+          providers: {
+            agy: {
+              status: "ok",
+              windows: [
+                { kind: "week", remainingPercent: 45, group: "Gemini" },
+                { kind: "5h", remainingPercent: 53, group: "Gemini" }
+              ]
+            }
+          },
+          meta: { agy: { fetchedAt: Date.now() } }
         })
       };
     }
   });
-  const { loadQuotaOne, pendingQuotaIds, quotaPending, quotaStore } = mod._quotaInternals;
-  await loadQuotaOne("agy", false);
-  assert.equal(quotaStore.agy.windows[0].remainingPercent, 50);
-  assert.equal(quotaPending.agy, true);
-  assert.deepEqual(Array.from(pendingQuotaIds(["agy", "codex"])), ["agy"]);
+  const { loadQuotaOne, quotaStore, quotaRefreshError } = mod._quotaInternals;
+  assert.equal("quotaPending" in mod._quotaInternals, false);
+  assert.equal("pendingQuotaIds" in mod._quotaInternals, false);
 
-  await loadQuotaOne("agy", false);
-  assert.equal(quotaPending.agy, false);
-  assert.deepEqual(Array.from(pendingQuotaIds(["agy", "codex"])), []);
+  await loadQuotaOne("agy", true);
+  assert.equal(requests[0].init.headers["x-dsh-acp-quota-refresh"], "1");
+  assert.equal(quotaStore.agy.status, "ok");
+  assert.deepEqual(Array.from(quotaStore.agy.windows, (w) => [w.kind, w.remainingPercent]), [
+    ["week", 45],
+    ["5h", 53]
+  ]);
+
+  fail = true;
+  await loadQuotaOne("agy", true);
+  assert.equal(quotaStore.agy.status, "ok");
+  assert.equal(quotaStore.agy.windows[0].remainingPercent, 45);
+  assert.equal(quotaRefreshError.agy, "network down");
 });
 
 test("client picks active running providers for turn-end refresh and skips stable signed-out", async () => {
@@ -247,7 +274,7 @@ test("client picks active running providers for turn-end refresh and skips stabl
       json: async () => ({
         ok: true,
         providers: { claude: { status: "signed-out" } },
-        meta: { claude: { fetchedAt: Date.now(), pending: false } }
+        meta: { claude: { fetchedAt: Date.now() } }
       })
     })
   });
@@ -255,4 +282,187 @@ test("client picks active running providers for turn-end refresh and skips stabl
   await internals.loadQuotaOne("claude", false);
   assert.equal(internals.quotaStore.claude.status, "signed-out");
   assert.equal(internals.quotaAutoRefreshSkip("claude"), true);
+});
+
+test("computeQuotaTipPosition aligns under chip and clamps to viewport edges", () => {
+  const mod = loadClient();
+  const { computeQuotaTipPosition } = mod._quotaInternals;
+
+  assert.deepEqual(
+    { ...computeQuotaTipPosition({ top: 10, bottom: 38, right: 1252 }, { width: 220, height: 64 }, 1280, 800) },
+    { top: 44, right: 28 }
+  );
+  // Right edge clamp when chip extends past viewport
+  assert.deepEqual(
+    { ...computeQuotaTipPosition({ top: 10, bottom: 38, right: 1278 }, { width: 220, height: 64 }, 1280, 800) },
+    { top: 44, right: 8 }
+  );
+  // Left edge clamp on narrow viewport
+  assert.deepEqual(
+    { ...computeQuotaTipPosition({ top: 10, bottom: 38, right: 100 }, { width: 220, height: 64 }, 300, 800) },
+    { top: 44, right: 72 }
+  );
+  // Bottom edge flips above chip when there is room above
+  assert.deepEqual(
+    { ...computeQuotaTipPosition({ top: 750, bottom: 778, right: 1252 }, { width: 220, height: 64 }, 1280, 800) },
+    { top: 680, right: 28 }
+  );
+});
+
+test("QuotaChip portals tooltip to document.body above code blocks on hover and closes on leave", async () => {
+  const body = { tag: "BODY" };
+  const portals = [];
+  const states = [];
+  const refs = [];
+  const layoutEntries = [];
+  let pendingLayout = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let layoutIdx = 0;
+  let dirty = false;
+  let tipRect = { width: 220, height: 64 };
+  const depsChanged = (prev, next) => {
+    if (!prev || !next || prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i++) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  };
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    memo: (fn) => fn,
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+      return [
+        states[idx],
+        (next) => {
+          const val = typeof next === "function" ? next(states[idx]) : next;
+          if (!Object.is(states[idx], val)) {
+            states[idx] = val;
+            dirty = true;
+          }
+        }
+      ];
+    },
+    useRef: (init) => {
+      const idx = refIdx++;
+      if (!(idx in refs)) refs[idx] = { current: init };
+      return refs[idx];
+    },
+    useEffect: () => {},
+    useLayoutEffect: (fn, deps) => {
+      const idx = layoutIdx++;
+      const prev = layoutEntries[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        pendingLayout.push({ idx, fn, deps });
+      }
+    }
+  };
+  const mockReactDOM = {
+    createPortal: (node, container) => {
+      const entry = { __portal: true, node, container };
+      portals.push(entry);
+      return entry;
+    }
+  };
+  const mod = loadClient({
+    document: { body },
+    window: { innerWidth: 1280, innerHeight: 800 },
+    require: (id) => {
+      if (id === "react") return mockReact;
+      if (id === "react-dom") return mockReactDOM;
+      return null;
+    }
+  });
+  const { QuotaChip, quotaStore } = mod._quotaInternals;
+  quotaStore.agy = {
+    status: "ok",
+    windows: [
+      { kind: "5h", remainingPercent: 36.8, group: "Gemini", resetsAtMs: Date.now() + 3600_000 },
+      { kind: "week", remainingPercent: 41.5, group: "Gemini", resetsAtMs: Date.now() + 86400_000 }
+    ]
+  };
+  const chipRect = { top: 10, bottom: 38, right: 100, width: 80, height: 28 };
+  const renderOnce = () => {
+    stateIdx = 0;
+    refIdx = 0;
+    layoutIdx = 0;
+    pendingLayout = [];
+    portals.length = 0;
+    dirty = false;
+    const tree = QuotaChip({ id: "agy" });
+    tree.props.ref.current = {
+      getBoundingClientRect: () => chipRect,
+      blur: () => {}
+    };
+    if (portals.length > 0 && portals[0].node.props.ref) {
+      portals[0].node.props.ref.current = {
+        getBoundingClientRect: () => tipRect
+      };
+    }
+    return tree;
+  };
+  const flushRender = () => {
+    let tree;
+    for (let i = 0; i < 4; i++) {
+      tree = renderOnce();
+      const batch = pendingLayout;
+      for (const item of batch) {
+        const prev = layoutEntries[item.idx];
+        if (prev && typeof prev.cleanup === "function") prev.cleanup();
+        const cleanup = item.fn();
+        layoutEntries[item.idx] = { deps: item.deps, cleanup };
+      }
+      if (!dirty) break;
+    }
+    return tree;
+  };
+
+  let tree = flushRender();
+  assert.equal(portals.length, 0);
+
+  // First render on hover before layout effect starts hidden without unmeasured coords.
+  tree.props.onMouseEnter();
+  renderOnce();
+  assert.equal(portals.length, 1);
+  assert.equal(portals[0].node.props.style.visibility, "hidden");
+
+  // Layout effect measures tipRect (220px wide near left edge) and clamps right edge.
+  tree = flushRender();
+  assert.equal(portals.length, 1);
+  assert.equal(portals[0].container, body);
+  assert.equal(portals[0].node.props.className, "dsh-acp-quota-tip");
+  assert.equal(portals[0].node.props["data-portal"], "true");
+  assert.equal(portals[0].node.props.style.top, "44px");
+  assert.equal(portals[0].node.props.style.right, "1052px");
+  assert.equal(portals[0].node.props.style.visibility, undefined);
+
+  // Updating data while hovered re-runs layout effect and re-clamps for wider tooltip.
+  tipRect = { width: 320, height: 64 };
+  quotaStore.agy = {
+    status: "ok",
+    windows: [
+      { kind: "5h", remainingPercent: 12.3, group: "Gemini", resetsAtMs: Date.now() + 3600_000 },
+      { kind: "week", remainingPercent: 41.5, group: "Gemini", resetsAtMs: Date.now() + 86400_000 }
+    ]
+  };
+  tree = flushRender();
+  assert.equal(portals[0].node.props.style.right, "952px");
+
+  // Leaving closes portal and resets tipPos so reopening starts hidden again.
+  tree.props.onMouseLeave();
+  tree = flushRender();
+  assert.equal(portals.length, 0);
+
+  tree.props.onMouseEnter();
+  renderOnce();
+  assert.equal(portals.length, 1);
+  assert.equal(portals[0].node.props.style.visibility, "hidden");
+});
+
+test("quota tooltip portal CSS uses fixed positioning with high z-index", () => {
+  const source = readFileSync(new URL("../src/client.js", import.meta.url), "utf8");
+  assert.match(source, /\.dsh-acp-quota-tip\[data-portal=true\][\s\S]*?position:\s*fixed/);
+  assert.match(source, /\.dsh-acp-quota-tip\[data-portal=true\][\s\S]*?z-index:\s*1200/);
 });

@@ -152,3 +152,36 @@ test("explainUnknownModelError turns provider Unknown model ID into an actionabl
   });
   assert.match(withFailure, /最近一次模型目录刷新失败：Post loadCodeAssist: EOF/);
 });
+
+test("parseModelCatalog derives credit badges from bare multiplier descriptions", async () => {
+  const { parseModelCatalog } = await import("../src/dsh/models.js");
+  const parsed = parseModelCatalog({
+    models: {
+      availableModels: [
+        { modelId: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash", description: "x0.11 credits" },
+        { modelId: "deepseek-v4.1-flash-paid", name: "Deepseek-V4.1-Flash", description: "x0.11" },
+        { modelId: "glm-5.3-flash", name: "GLM-5.3-Flash", description: "x0.08 credits" },
+        { modelId: "glm-5.3-flash-paid", name: "GLM-5.3-Flash", description: "x0.08" },
+        { modelId: "solo-paid", name: "Solo Paid", description: "x0.5" },
+        { modelId: "zero-bare", name: "Zero Bare", description: "x0.00" },
+        { modelId: "non-credit", name: "Fast", description: "x2 faster" },
+        { modelId: "name-x1", name: "X1", description: "" },
+        { modelId: "name-x2", name: "x2", description: "Reasoning model" }
+      ],
+      currentModelId: "deepseek-v4.1-flash"
+    }
+  });
+  const byId = Object.fromEntries(parsed.models.map((m) => [m.id, m]));
+  assert.deepEqual(byId["deepseek-v4.1-flash"].badge, { text: "x0.11", tone: "neutral" });
+  assert.deepEqual(byId["deepseek-v4.1-flash-paid"].badge, { text: "x0.11", tone: "neutral" });
+  assert.equal(byId["deepseek-v4.1-flash"].name, "DeepSeek-V4.1-Flash");
+  assert.equal(byId["deepseek-v4.1-flash-paid"].name, "Deepseek-V4.1-Flash (paid)");
+  assert.equal(byId["glm-5.3-flash"].name, "GLM-5.3-Flash");
+  assert.equal(byId["glm-5.3-flash-paid"].name, "GLM-5.3-Flash (paid)");
+  assert.equal(byId["solo-paid"].name, "Solo Paid");
+  assert.deepEqual(byId["glm-5.3-flash-paid"].badge, { text: "x0.08", tone: "neutral" });
+  assert.deepEqual(byId["zero-bare"].badge, { text: "x0.00", tone: "success" });
+  assert.equal(byId["non-credit"].badge, undefined);
+  assert.equal(byId["name-x1"].badge, undefined);
+  assert.equal(byId["name-x2"].badge, undefined);
+});

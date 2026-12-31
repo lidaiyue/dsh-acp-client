@@ -17,6 +17,7 @@ export const KIMI_ID = "kimi";
 export const GLM_ID = "glm";
 export const MINIMAX_ID = "minimax";
 export const QIANWEN_ID = "qianwen";
+export const DOUBAO_ID = "doubao";
 
 const OFFICIAL_CODEX_PACKAGE = "@agentclientprotocol/codex-acp";
 
@@ -81,7 +82,8 @@ export const BUILTIN_AGENTS = Object.freeze([
     { id: KIMI_ID, name: "Kimi Code", bin: "kimi", args: ["acp"], npx: "@moonshot-ai/kimi-code", npxBin: null },
     { id: GLM_ID, name: "GLM", bin: "glm-acp-agent", args: [], npx: "glm-acp-agent", npxBin: null },
     { id: MINIMAX_ID, name: "MiniMax Code", bin: "mcode", args: ["acp"], npx: "@minimax-ai/code", npxBin: "mcode" },
-    { id: QIANWEN_ID, name: "Qwen Code", bin: "qwen", args: ["--acp"], npx: "@qwen-code/qwen-code", npxBin: null }
+    { id: QIANWEN_ID, name: "Qwen Code", bin: "qwen", args: ["--acp"], npx: "@qwen-code/qwen-code", npxBin: null },
+    { id: DOUBAO_ID, name: "Doubao", bin: "doubao", args: ["acp", "serve"], npx: "@bytedance/doubao-cli", npxBin: null }
   ].map((a) => Object.freeze({
     id: a.id, provider: a.id, name: a.name,
     pathBinaries: Object.freeze([a.bin]), pathArgs: Object.freeze(a.args),

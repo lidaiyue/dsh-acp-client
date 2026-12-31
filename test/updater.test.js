@@ -245,7 +245,7 @@ test("AcpUpdater invalidates disk cache when new targets are added", async () =>
     const report = await updater.getReport({ force: false });
     assert.ok(fetchCalls > 0);
     assert.equal(report.items.length, buildUpdateTargets().length);
-    for (const id of ["kimi", "glm", "minimax", "qianwen"]) {
+    for (const id of ["kimi", "glm", "minimax", "qianwen", "doubao"]) {
       assert.ok(report.items.some((i) => i.id === id), `missing target ${id}`);
     }
   } finally {

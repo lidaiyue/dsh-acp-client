@@ -467,6 +467,11 @@ test("web client registers composer live stats, settings updates & header badge 
     }),
     100
   );
+  // Burst / folded-ttft step with avgTtftMs <= 3000ms or rawInferredMs >= 25% of llmMs still guards against 1000+ tok/s spikes.
+  const spiked = mod.computeRollupSessionTps({
+    steps: 1, llmMs: 4000, ttftMs: 2800, ttftSteps: 1, decodeMs: 200, decodeTokens: 1500
+  });
+  assert.ok(spiked < 700, `expected burst rollup spike to fall back to estimatedMs, got ${spiked}`);
   assert.equal(
     mod.selectAcpDisplayTps({ isRollup: true, running: true, liveRunningTps: 120, sessionTps: 179 }),
     120

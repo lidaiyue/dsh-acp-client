@@ -22,7 +22,8 @@ test("built-in vendor presets resolve to their ACP CLI commands, npx fallbacks, 
     kimi: { bin: "kimi", args: ["acp"], npxArgs: ["-y", "@moonshot-ai/kimi-code", "acp"] },
     glm: { bin: "glm-acp-agent", args: [], npxArgs: ["-y", "glm-acp-agent"] },
     minimax: { bin: "mcode", args: ["acp"], npxArgs: ["-y", "-p", "@minimax-ai/code", "mcode", "acp"] },
-    qianwen: { bin: "qwen", args: ["--acp"], npxArgs: ["-y", "@qwen-code/qwen-code", "--acp"] }
+    qianwen: { bin: "qwen", args: ["--acp"], npxArgs: ["-y", "@qwen-code/qwen-code", "--acp"] },
+    doubao: { bin: "doubao", args: ["acp", "serve"], npxArgs: ["-y", "@bytedance/doubao-cli", "acp", "serve"] }
   };
   for (const [id, spec] of Object.entries(expected)) {
     const def = agentByPreset(id);
@@ -44,7 +45,7 @@ test("built-in vendor presets resolve to their ACP CLI commands, npx fallbacks, 
       source: "npx"
     });
   }
-  assert.equal(BUILTIN_AGENTS.length, 9);
+  assert.equal(BUILTIN_AGENTS.length, 10);
 
   // Every built-in agent must be registered in cordis.patch.yml, client defaults, and updater targets.
   const patchYml = readFileSync(new URL("../cordis.patch.yml", import.meta.url), "utf8");

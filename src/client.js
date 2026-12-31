@@ -15,8 +15,15 @@ window.__ModuleLoader__.load({
       } catch {}
       try {
         ReactDOM = require("react-dom");
+        if (ReactDOM && ReactDOM.createPortal === undefined && ReactDOM.default && typeof ReactDOM.default === "object") {
+          ReactDOM = ReactDOM.default;
+        }
       } catch {}
     }
+
+    const useIsoLayoutEffect = React && typeof React.useLayoutEffect === "function"
+      ? React.useLayoutEffect
+      : (React ? React.useEffect : null);
 
     const PLUGIN = "dsh-acp-client";
     const AGENTS_PATH = "/plugins/dsh-acp-client/agents";
@@ -74,11 +81,11 @@ window.__ModuleLoader__.load({
       kimi: "kimi",
       glm: "glm",
       minimax: "minimax",
-      qianwen: "qianwen"
+      qianwen: "qianwen",
+      doubao: "doubao"
     };
 
-    const QUOTA_AGENT_IDS = Object.keys(DEFAULT_ACP_PROVIDERS);
-    const QUOTA_PENDING_POLL_MS = 1500;
+    const QUOTA_AGENT_IDS = Object.keys(DEFAULT_ACP_PROVIDERS).filter((id) => id !== "doubao");
     const QUOTA_RESET_REFRESH_DELAY_MS = 2500;
     const QUOTA_FETCH_CONCURRENCY = 4;
 
@@ -100,7 +107,8 @@ window.__ModuleLoader__.load({
       kimi: "Kimi Code",
       glm: "GLM",
       minimax: "MiniMax Code",
-      qianwen: "Qwen Code"
+      qianwen: "Qwen Code",
+      doubao: "Doubao"
     };
 
     let acpProviders = Object.assign({}, DEFAULT_ACP_PROVIDERS);
@@ -187,7 +195,6 @@ window.__ModuleLoader__.load({
         quotaLocalMonth: "本月用量",
         quotaLocalToday: "今日用量",
         quotaLocalRequests: "本月请求",
-        quotaPendingCompleting: "完整额度补齐中…",
         quotaUpdatedAt: "{time} 更新"
       },
       en: {
@@ -269,7 +276,6 @@ window.__ModuleLoader__.load({
         quotaLocalMonth: "This month",
         quotaLocalToday: "Today",
         quotaLocalRequests: "Requests",
-        quotaPendingCompleting: "Completing full quota…",
         quotaUpdatedAt: "Updated {time}"
       }
     };
@@ -502,6 +508,8 @@ window.__ModuleLoader__.load({
       "  top: calc(100% + 6px);",
       "  right: 0;",
       "  z-index: 30;",
+      "  box-sizing: border-box;",
+      "  max-width: calc(100vw - 16px);",
       "  padding: 6px 10px;",
       "  border: 1px solid var(--dsw-alias-border-l2);",
       "  border-radius: 8px;",
@@ -509,9 +517,20 @@ window.__ModuleLoader__.load({
       "  box-shadow: 0 4px 16px rgba(0,0,0,.18);",
       "  color: var(--dsw-alias-label-primary);",
       "  font-size: 11px;",
+      "  font-variant-numeric: tabular-nums;",
       "  line-height: 18px;",
+      "  overflow: hidden;",
       "  text-align: right;",
+      "  text-overflow: ellipsis;",
       "  white-space: nowrap;",
+      "  pointer-events: none;",
+      "}",
+      ".dsh-acp-quota-tip[data-portal=true] {",
+      "  display: block;",
+      "  position: fixed;",
+      "  top: auto;",
+      "  right: auto;",
+      "  z-index: 1200;",
       "}",
       ".dsh-acp-quota-chip:hover .dsh-acp-quota-tip, .dsh-acp-quota-chip:focus .dsh-acp-quota-tip, .dsh-acp-quota-chip[data-busy=true] .dsh-acp-quota-tip { display: block; }",
       ".dsh-acp-quota-tip-row { display: flex; justify-content: flex-end; gap: 6px; }",
@@ -806,9 +825,12 @@ window.__ModuleLoader__.load({
           // Hidden reasoning or buffered tool-call JSON folds generation time
           // into ttftMs, leaving only a tiny post-first-byte window and an
           // implausibly high tok/s. Fall back to the prefill estimate then.
-          const hiddenGeneration = avgTtftMs > ROLLUP_PREFILL_PER_STEP_MS * 2
-            && rawInferredMs < llmMs * 0.25
-            && rawImpliedTps > 400;
+          const estimatedTps = estimatedMs > 0 ? tokens / (estimatedMs / 1000) : Infinity;
+          const hiddenGeneration = rawImpliedTps > 400
+            && (
+              (avgTtftMs > ROLLUP_PREFILL_PER_STEP_MS * 2 && rawInferredMs < llmMs * 0.25)
+              || (estimatedMs > rawInferredMs && rawImpliedTps > estimatedTps * 2)
+            );
           inferredMs = hiddenGeneration ? estimatedMs : rawInferredMs;
         } else {
           inferredMs = estimatedMs;
@@ -2391,7 +2413,6 @@ window.__ModuleLoader__.load({
     const quotaStore = {};
     const quotaStoreAt = {};
     const quotaStoreFetchedAt = {};
-    const quotaPending = {};
     const quotaEpoch = {};
     const quotaInflight = {};
     const quotaInflightForced = {};
@@ -2401,7 +2422,6 @@ window.__ModuleLoader__.load({
     const quotaDeferredResets = new Set();
     const quotaChipMounts = {};
     const quotaRefreshError = {};
-    const quotaStoreListeners = new Set();
     const quotaProviderListeners = {};
     const quotaPresetListeners = new Set();
     const quotaClockListeners = new Set();
@@ -2515,27 +2535,23 @@ window.__ModuleLoader__.load({
     function emitQuotaStore(id) {
       const listeners = id !== undefined ? quotaProviderListeners[id] : undefined;
       if (listeners !== undefined) listeners.forEach((fn) => { try { fn(); } catch {} });
-      quotaStoreListeners.forEach((fn) => { try { fn(); } catch {} });
     }
 
     function applyQuotaProvider(id, value, meta, gen) {
       if (quotaEpoch[id] !== gen) return;
       const now = Date.now();
       const fetchedAt = meta && typeof meta.fetchedAt === "number" && isFinite(meta.fetchedAt) ? meta.fetchedAt : now;
-      const pending = !!(meta && meta.pending === true);
       const next = value && typeof value === "object" ? value : { status: "error", message: "missing provider" };
       const refreshError = meta && typeof meta.refreshError === "string" && meta.refreshError !== "" ? meta.refreshError : undefined;
       const hadOk = quotaStore[id] && quotaStore[id].status === "ok";
       if (next.status === "error" && hadOk) {
         quotaStoreAt[id] = now;
-        quotaPending[id] = false;
         quotaRefreshError[id] = refreshError ?? (typeof next.message === "string" && next.message !== "" ? next.message : "refresh failed");
         return;
       }
       quotaStore[id] = next;
       quotaStoreAt[id] = now;
       quotaStoreFetchedAt[id] = fetchedAt;
-      quotaPending[id] = pending && next.status === "ok";
       if (next.status === "ok" && refreshError !== undefined) quotaRefreshError[id] = refreshError;
       else delete quotaRefreshError[id];
     }
@@ -2552,7 +2568,7 @@ window.__ModuleLoader__.load({
         },
         cache: "no-store",
         credentials: "same-origin"
-      }, 30000).then(async (response) => {
+      }, 35000).then(async (response) => {
         const value = await response.json().catch(() => undefined);
         if (!response.ok) {
           const msg = value && typeof value.message === "string" && value.message !== ""
@@ -2597,10 +2613,6 @@ window.__ModuleLoader__.load({
       return startQuotaOne(id, fresh);
     }
 
-    function loadQuotaMany(ids) {
-      return Promise.all(ids.map((id) => loadQuotaOne(id, false)));
-    }
-
     function loadQuotaManyLimited(ids, limit = QUOTA_FETCH_CONCURRENCY) {
       const queue = ids.slice();
       if (queue.length === 0) return Promise.resolve();
@@ -2637,10 +2649,6 @@ window.__ModuleLoader__.load({
         active.push(current);
       }
       return active;
-    }
-
-    function pendingQuotaIds(ids) {
-      return ids.filter((id) => quotaPending[id] === true);
     }
 
     function buildRunningSessionsSignature(snapshot) {
@@ -3007,18 +3015,61 @@ window.__ModuleLoader__.load({
       return "";
     }
 
+    function computeQuotaTipPosition(chipRect, tipRect, vw, vh) {
+      if (!chipRect || typeof chipRect.bottom !== "number" || typeof chipRect.right !== "number") return null;
+      const viewW = typeof vw === "number" && isFinite(vw) && vw > 0 ? vw : 1024;
+      const viewH = typeof vh === "number" && isFinite(vh) && vh > 0 ? vh : 768;
+      const margin = 8;
+      const gap = 6;
+      const tipW = tipRect && typeof tipRect.width === "number" && isFinite(tipRect.width) ? tipRect.width : 0;
+      const tipH = tipRect && typeof tipRect.height === "number" && isFinite(tipRect.height) ? tipRect.height : 0;
+
+      let right = Math.round(viewW - chipRect.right);
+      if (right < margin) right = margin;
+      if (tipW > 0 && viewW - right - tipW < margin) {
+        right = Math.max(margin, Math.round(viewW - tipW - margin));
+      }
+
+      let top = Math.round(chipRect.bottom + gap);
+      if (tipH > 0 && top + tipH > viewH - margin && typeof chipRect.top === "number" && chipRect.top - tipH - gap >= margin) {
+        top = Math.round(chipRect.top - tipH - gap);
+      }
+      if (top < margin) top = margin;
+      return { top, right };
+    }
+
     function QuotaChipImpl(props) {
       const id = props.id;
       const langNow = useLang();
       const data = useQuotaProvider(id) || { status: "quota-loading" };
       const [busy, setBusy] = React.useState(false);
       const [note, setNote] = React.useState("");
+      const [hovered, setHovered] = React.useState(false);
+      const [focused, setFocused] = React.useState(false);
+      const [tipPos, setTipPos] = React.useState(null);
+      const chipRef = React.useRef(null);
+      const tipRef = React.useRef(null);
       const noteTimer = React.useRef(0);
       const mountedRef = React.useRef(true);
       const [, setTick] = React.useState(0);
       const dataRef = React.useRef(data);
       dataRef.current = data;
       const tickLabel = React.useRef("");
+      const canPortal = Boolean(ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && document.body);
+      const tipOpen = hovered || focused || busy;
+
+      const syncTipPos = () => {
+        if (!canPortal || !chipRef.current || typeof chipRef.current.getBoundingClientRect !== "function") return;
+        const chipRect = chipRef.current.getBoundingClientRect();
+        const tipRect = tipRef.current && typeof tipRef.current.getBoundingClientRect === "function"
+          ? tipRef.current.getBoundingClientRect()
+          : null;
+        const vw = typeof window !== "undefined" && typeof window.innerWidth === "number" ? window.innerWidth : 1024;
+        const vh = typeof window !== "undefined" && typeof window.innerHeight === "number" ? window.innerHeight : 768;
+        const next = computeQuotaTipPosition(chipRect, tipRect, vw, vh);
+        if (!next) return;
+        setTipPos((prev) => (prev && prev.top === next.top && prev.right === next.right ? prev : next));
+      };
 
       React.useEffect(() => {
         mountedRef.current = true;
@@ -3099,7 +3150,6 @@ window.__ModuleLoader__.load({
       const refreshFailure = status === "ok" ? quotaRefreshError[id] : undefined;
       const fetchedAt = quotaStoreFetchedAt[id];
       const updatedAt = status === "ok" && typeof fetchedAt === "number" && fetchedAt > 0 ? formatQuotaClock(fetchedAt) : "";
-      const pendingCompleting = status === "ok" && quotaPending[id] === true;
       const ariaDetail = [mainText, expireText].filter(Boolean).join(langNow === "en" ? ", " : "，");
       const ariaLabel = ariaDetail === "" ? title : title + " — " + ariaDetail;
       const okDisplay = status === "ok" && (credits !== undefined || usage !== undefined || windows.length > 0);
@@ -3169,9 +3219,84 @@ window.__ModuleLoader__.load({
               ))
         : tipNote || expireText;
 
+      const tipBody = [
+        tooltipMain,
+        updatedAt !== ""
+          ? React.createElement(
+              "span",
+              { className: "dsh-acp-quota-tip-row", key: "updated-at" },
+              React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaUpdatedAt", { time: updatedAt })),
+            )
+          : null,
+        status === "ok" && !tipNote && refreshFailure !== undefined
+          ? React.createElement(
+              "span",
+              { className: "dsh-acp-quota-tip-row", key: "refresh-error" },
+              React.createElement("span", { className: "dsh-acp-quota-tip-label", "data-tier": "warn" }, tr("quotaRefreshFailed")),
+            )
+          : null,
+      ];
+      const hasTipContent = Boolean(
+        (Array.isArray(tooltipMain) ? tooltipMain.length > 0 : tooltipMain)
+        || updatedAt !== ""
+        || (status === "ok" && !tipNote && refreshFailure !== undefined)
+      );
+
+      useIsoLayoutEffect(() => {
+        if (!canPortal || !tipOpen) {
+          setTipPos((prev) => (prev === null ? prev : null));
+          return undefined;
+        }
+        syncTipPos();
+        const onWindowBlur = () => {
+          setHovered(false);
+        };
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+          window.addEventListener("resize", syncTipPos);
+          window.addEventListener("scroll", syncTipPos, true);
+          window.addEventListener("blur", onWindowBlur);
+        }
+        return () => {
+          if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+            window.removeEventListener("resize", syncTipPos);
+            window.removeEventListener("scroll", syncTipPos, true);
+            window.removeEventListener("blur", onWindowBlur);
+          }
+        };
+      }, [canPortal, tipOpen, hasTipContent, status, data, langNow, updatedAt, tipNote, refreshFailure]);
+
+      const tipElement = canPortal
+        ? (tipOpen && hasTipContent
+            ? ReactDOM.createPortal(
+                React.createElement(
+                  "span",
+                  {
+                    ref: tipRef,
+                    role: "tooltip",
+                    className: "dsh-acp-quota-tip",
+                    "data-portal": "true",
+                    "data-provider": id,
+                    style: tipPos
+                      ? { top: tipPos.top + "px", right: tipPos.right + "px" }
+                      : { top: "0px", right: "0px", visibility: "hidden" },
+                  },
+                  ...tipBody,
+                ),
+                document.body,
+              )
+            : null)
+        : (hasTipContent
+            ? React.createElement(
+                "span",
+                { className: "dsh-acp-quota-tip", role: "tooltip" },
+                ...tipBody,
+              )
+            : null);
+
       return React.createElement(
         "button",
         {
+          ref: chipRef,
           type: "button",
           className: "dsh-acp-quota-chip",
           "data-provider": id,
@@ -3181,6 +3306,25 @@ window.__ModuleLoader__.load({
           "aria-disabled": busy ? "true" : undefined,
           title,
           "aria-label": ariaLabel,
+          onMouseEnter: () => {
+            setHovered(true);
+          },
+          onMouseLeave: () => {
+            setHovered(false);
+          },
+          onFocus: () => {
+            setFocused(true);
+          },
+          onBlur: () => {
+            setFocused(false);
+          },
+          onKeyDown: (event) => {
+            if (event && event.key === "Escape") {
+              setHovered(false);
+              setFocused(false);
+              if (chipRef.current && typeof chipRef.current.blur === "function") chipRef.current.blur();
+            }
+          },
           onMouseDown: (event) => { event.stopPropagation(); },
           onClick: (event) => {
             event.preventDefault();
@@ -3217,32 +3361,7 @@ window.__ModuleLoader__.load({
           ),
           React.createElement(QuotaMark, { id }),
         ),
-        React.createElement(
-          "span",
-          { className: "dsh-acp-quota-tip" },
-          tooltipMain,
-          pendingCompleting
-            ? React.createElement(
-                "span",
-                { className: "dsh-acp-quota-tip-row", key: "pending" },
-                React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaPendingCompleting")),
-              )
-            : null,
-          updatedAt !== ""
-            ? React.createElement(
-                "span",
-                { className: "dsh-acp-quota-tip-row", key: "updated-at" },
-                React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaUpdatedAt", { time: updatedAt })),
-              )
-            : null,
-          status === "ok" && !tipNote && refreshFailure !== undefined
-            ? React.createElement(
-                "span",
-                { className: "dsh-acp-quota-tip-row", key: "refresh-error" },
-                React.createElement("span", { className: "dsh-acp-quota-tip-label", "data-tier": "warn" }, tr("quotaRefreshFailed")),
-              )
-            : null,
-        ),
+        tipElement,
       );
     }
     const QuotaChip = React && typeof React.memo === "function" ? React.memo(QuotaChipImpl) : QuotaChipImpl;
@@ -3297,64 +3416,36 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (ids.length === 0) return undefined;
         let alive = true;
-        let timer = 0;
         let online = true;
         try {
           if (typeof navigator !== "undefined" && navigator.onLine === false) online = false;
         } catch {}
-        const schedule = () => {
-          if (!alive || !online) return;
-          window.clearTimeout(timer);
-          timer = 0;
-          if (pendingQuotaIds(ids).length === 0) return;
-          timer = window.setTimeout(() => {
-            timer = 0;
-            if (!alive || !online) return;
-            try { if (document.visibilityState === "hidden") return; } catch {}
-            const pending = pendingQuotaIds(ids);
-            if (pending.length === 0) return;
-            loadQuotaMany(pending).finally(schedule);
-          }, QUOTA_PENDING_POLL_MS);
-        };
         const loadMissing = () => {
           const missing = ids.filter((id) => !quotaStoreAt[id]);
-          if (missing.length === 0) return false;
+          if (missing.length === 0) return;
           const active = lastActiveIdsRef.current;
           const prioritized = [];
           const rest = [];
           for (const id of missing) (active.indexOf(id) !== -1 ? prioritized : rest).push(id);
           // 首屏/切会话时限制并发，避免同时开太多境外 TLS 隧道，也避开浏览器 6 连接上限。
-          loadQuotaManyLimited(prioritized.concat(rest)).finally(schedule);
-          return true;
+          void loadQuotaManyLimited(prioritized.concat(rest));
         };
         // 首次打开时只补从没读过的 provider；空闲会话之间切换不重复回源。
         if (online) loadMissing();
-        quotaStoreListeners.add(schedule);
-        const onVisible = () => {
-          try {
-            if (alive && online && document.visibilityState !== "hidden") schedule();
-          } catch {}
-        };
         const onOnline = () => {
           online = true;
           if (!alive) return;
-          if (!loadMissing()) schedule();
+          loadMissing();
         };
         const onOffline = () => {
           online = false;
-          window.clearTimeout(timer);
-          timer = 0;
         };
-        document.addEventListener("visibilitychange", onVisible);
         if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
           window.addEventListener("online", onOnline);
           window.addEventListener("offline", onOffline);
         }
         return () => {
           alive = false;
-          window.clearTimeout(timer);
-          quotaStoreListeners.delete(schedule);
-          try { document.removeEventListener("visibilitychange", onVisible); } catch {}
           if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
             window.removeEventListener("online", onOnline);
             window.removeEventListener("offline", onOffline);
@@ -3498,7 +3589,6 @@ window.__ModuleLoader__.load({
           updateListeners.clear();
           langListeners.clear();
           quotaPresetListeners.clear();
-          quotaStoreListeners.clear();
           quotaClockListeners.clear();
           if (quotaClockTimer !== 0) {
             window.clearInterval(quotaClockTimer);
@@ -3549,12 +3639,12 @@ window.__ModuleLoader__.load({
       displayQuotaWindows,
       primaryQuotaWindow,
       formatQuotaRemain,
+      computeQuotaTipPosition,
+      QuotaChip,
       loadQuotaOne,
-      pendingQuotaIds,
       quotaAutoRefreshSkip,
       resolveActiveQuotaIds,
       quotaEnabledIds: () => quotaEnabledIds,
-      quotaPending,
       quotaRefreshError,
       quotaStore,
       refreshQuotaEnabledIds,

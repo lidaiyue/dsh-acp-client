@@ -1,18 +1,12 @@
 /**
  * Antigravity（agy）额度（只读）。
  *
- * 两条路并行：
- * - cloudcode HTTP（`retrieveUserQuotaSummary` + `retrieveUserQuota` 并发）约 1–2 秒，
- *   给出第三方组（Claude / GPT）的周 + 5 小时和 Gemini 的 5 小时，缺 Gemini 周限额；
- *   请求必须带 `User-Agent: antigravity`，否则上游 403。
- * - CLI `agy -p "/quota" --output-format json` 是本地命令，不跑模型、不写会话
- *   （`num_turns` 为 0），约 5-8 秒；面板里 Gemini 组的周限额只有 CLI 算得出来
- *   （走 AICode 那条链路，普通 OAuth 调用拿不到），后台用它补全，结果最多复用 5 分钟。
+ * 直接跑本地 CLI `agy -p "/quota" --output-format json`（不跑模型、不写会话，
+ * `num_turns` 为 0，约 5–8 秒），一次性拿到包含 Gemini 周 + 5 小时在内的完整额度；
+ * CLI 不可用、失败或处于失败冷却期时，回退到 cloudcode HTTP
+ * （`retrieveUserQuotaSummary` + `retrieveUserQuota` 并发，需带 `User-Agent: antigravity`）。
  *
- * CLI 还没补全时先返回 HTTP 的 `partial` 结果，客户端短间隔轮询直到补齐；
- * 下一轮用新鲜 HTTP 数据拼上缓存的 Gemini 周限额。请求带强制刷新头时重跑 CLI。
- *
- * HTTP 那条路的凭据来自 macOS 钥匙串（service `gemini` / account `antigravity`），
+ * HTTP 回退路径的凭据来自 macOS 钥匙串（service `gemini` / account `antigravity`），
  * 过期时若配置了 `ANTIGRAVITY_OAUTH_CLIENT_SECRET` 则用 OAuth 刷新，结果只留在进程内，
  * 不回写钥匙串；未配置时提示重新打开 `agy` 登录刷新。
  *
@@ -44,28 +38,18 @@ const OAUTH_CLIENT_SECRET_ENV = "ANTIGRAVITY_OAUTH_CLIENT_SECRET";
 const BIN_ENV = "AGY_BIN";
 
 const REQUEST_TIMEOUT_MS = 8_000;
-const CLI_TIMEOUT_MS = 20_000;
+const CLI_TIMEOUT_MS = 15_000;
+const HTTP_FALLBACK_BUDGET_MS = 12_000;
 const REFRESH_SKEW_MS = 60 * 1000;
 const CLI_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
-/** CLI 完整结果最多复用 5 分钟：避免自动刷新每 60 秒都冷启动 7 秒的 CLI。 */
-const CLI_CACHE_MS = 5 * 60 * 1000;
-/** CLI 刚补全后短期内直接返回它，避免 pending 轮询结束后再白打一次 HTTP。 */
-const CLI_FRESH_RETURN_MS = 15 * 1000;
-/** CLI 仍在跑时，HTTP 快速结果只在同一轮 pending 轮询里短暂复用。 */
-const HTTP_PENDING_CACHE_MS = 2 * 1000;
 
 /** 进程内缓存刷新后的 token，钥匙串永远不写。 */
 let cachedCredential;
 /** CLI 失败后短期内只走 HTTP，避免超时的 agy 进程被反复拉起。 */
 let cliFailedAt = 0;
 let cliLastError;
-/** 最近一次完整的 CLI 结果，以及正在跑的 CLI 刷新 / HTTP 快速结果。 */
-let cachedCli;
-let cliVersion = 0;
-let cliEpoch = 0;
+/** 正在跑的 CLI 刷新，避免并发请求重复拉起 agy。 */
 let cliInflight;
-let cachedHttp;
-let httpInflight;
 
 const OS_ENV_ALLOW = [
   /^PATH$/i,
@@ -339,12 +323,13 @@ export function selectCredential(stored, cached) {
   return (cached.expiresAtMs ?? 0) > (stored.expiresAtMs ?? 0) ? cached : stored;
 }
 
-async function readKeychainCredential() {
+async function readKeychainCredential(timeoutMs = REQUEST_TIMEOUT_MS) {
   if (process.platform !== "darwin") return undefined;
   let text;
   try {
     text = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"], {
       env: minimalOsEnv(process.env),
+      timeout: timeoutMs,
     });
   } catch {
     return undefined;
@@ -353,7 +338,7 @@ async function readKeychainCredential() {
 }
 
 /** 本机登录态：环境变量优先，其次 macOS 钥匙串。 */
-async function readCredential() {
+async function readCredential(timeoutMs = REQUEST_TIMEOUT_MS) {
   const envToken = process.env[ACCESS_TOKEN_ENV];
   if (typeof envToken === "string" && envToken.trim() !== "") {
     const envRefresh = process.env[REFRESH_TOKEN_ENV];
@@ -362,10 +347,10 @@ async function readCredential() {
       ...typeof envRefresh === "string" && envRefresh.trim() !== "" ? { refreshToken: envRefresh.trim() } : {},
     };
   }
-  return readKeychainCredential();
+  return readKeychainCredential(timeoutMs);
 }
 
-export async function refreshAccess(credential, fetcher, env = process.env, now = () => Date.now()) {
+export async function refreshAccess(credential, fetcher, env = process.env, now = () => Date.now(), timeoutMs = REQUEST_TIMEOUT_MS) {
   if (credential.refreshToken === undefined) {
     throw refreshError("Antigravity session expired — open agy to sign in again", "auth");
   }
@@ -386,7 +371,7 @@ export async function refreshAccess(credential, fetcher, env = process.env, now 
         grant_type: "refresh_token",
         refresh_token: credential.refreshToken,
       }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     throw refreshError(`Antigravity token refresh failed: ${error && error.message ? error.message : error}`, "transient");
@@ -410,7 +395,7 @@ export async function refreshAccess(credential, fetcher, env = process.env, now 
   return next;
 }
 
-async function postJson(url, token, fetcher) {
+async function postJson(url, token, fetcher, timeoutMs = REQUEST_TIMEOUT_MS) {
   const response = await fetcher(url, {
     method: "POST",
     headers: {
@@ -421,7 +406,7 @@ async function postJson(url, token, fetcher) {
       "User-Agent": "antigravity",
     },
     body: "{}",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const body = await response.json().catch(() => ({}));
   return { ok: response.ok, status: response.status, body, retryAfterMs: parseRetryAfterMs(response.headers) };
@@ -487,12 +472,16 @@ export function parseGeminiQuota(body, nowMs = Date.now()) {
   };
 }
 
-async function loadFromHttp(fetcher, now = () => Date.now()) {
-  const stored = await readCredential().catch(() => undefined);
+async function loadFromHttp(fetcher, now = () => Date.now(), credentialReader = readCredential, budgetMs = HTTP_FALLBACK_BUDGET_MS) {
+  const deadline = Date.now() + budgetMs;
+  const nextTimeout = () => Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now());
+  const credTimeout = nextTimeout();
+  if (credTimeout <= 0) return { status: "error", message: "quota HTTP timed out" };
+  const stored = await credentialReader(credTimeout).catch(() => undefined);
   let credential = selectCredential(stored, cachedCredential);
   if (credential === undefined) {
     cachedCredential = undefined;
-    return { status: "signed-out" };
+    return { status: "signed-out", noCredential: true };
   }
   if (credential === stored && cachedCredential !== undefined && cachedCredential !== stored) {
     cachedCredential = undefined;
@@ -501,9 +490,14 @@ async function loadFromHttp(fetcher, now = () => Date.now()) {
   let lastRefreshError;
   const tryRefresh = async () => {
     if (refreshAttempted) return false;
+    const stepTimeout = nextTimeout();
+    if (stepTimeout <= 0) {
+      lastRefreshError = refreshError("quota HTTP timed out", "transient");
+      return false;
+    }
     refreshAttempted = true;
     try {
-      credential = await refreshAccess(credential, fetcher, process.env, now);
+      credential = await refreshAccess(credential, fetcher, process.env, now, stepTimeout);
       return true;
     } catch (error) {
       lastRefreshError = error;
@@ -515,15 +509,22 @@ async function loadFromHttp(fetcher, now = () => Date.now()) {
     // 刷新失败但旧 token 可能还没过期，继续试一次。
     await tryRefresh();
   }
-  const fetchBoth = () => Promise.all([
-    postJson(QUOTA_SUMMARY_URL, credential.accessToken, fetcher),
-    postJson(USER_QUOTA_URL, credential.accessToken, fetcher).catch(() => undefined),
-  ]);
+  const fetchBoth = async () => {
+    const stepTimeout = nextTimeout();
+    if (stepTimeout <= 0) return [undefined, undefined];
+    return Promise.all([
+      postJson(QUOTA_SUMMARY_URL, credential.accessToken, fetcher, stepTimeout),
+      postJson(USER_QUOTA_URL, credential.accessToken, fetcher, stepTimeout).catch(() => undefined),
+    ]);
+  };
   let [summary, userQuota] = await fetchBoth();
+  if (summary === undefined) return { status: "error", message: "quota HTTP timed out" };
   if (!summary.ok && (summary.status === 401 || summary.status === 403)) {
     if (credential.refreshToken !== undefined && !refreshAttempted) {
       if (await tryRefresh()) {
-        [summary, userQuota] = await fetchBoth();
+        const retried = await fetchBoth();
+        if (retried[0] === undefined) return { status: "error", message: "quota HTTP timed out" };
+        [summary, userQuota] = retried;
       }
     }
     if (!summary.ok && (summary.status === 401 || summary.status === 403)) {
@@ -553,26 +554,30 @@ function errorText(error) {
   return error && typeof error.message === "string" && error.message !== "" ? error.message : String(error);
 }
 
-function startCliRefresh(now, cliLoader, force = false) {
+function isCliAuthError(error) {
+  const msg = errorText(error);
+  return /\b(?:unauthenticated|unauthorized|not\s+logged\s+in|signed\s*out|login\s+required|auth(?:entication)?\s+required)\b|未登录/i.test(msg);
+}
+
+function isCliUnavailableError(error) {
+  if (isMissingBinaryError(error)) return true;
+  return /Antigravity CLI not found/i.test(errorText(error));
+}
+
+function runCli(now, cliLoader, force = false) {
   if (cliInflight !== undefined) return cliInflight;
   const t = now();
   if (!force && cliFailedAt !== 0 && t >= cliFailedAt && t - cliFailedAt < CLI_FAILURE_COOLDOWN_MS) {
     return Promise.resolve(undefined);
   }
-  const epoch = cliEpoch;
   const pending = Promise.resolve()
     .then(() => cliLoader())
     .then((value) => {
-      if (epoch !== cliEpoch) return undefined;
-      cachedCli = { value, at: now() };
-      cliVersion++;
       cliFailedAt = 0;
       cliLastError = undefined;
       return value;
     })
     .catch((error) => {
-      if (epoch !== cliEpoch) return undefined;
-      // CLI 没装、没登录或超时，冷却期内只走 HTTP；HTTP 拿不到 Gemini 的周限额，但其余照常。
       cliFailedAt = now();
       cliLastError = error;
       return undefined;
@@ -584,119 +589,39 @@ function startCliRefresh(now, cliLoader, force = false) {
   return pending;
 }
 
-function loadFastHttp(fetcher, now, useCache) {
-  const t = now();
-  if (useCache && cachedHttp !== undefined && t >= cachedHttp.at && t - cachedHttp.at < HTTP_PENDING_CACHE_MS) {
-    return Promise.resolve(cachedHttp.value);
-  }
-  if (httpInflight !== undefined) return httpInflight;
-  const pending = Promise.resolve()
-    .then(() => loadFromHttp(fetcher, now))
-    .then((value) => {
-      cachedHttp = { value, at: now() };
-      return value;
-    })
-    .catch((error) => {
-      const value = { status: "error", message: errorText(error) };
-      cachedHttp = { value, at: now() };
-      return value;
-    })
-    .finally(() => {
-      if (httpInflight === pending) httpInflight = undefined;
-    });
-  httpInflight = pending;
-  return pending;
-}
-
-function cachedCliFresh(now, ttl) {
-  return cachedCli !== undefined && now >= cachedCli.at && now - cachedCli.at < ttl;
-}
-
-/**
- * HTTP 快速结果只带 Gemini 当前更紧的那一条窗口（可能是 `week` 也可能是 `5h`）；
- * 从最近一次 CLI 缓存里只补「缺失的那一种窗口」，不拿旧缓存覆盖新鲜 HTTP 数据，
- * 同时保持 Gemini 组内「周在前、5 小时在后」并跳过已过重置时间的过期缓存。
- */
-function withCachedGeminiWindows(windows, nowMs) {
-  if (!Array.isArray(windows)) return windows;
-  const freshGemini = windows.filter((item) => item && item.group === "Gemini");
-  const rest = windows.filter((item) => !(item && item.group === "Gemini"));
-  const freshByKind = new Map();
-  for (const item of freshGemini) {
-    if (item.kind && !freshByKind.has(item.kind)) freshByKind.set(item.kind, item);
-  }
-  const cachedByKind = new Map();
-  if (cachedCli && cachedCli.value && Array.isArray(cachedCli.value.windows)) {
-    const checkExpiry = typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs > REAL_CLOCK_EPOCH_MS;
-    for (const item of cachedCli.value.windows) {
-      if (!item || item.group !== "Gemini" || !item.kind) continue;
-      if (checkExpiry && typeof item.resetsAtMs === "number" && item.resetsAtMs <= nowMs) continue;
-      if (!cachedByKind.has(item.kind)) cachedByKind.set(item.kind, item);
-    }
-  }
-  const mergedGemini = [];
-  for (const kind of ["week", "5h"]) {
-    const pick = freshByKind.get(kind) ?? cachedByKind.get(kind);
-    if (pick !== undefined) mergedGemini.push(pick);
-  }
-  for (const item of freshGemini) {
-    if (item.kind !== "week" && item.kind !== "5h") mergedGemini.push(item);
-  }
-  return [...mergedGemini, ...rest];
-}
-
 /**
  * 读一次 Antigravity 额度：
- * - HTTP 快速结果（summary + userQuota 并行，约 1–2 秒）作为实时数据；
- * - CLI 在后台补全 Gemini 周限额，最多复用 5 分钟；手动刷新会强制重跑 CLI；
- * - CLI 还没补全时返回 `partial: true`，客户端短间隔轮询直到 pending 结束。
+ * - 优先跑 CLI 一次拿全（含 Gemini 周 + 5 小时）；
+ * - CLI 失败、不可用或冷却期内回退到 cloudcode HTTP。
  *
- * @returns {{status: "ok", windows: object[], partial?: boolean} | {status: "signed-out"} | {status: "error", message: string}}
+ * @returns {{status: "ok", windows: object[]} | {status: "signed-out"} | {status: "error", message: string}}
  */
-export async function loadAgy(fetcher = fetch, now = () => Date.now(), cliLoader = loadFromCli, force = false) {
-  const startedAt = now();
-  const startVersion = cliVersion;
-  if (!force && cachedCliFresh(startedAt, CLI_FRESH_RETURN_MS)) {
-    return cachedCli.value;
-  }
-  const needCli = force || cliInflight !== undefined || !cachedCliFresh(startedAt, CLI_CACHE_MS);
-  const cliPromise = needCli ? startCliRefresh(now, cliLoader, force) : Promise.resolve(undefined);
-  const fast = await loadFastHttp(fetcher, now, cliInflight !== undefined && !force);
-  if (fast !== undefined && fast.status === "signed-out") {
-    cliEpoch++;
-    cliInflight = undefined;
-    cachedCli = undefined;
-    cliLastError = undefined;
-    return fast;
-  }
-  if (cliVersion !== startVersion && cachedCli !== undefined) {
-    cliLastError = undefined;
-    return cachedCli.value;
-  }
-  if (fast !== undefined && fast.status === "ok") {
-    cliLastError = undefined;
-    const current = now();
-    const windows = withCachedGeminiWindows(fast.windows, current);
-    const coolingDown = cliFailedAt !== 0 && current >= cliFailedAt && current - cliFailedAt < CLI_FAILURE_COOLDOWN_MS;
-    if (needCli && cliInflight !== undefined && (force || !coolingDown)) {
-      return { ...fast, windows, partial: true };
-    }
-    return { ...fast, windows };
-  }
-  const cli = await cliPromise;
+export async function loadAgy(fetcher = fetch, now = () => Date.now(), cliLoader = loadFromCli, force = false, credentialReader = readCredential, httpBudgetMs = HTTP_FALLBACK_BUDGET_MS) {
+  const cli = await runCli(now, cliLoader, force);
   if (cli !== undefined) return cli;
-  if (cliVersion !== startVersion && cachedCli !== undefined) return cachedCli.value;
-  const cliReason = cliLastError && typeof cliLastError.message === "string" && cliLastError.message !== ""
-    ? cliLastError.message
-    : undefined;
-  if (fast !== undefined && fast.status === "error") {
-    const base = fast.message || "quota unavailable";
+  let http;
+  try {
+    http = await loadFromHttp(fetcher, now, credentialReader, httpBudgetMs);
+  } catch (error) {
+    http = { status: "error", message: errorText(error) };
+  }
+  if (http !== undefined && http.status === "signed-out") {
+    if (http.noCredential === true && cliLastError !== undefined && !isCliUnavailableError(cliLastError) && !isCliAuthError(cliLastError)) {
+      return { status: "error", message: errorText(cliLastError) };
+    }
+    return { status: "signed-out" };
+  }
+  if (http !== undefined && http.status === "error") {
+    const cliReason = cliLastError && typeof cliLastError.message === "string" && cliLastError.message !== ""
+      ? cliLastError.message
+      : undefined;
+    const base = http.message || "quota unavailable";
     return {
       status: "error",
       message: cliReason === undefined ? base : `${base} (CLI: ${cliReason})`,
-      ...(fast.statusCode !== undefined ? { statusCode: fast.statusCode } : {}),
-      ...(fast.retryAfterMs !== undefined ? { retryAfterMs: fast.retryAfterMs } : {}),
+      ...(http.statusCode !== undefined ? { statusCode: http.statusCode } : {}),
+      ...(http.retryAfterMs !== undefined ? { retryAfterMs: http.retryAfterMs } : {}),
     };
   }
-  return fast;
+  return http;
 }

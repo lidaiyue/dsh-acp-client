@@ -94,11 +94,13 @@ test("snapshot store fetches live, coalesces concurrent requests, and keeps last
   assert.equal(fresh.refreshError, undefined);
 });
 
-test("quota route marks pending agy partials and hides internal flags", async () => {
+test("quota route hides internal flags and omits pending meta", async () => {
   const store = createSnapshotStore(async () => ({
     status: "ok",
     windows: [{ kind: "week", remainingPercent: 50 }],
-    partial: true,
+    retryAfterMs: 3000,
+    statusCode: 200,
+    authError: false,
   }), () => 7_000_000);
   const handler = createQuotaRoute({}, store);
   let body;
@@ -112,8 +114,10 @@ test("quota route marks pending agy partials and hides internal flags", async ()
     { writeHead() {}, end(payload) { body = JSON.parse(payload); } },
   );
   assert.equal(body.providers.agy.status, "ok");
-  assert.equal(body.providers.agy.partial, undefined);
-  assert.equal(body.meta.agy.pending, true);
+  assert.equal(body.providers.agy.retryAfterMs, undefined);
+  assert.equal(body.providers.agy.statusCode, undefined);
+  assert.equal(body.providers.agy.authError, undefined);
+  assert.equal(body.meta.agy.pending, undefined);
   assert.equal(body.meta.agy.fetchedAt, 7_000_000);
 });
 

@@ -190,10 +190,10 @@ export function createSnapshotStore(loader = loadQuotaProvider, now = () => Date
 
 function publicProviderValue(value) {
   if (value === null || typeof value !== "object") return value;
-  if (value.partial !== true && value.retryAfterMs === undefined && value.statusCode === undefined && value.authError === undefined) {
+  if (value.retryAfterMs === undefined && value.statusCode === undefined && value.authError === undefined) {
     return value;
   }
-  const { partial: _partial, retryAfterMs: _retryAfterMs, statusCode: _statusCode, authError: _authError, ...rest } = value;
+  const { retryAfterMs: _retryAfterMs, statusCode: _statusCode, authError: _authError, ...rest } = value;
   return rest;
 }
 
@@ -221,7 +221,6 @@ export function createQuotaRoute(ctx, store = createSnapshotStore(), credentials
         providers[id] = publicProviderValue(raw);
         meta[id] = {
           fetchedAt: entry.fetchedAt,
-          pending: typeof entry.refreshError !== "string" && raw !== null && typeof raw === "object" && raw.partial === true,
         };
         if (typeof entry.refreshError === "string") meta[id].refreshError = entry.refreshError;
       }
