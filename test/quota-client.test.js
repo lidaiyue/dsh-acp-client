@@ -756,6 +756,145 @@ test("quota visibility persists to localStorage, restores on reload, and skips h
   assert.equal(i2.getQuotaVisibility("agy"), "hide");
 });
 
+test("cross-tab storage event unhide fetches missing quota provider", async () => {
+  const listeners = new Map();
+  const fetched = [];
+  const localStorage = makeMockStorage({
+    "dsh-acp-client:quota-visibility:v1": JSON.stringify({ codex: "hide" })
+  });
+  const mod = loadClient({
+    window: {
+      localStorage,
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      removeEventListener: (ev) => listeners.delete(ev)
+    },
+    fetch: async (url) => {
+      fetched.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          providers: { codex: { status: "ok", windows: [{ kind: "5h", remainingPercent: 90 }] } },
+          meta: { codex: { fetchedAt: Date.now() } }
+        })
+      };
+    }
+  });
+  const { AcpQuotaHeaderChips, setQuotaEnabledIds } = mod._quotaInternals;
+  setQuotaEnabledIds(["codex"]);
+  // Mount storage watcher by invoking hook helper directly via mock React effect execution.
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    memo: (fn) => fn,
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: (fn) => { fn(); },
+    useRef: (init) => ({ current: init })
+  };
+  const mod2 = loadClient({
+    require: (id) => (id === "react" ? mockReact : null),
+    window: {
+      localStorage,
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      removeEventListener: (ev) => listeners.delete(ev)
+    },
+    fetch: async (url) => {
+      fetched.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          providers: { codex: { status: "ok", windows: [{ kind: "5h", remainingPercent: 90 }] } },
+          meta: { codex: { fetchedAt: Date.now() } }
+        })
+      };
+    }
+  });
+  mod2._quotaInternals.setQuotaEnabledIds(["codex"]);
+  mod2._quotaInternals.AcpQuotaHeaderChips({ sessionId: "s1", useProjection: () => "standard" });
+  assert.equal(fetched.length, 0);
+  // Another tab removes the hide override and fires storage event.
+  localStorage.removeItem("dsh-acp-client:quota-visibility:v1");
+  const onStorage = listeners.get("storage");
+  assert.equal(typeof onStorage, "function");
+  onStorage({ key: "dsh-acp-client:quota-visibility:v1" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fetched.some((u) => String(u).includes("providers=codex")), true);
+  assert.equal(typeof AcpQuotaHeaderChips, "function");
+  assert.equal(typeof setQuotaEnabledIds, "function");
+});
+
+test("slash-command fetch coalesces concurrent keystrokes while refreshing an expired cached entry", async () => {
+  const requests = [];
+  let pendingResolve = null;
+  let aborted = 0;
+  let registeredTrigger = null;
+  const mod = loadClient({
+    fetch: async (url, init) => {
+      requests.push(url);
+      if (init && init.signal) {
+        init.signal.addEventListener("abort", () => { aborted += 1; }, { once: true });
+      }
+      if (requests.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, source: "fallback", agentName: "Claude", commands: [{ name: "help", description: "h" }] })
+        };
+      }
+      return await new Promise((resolve) => { pendingResolve = resolve; });
+    }
+  });
+  const ctx = {
+    inputTriggers: {
+      registerSource: (src) => {
+        registeredTrigger = src;
+        return () => {};
+      }
+    },
+    sessions: {
+      binding: (id) => (id === "s-cmd" ? {
+        session: {
+          header: { cwd: "/tmp" },
+          projections: {
+            faceOf: (k) => (k === "agentPreset" ? { getSnapshot: () => "claude", subscribe: () => () => {} } : undefined)
+          }
+        }
+      } : undefined)
+    },
+    get(k) { return this[k]; },
+    on() { return () => {}; },
+    effect(fn) { fn(); }
+  };
+  mod.bindAcpSlashCommands(ctx);
+  assert.ok(registeredTrigger);
+  const session = { sessionId: "s-cmd" };
+  // Initial call populates settled entry with short fallback TTL (3s).
+  await registeredTrigger.candidates(session, { query: "h", position: 2 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(requests.length, 1);
+
+  // Force TTL expiry by advancing Date.now temporarily.
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 10_000;
+    const p1 = registeredTrigger.candidates(session, { query: "h", position: 2 });
+    const p2 = registeredTrigger.candidates(session, { query: "he", position: 3 });
+    const p3 = registeredTrigger.candidates(session, { query: "hel", position: 4 });
+    assert.equal(requests.length, 2, "concurrent keystrokes must reuse in-flight refresh");
+    assert.equal(aborted, 0, "in-flight refresh must not abort itself on next keystroke");
+    pendingResolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, source: "live", agentName: "Claude", commands: [{ name: "help", description: "h" }] })
+    });
+    await Promise.all([p1, p2, p3]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("AcpQuotaHeaderChips hides signed-out providers unless active or pinned, and returns null when empty", () => {
   const localStorage = makeMockStorage();
   const mockReact = makeSimpleMockReact();

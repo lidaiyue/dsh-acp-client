@@ -272,6 +272,14 @@ test("AcpUpdater respects ttlMs=0 passive baseline without network", async () =>
     assert.equal(fetchCalls, 0);
     assert.equal(report.checkedAt, 0);
     assert.ok(report.items.every((i) => i.status === "unchecked"));
+
+    // Even after a manual check populates _cachedReport, ttlMs=0 passive calls must not hit network.
+    await updater.getReport({ force: true });
+    assert.ok(fetchCalls > 0);
+    const afterManual = fetchCalls;
+    const cachedPassive = await updater.getReport({ force: false });
+    assert.equal(fetchCalls, afterManual);
+    assert.ok(cachedPassive.checkedAt > 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

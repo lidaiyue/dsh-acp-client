@@ -99,10 +99,18 @@ function cloneCommand(cmd) {
   };
 }
 
-function normalizeCwdKey(cwd) {
+function normalizeCwdForLoader(cwd) {
   const s = trimmed(cwd);
   if (s === "") return "";
-  return s.length > 1 ? s.replace(/[\\/]+$/, "") : s;
+  if (s === "/" || s === "\\") return "/";
+  if (/^[A-Za-z]:[\\/]+$/.test(s)) return `${s[0]}:/`;
+  return s.replace(/[\\/]+$/, "");
+}
+
+function normalizeCwdKey(cwd, platform = process.platform) {
+  const base = normalizeCwdForLoader(cwd);
+  if (base === "") return "";
+  return platform === "win32" ? base.replace(/\\/g, "/").toLowerCase() : base;
 }
 
 function workspaceCacheKey(agentId, cwd = "") {
@@ -320,7 +328,8 @@ export class AcpCommandStore {
       const cur = this.get({ agentId: id, cwd });
       return { commands: cur.commands || [], source: cur.source, updatedAt: cur.updatedAt, stale: cur.stale };
     }
-    const dir = normalizeCwdKey(cwd);
+    const loaderDir = normalizeCwdForLoader(cwd);
+    const dir = normalizeCwdKey(loaderDir);
     const key = workspaceCacheKey(id, dir);
     const existing = this.inflight.get(key);
     if (existing) return existing;
@@ -337,7 +346,7 @@ export class AcpCommandStore {
     const waitMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : this.graceMs;
     const sid = sessionId === undefined || sessionId === null ? "" : String(sessionId).trim();
     const job = Promise.resolve()
-      .then(() => this.loader(dir, id, { graceMs: waitMs, ...(sid !== "" ? { sessionId: sid } : {}) }))
+      .then(() => this.loader(loaderDir, id, { graceMs: waitMs, ...(sid !== "" ? { sessionId: sid } : {}) }))
       .then((result) => {
         if (this.disposed) return { commands: [], source: "none", updatedAt: 0, stale: false };
         if (Array.isArray(result)) {

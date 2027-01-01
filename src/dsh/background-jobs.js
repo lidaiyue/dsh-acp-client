@@ -475,6 +475,8 @@ function asyncTaskOutcome(meta, killed) {
   return outcome("completed", meta && meta.detail);
 }
 
+const NON_TERMINAL_ASYNC_STATES = new Set(["", "pending", "queued", "starting", "running", "paused"]);
+
 export class BackgroundJobs {
   constructor({ jobs, owner, agentId, cancel, logger, pollIntervalMs, killSettleTimeoutMs, allowedRoots } = {}) {
     this.jobs = jobs && typeof jobs.start === "function" ? jobs : null;
@@ -931,14 +933,15 @@ export class BackgroundJobs {
     if (state !== "") meta.asyncStatus = state;
     const summary = trimmed(update.summary);
     if (summary !== "") meta.detail = summary;
+    const isNonTerminal = NON_TERMINAL_ASYNC_STATES.has(state);
+    if (!isNonTerminal) addBoundedKey(this.completedKeys, key);
     const live = this.live.get(key);
     if (!live || live.settled) return;
-    if (state === "running" || state === "paused") {
+    if (isNonTerminal) {
       if (meta.outputFile) this.#ensureOutputFilePoller(live, meta);
-      this.#progress(live, summary || state);
+      if (summary !== "" || state !== "") this.#progress(live, summary || state);
       return;
     }
-    addBoundedKey(this.completedKeys, key);
     this.#pollOutputFile(live);
     this.#settle(live, asyncTaskOutcome(meta, live.killRequested));
   }
@@ -1040,13 +1043,17 @@ export class BackgroundJobs {
     } else if (item.type === "tool_call" && TERMINAL_TOOL_STATUS.has(meta.toolStatus)) {
       addBoundedKey(this.settledWhileListed, item.key);
       this.#settle(entry, toolOutcome(meta, entry.killRequested));
+    } else if (item.type === "async_task" && meta.asyncStatus && !NON_TERMINAL_ASYNC_STATES.has(meta.asyncStatus)) {
+      addBoundedKey(this.completedKeys, item.key);
+      this.#pollOutputFile(entry);
+      this.#settle(entry, asyncTaskOutcome(meta, entry.killRequested));
     }
   }
 
   #ensureOutputFilePoller(entry, meta) {
     if (!entry || entry.settled || !meta || !meta.outputFile) return;
     const fileChanged = entry.outputFilePath !== meta.outputFile;
-    if (entry.outputFileTimer !== null && !fileChanged) return;
+    if ((entry.outputFileTimer !== null || entry.outputFilePolling) && !fileChanged) return;
     if (fileChanged) {
       entry.outputFileEpoch = (entry.outputFileEpoch || 0) + 1;
       entry.outputFilePolling = false;
@@ -1110,6 +1117,7 @@ export class BackgroundJobs {
     if (!entry || entry.settled) return;
     const meta = this.meta.get(entry.key);
     if (!meta || !meta.outputFile) return;
+    entry.outputFileEpoch = (entry.outputFileEpoch || 0) + 1;
     const res = pollOutputFileStateSync(meta.outputFile, entry.fileState, OUTPUT_FILE_MAX_TAIL_BYTES, this.allowedRoots);
     this.#applyPollResult(entry, meta, res);
   }

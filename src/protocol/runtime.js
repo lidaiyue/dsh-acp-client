@@ -17,7 +17,7 @@ import { spawn } from "node:child_process";
 
 import { deferred, isObject, redact, sleep, textOf, trimmed } from "../util.js";
 import { FrameDecoder, MAX_FRAME_BYTES, StderrRing } from "./framing.js";
-import { resolveSpawnCommand } from "./launch-command.js";
+import { resolveSpawnCommand, terminateProcessTree } from "./launch-command.js";
 import { createUpdateNormalizer, negotiateInitialize } from "./dialect.js";
 import { PendingSessionUpdates, applyTerminalUpdate } from "./terminal-staging.js";
 import {
@@ -139,6 +139,7 @@ export class AcpSessionRuntime {
     this.permissionOutcomes = new Map();
     this.elicitations = new Map();
     this._clearExitFallback = null;
+    this._liveChildren = new Map();
 
     this.busy = false;
     this.lastActivityAt = Date.now();
@@ -290,7 +291,7 @@ export class AcpSessionRuntime {
 
     try {
       this.lastActivityAt = Date.now();
-      await this.#ensureSession(workspace, { resume: true, persist: true, signal });
+      await this.#ensureSession(workspace, { resume: true, persist: true, signal, fromPrompt: true });
       const model = trimmed(hooks.model);
       if (model !== "") await this.setModel(model);
       const effort = trimmed(hooks.reasoningEffort);
@@ -620,19 +621,44 @@ export class AcpSessionRuntime {
     return false;
   }
 
-  dispose({ immediate = false } = {}) {
+  hasLiveChildren() {
+    for (const child of [...this._liveChildren.keys()]) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        const entry = this._liveChildren.get(child);
+        if (entry && entry.killTimer) clearTimeout(entry.killTimer);
+        this._liveChildren.delete(child);
+      }
+    }
+    return this._liveChildren.size > 0;
+  }
+
+  dispose({ immediate = false, sync = false } = {}) {
     this.disposed = true;
     try { if (this.backgroundJobs && typeof this.backgroundJobs.close === "function") this.backgroundJobs.close("session closed"); } catch {}
     this.backgroundJobs = null;
     this.onSessionEvent = undefined;
     this.#cancelWaiters("disposed", { notify: false });
-    // Graceful ACP v2 session/close (best-effort, non-blocking) before SIGTERM.
+    // Graceful ACP v2 session/close (best-effort, non-blocking) before closing stdin / terminating.
     if (!immediate && this.generation === 2 && this.sessionId && this.child && !this.exited) {
       try {
         this.#write({ jsonrpc: "2.0", id: this.nextId++, method: "session/close", params: { sessionId: this.sessionId } });
       } catch {}
     }
-    this.#killChild({ immediate });
+    this.#killChild({ immediate, sync });
+    if (immediate) {
+      for (const [child, entry] of [...this._liveChildren.entries()]) {
+        if (entry && entry.killTimer) { clearTimeout(entry.killTimer); entry.killTimer = null; }
+        try { child.stdin?.destroy(); } catch {}
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        if (child.exitCode === null && child.signalCode === null) {
+          this.#signalChild(child, "SIGKILL", { sync });
+        }
+        if (sync || child.exitCode !== null || child.signalCode !== null) {
+          this._liveChildren.delete(child);
+        }
+      }
+    }
   }
 
   #configOptionParams(configId, value) {
@@ -713,6 +739,7 @@ export class AcpSessionRuntime {
   async #ensureSession(workspace, options = {}) {
     const resume = Boolean(options && options.resume);
     const persist = Boolean(options && options.persist);
+    const fromPrompt = Boolean(options && options.fromPrompt);
     const signal = options && options.signal;
 
     while (this._ensureInflight !== null) {
@@ -727,7 +754,7 @@ export class AcpSessionRuntime {
       // Serialize incompatible or cross-workspace startups: tear down a prior
       // start for a different workspace and wait for it to finish before starting anew.
       if (inflight.workspace !== workspace) {
-        if (this.busy) {
+        if (this.busy && !fromPrompt) {
           throw new WorkspaceError("busy", "a turn is already in progress");
         }
         inflight.superseded = true;
@@ -744,7 +771,7 @@ export class AcpSessionRuntime {
     }
 
     const entry = { workspace, resume, persist, superseded: false, promise: null };
-    const promise = this.#ensureSessionOnce(workspace, { resume, persist, signal, entry });
+    const promise = this.#ensureSessionOnce(workspace, { resume, persist, fromPrompt, signal, entry });
     entry.promise = promise;
     this._ensureInflight = entry;
     try {
@@ -771,7 +798,7 @@ export class AcpSessionRuntime {
     this.lastActivityAt = Date.now();
   }
 
-  async #ensureSessionOnce(workspace, { resume = false, persist = false, signal, entry } = {}) {
+  async #ensureSessionOnce(workspace, { resume = false, persist = false, fromPrompt = false, signal, entry } = {}) {
     const startedAt = Date.now();
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
     if (entry && entry.superseded) throw Object.assign(new Error("cancelled"), { code: "cancelled" });
@@ -840,7 +867,7 @@ export class AcpSessionRuntime {
     };
 
     if (this.child !== null) {
-      if (this.busy && !this.exited) throw new WorkspaceError("busy", "a turn is already in progress");
+      if (this.busy && !fromPrompt && !this.exited) throw new WorkspaceError("busy", "a turn is already in progress");
       this.#killChild();
     }
     await this.#spawn(workspace);
@@ -1404,6 +1431,16 @@ export class AcpSessionRuntime {
     this._spawnFailure = "";
     this.stderr = new StderrRing(redact);
     this.writer = child.stdin;
+    const liveEntry = { killTimer: null };
+    this._liveChildren.set(child, liveEntry);
+    const untrackChild = () => {
+      if (liveEntry.killTimer !== null) { clearTimeout(liveEntry.killTimer); liveEntry.killTimer = null; }
+      this._liveChildren.delete(child);
+    };
+    child.once("exit", () => {
+      if (liveEntry.killTimer !== null) { clearTimeout(liveEntry.killTimer); liveEntry.killTimer = null; }
+    });
+    child.once("close", untrackChild);
 
     child.stdin.on("error", (err) => {
       if (!isCurrent()) return;
@@ -1458,6 +1495,7 @@ export class AcpSessionRuntime {
       clearExitFallback();
       if (closed) return;
       closed = true;
+      untrackChild();
       if (!isCurrent()) return;
       if (fromFallback) {
         try { child.stdin?.destroy(); } catch {}
@@ -1891,15 +1929,16 @@ export class AcpSessionRuntime {
     this.#emitCatalog(parsed);
   }
 
-  #signalChild(child, sig) {
+  #signalChild(child, sig, { sync = false } = {}) {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
-      try { process.kill(-child.pid, sig); return; } catch {}
-    }
-    try { child.kill(sig); } catch {}
+    terminateProcessTree(child, {
+      force: sig === "SIGKILL",
+      sync,
+      detached: process.platform !== "win32",
+    });
   }
 
-  #killChild({ immediate = false } = {}) {
+  #killChild({ immediate = false, sync = false } = {}) {
     this._spawnGen += 1;
     if (this._clearExitFallback) {
       try { this._clearExitFallback(); } catch {}
@@ -1940,22 +1979,46 @@ export class AcpSessionRuntime {
     if (child === null) return;
     try { child.stdout?.removeAllListeners("data"); } catch {}
     try { child.stderr?.removeAllListeners("data"); } catch {}
+    try { child.stdout?.resume?.(); } catch {}
+    try { child.stderr?.resume?.(); } catch {}
     try { child.removeAllListeners("error"); child.removeAllListeners("exit"); child.removeAllListeners("close"); } catch {}
     child.on("error", () => {});
-    try { child.stdin?.destroy(); } catch {}
-    try { child.stdout?.destroy(); } catch {}
-    try { child.stderr?.destroy(); } catch {}
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    if (immediate) {
-      this.#signalChild(child, "SIGKILL");
+    const liveEntry = this._liveChildren.get(child) || { killTimer: null };
+    if (liveEntry.killTimer !== null) { clearTimeout(liveEntry.killTimer); liveEntry.killTimer = null; }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      try { child.stdin?.destroy(); } catch {}
+      try { child.stdout?.destroy(); } catch {}
+      try { child.stderr?.destroy(); } catch {}
+      this._liveChildren.delete(child);
       return;
     }
-    this.#signalChild(child, "SIGTERM");
-    const killer = setTimeout(() => this.#signalChild(child, "SIGKILL"), 1000);
+    this._liveChildren.set(child, liveEntry);
+    const cleanupEntry = () => {
+      if (liveEntry.killTimer !== null) { clearTimeout(liveEntry.killTimer); liveEntry.killTimer = null; }
+      this._liveChildren.delete(child);
+    };
+    child.once("exit", cleanupEntry);
+    child.once("close", cleanupEntry);
+    if (immediate) {
+      try { child.stdin?.destroy(); } catch {}
+      try { child.stdout?.destroy(); } catch {}
+      try { child.stderr?.destroy(); } catch {}
+      this.#signalChild(child, "SIGKILL", { sync });
+      if (sync) cleanupEntry();
+      return;
+    }
+    // End stdin cleanly so queued ACP v2 session/close and cancel frames flush before escalation.
+    try { child.stdin?.end(); } catch {}
+    this.#signalChild(child, "SIGTERM", { sync: false });
+    const killer = setTimeout(() => {
+      liveEntry.killTimer = null;
+      try { child.stdin?.destroy(); } catch {}
+      try { child.stdout?.destroy(); } catch {}
+      try { child.stderr?.destroy(); } catch {}
+      this.#signalChild(child, "SIGKILL", { sync: false });
+    }, 1000);
     if (typeof killer.unref === "function") killer.unref();
-    const clearKiller = () => clearTimeout(killer);
-    child.once("exit", clearKiller);
-    child.once("close", clearKiller);
+    liveEntry.killTimer = killer;
   }
 }
 

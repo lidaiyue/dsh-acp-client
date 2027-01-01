@@ -22,7 +22,9 @@ export function expandHome(value, home = homedir()) {
   const trimmed = value.trim();
   if (trimmed === "") return "";
   if (trimmed === "~") return home;
-  return trimmed.startsWith("~/") ? join(home, trimmed.slice(2)) : trimmed;
+  return trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+    ? join(home, trimmed.slice(2))
+    : trimmed;
 }
 
 export function refreshError(message, kind) {
@@ -100,7 +102,7 @@ export function parseExpiresAt(value) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-const LOCAL_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/;
+const LOCAL_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3})\d*)?$/;
 
 export function parseInstant(value, options = {}) {
   const allowSeconds = options.allowSeconds !== false;
@@ -119,12 +121,13 @@ export function parseInstant(value, options = {}) {
       const hour = Number(match[4]);
       const minute = Number(match[5]);
       const second = Number(match[6]);
+      const frac = match[7] !== undefined ? Number(match[7].padEnd(3, "0")) : 0;
       const ms = utc
-        ? Date.UTC(year, month, day, hour, minute, second)
-        : new Date(year, month, day, hour, minute, second).getTime();
+        ? Date.UTC(year, month, day, hour, minute, second, frac)
+        : new Date(year, month, day, hour, minute, second, frac).getTime();
       return Number.isFinite(ms) ? ms : undefined;
     }
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
       const num = Number(trimmed);
       if (Number.isFinite(num) && num > 0) return num > 1e12 ? num : (allowSeconds ? num * 1000 : undefined);
       return undefined;

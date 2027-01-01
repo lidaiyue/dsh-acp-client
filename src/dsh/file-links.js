@@ -31,7 +31,7 @@ function fileUriToLocalTarget(uri) {
     if (host.toLowerCase() !== "localhost") return undefined;
     rawPath = beforeHash.slice(slash);
   }
-  if (rawPath.startsWith("//")) return undefined;
+  if (rawPath.startsWith("//") || rawPath.includes("\\") || parsed.pathname.startsWith("//")) return undefined;
 
   if (/^\/[A-Za-z](?::|%3[Aa])(?:\/|$)/.test(rawPath)) {
     rawPath = rawPath.slice(1).replace(/^([A-Za-z])%3[Aa]/, "$1:");
@@ -39,7 +39,7 @@ function fileUriToLocalTarget(uri) {
 
   let decoded;
   try { decoded = decodeURIComponent(rawPath); } catch { return undefined; }
-  if (decoded === "" || decoded.startsWith("//") || /[\u0000-\u001f\u007f]/.test(decoded)) return undefined;
+  if (decoded === "" || decoded.startsWith("//") || /[\u0000-\u001f\u007f\\]/.test(decoded)) return undefined;
   if (rawHash === "") return rawPath;
   if (/[\u0000-\u001f\u007f]/.test(rawHash)) return undefined;
   let decodedHash;

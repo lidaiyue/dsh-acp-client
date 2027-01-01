@@ -358,9 +358,10 @@ export function parseModelCatalog(result) {
   }
 
   if (!currentId) {
-    const allowCur = (!isThoughtConfigOption(result) && !isModeConfigOption(result))
-      || Array.isArray(result.configOptions)
-      || isModelConfigOption(result);
+    const hasSingleOptionIdentity = trimmed(result.configId) !== "" || trimmed(result.id) !== "" || trimmed(result.category) !== "";
+    const allowCur = Array.isArray(result.configOptions)
+      || isModelConfigOption(result)
+      || (!hasSingleOptionIdentity && !isThoughtConfigOption(result) && !isModeConfigOption(result));
     currentId = stringifyId(
       result.currentId ?? result.currentModelId ?? (allowCur ? result.currentValue : "") ?? (allowCur ? result.model : "")
     );
@@ -710,9 +711,7 @@ export class ModelCatalog {
       if (this.disposed) return this.snapshot();
       this.apply(parseModelCatalog(result));
       if (this.models.length === 0) {
-        const err = Object.assign(new Error("empty catalog"), { code: EMPTY_CATALOG_CODE });
-        this.#fail(err);
-        throw err;
+        throw Object.assign(new Error("empty catalog"), { code: EMPTY_CATALOG_CODE });
       }
       return this.snapshot();
     } catch (err) {

@@ -30,8 +30,17 @@ function launchFingerprint(launch) {
   });
 }
 
-function normalizeDir(dir) {
-  return trimmed(dir).replace(/[\\/]+$/, "");
+function normalizeDir(dir, platform = process.platform) {
+  const s = trimmed(dir);
+  if (s === "") return "";
+  if (s === "/" || s === "\\") return "/";
+  if (/^[A-Za-z]:[\\/]+$/.test(s)) {
+    const drive = platform === "win32" ? s[0].toLowerCase() : s[0];
+    return `${drive}:/`;
+  }
+  let stripped = s.replace(/[\\/]+$/, "");
+  if (platform === "win32") stripped = stripped.replace(/\\/g, "/").toLowerCase();
+  return stripped;
 }
 
 function sessionIdFromHost(key, host) {
@@ -49,6 +58,7 @@ export class AcpDirector {
     this.hostFingerprints = new Map();
     this.routers = new Map();
     this.probes = new Set();
+    this.dyingHosts = new Set();
     this.warmPromises = new Map();
     this.disposed = false;
     this.onCatalog = typeof hooks.onCatalog === "function" ? hooks.onCatalog : undefined;
@@ -85,6 +95,14 @@ export class AcpDirector {
     return false;
   }
 
+  _pruneDyingHosts() {
+    for (const h of [...this.dyingHosts]) {
+      if (!h || typeof h.hasLiveChildren !== "function" || !h.hasLiveChildren()) {
+        this.dyingHosts.delete(h);
+      }
+    }
+  }
+
   _disposeHostEntry(key, host) {
     this.hosts.delete(key);
     this.hostFingerprints.delete(key);
@@ -94,7 +112,15 @@ export class AcpDirector {
       this.routers.delete(key);
       router.closeAll({ cancelled: false }).catch(() => {});
     }
-    try { if (host) host.dispose(); } catch {}
+    this._pruneDyingHosts();
+    try {
+      if (host) {
+        host.dispose();
+        if (typeof host.hasLiveChildren === "function" && host.hasLiveChildren()) {
+          this.dyingHosts.add(host);
+        }
+      }
+    } catch {}
   }
 
   _hasLiveWork(host) {
@@ -388,11 +414,11 @@ export class AcpDirector {
         return exact.availableCommands;
       }
     }
-    const targetCwd = trimmed(cwd).replace(/[\\/]+$/, "");
+    const targetCwd = normalizeDir(cwd);
     if (targetCwd === "") return null;
     for (const host of this.hosts.values()) {
       if (!host || host.agentId !== id || host.child === null || host.exited || !Array.isArray(host.availableCommands)) continue;
-      if (trimmed(host.cwd).replace(/[\\/]+$/, "") === targetCwd) {
+      if (normalizeDir(host.cwd) === targetCwd) {
         return host.availableCommands;
       }
     }
@@ -530,12 +556,20 @@ export class AcpDirector {
     for (const key of [...this.warmPromises.keys()]) {
       if (String(key).startsWith(prefix)) this.warmPromises.delete(key);
     }
+    this._pruneDyingHosts();
     for (const key of [...this.hosts.keys()]) {
       if (!String(key).startsWith(prefix)) continue;
       const host = this.hosts.get(key);
       this.hosts.delete(key);
       this.hostFingerprints.delete(key);
-      try { if (host) host.dispose(); } catch {}
+      try {
+        if (host) {
+          host.dispose();
+          if (typeof host.hasLiveChildren === "function" && host.hasLiveChildren()) {
+            this.dyingHosts.add(host);
+          }
+        }
+      } catch {}
     }
     for (const key of [...this.routers.keys()]) {
       if (!String(key).startsWith(prefix)) continue;
@@ -553,6 +587,8 @@ export class AcpDirector {
     this.warmPromises.clear();
     for (const host of this.hosts.values()) { try { host.dispose(options); } catch {} }
     this.hosts.clear();
+    for (const host of [...this.dyingHosts]) { try { host.dispose(options); } catch {} }
+    this.dyingHosts.clear();
     this.hostFingerprints.clear();
     for (const router of this.routers.values()) { router.closeAll({ cancelled: false }).catch(() => {}); }
     this.routers.clear();

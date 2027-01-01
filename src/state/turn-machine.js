@@ -100,6 +100,7 @@ export class TurnMachine {
 
     this.streamQueue = [];
     this.rootTools = new ToolCallStore();
+    this.settledAliases = new Map();
     this.planSeq = 0;
     this.lastTodoSnapshot = "";
     this.permissionTasks = [];
@@ -236,7 +237,7 @@ export class TurnMachine {
   }
 
   start() {
-    if (this._started || this.finalized) return;
+    if (this._started || this.settled || this.finalized || this.turnSignal.aborted) return;
     this._started = true;
     this.#startPrompt();
   }
@@ -394,6 +395,7 @@ export class TurnMachine {
         if (oldKey.includes("#attempt")) continue;
         const newKey = `${oldKey}${suffix}`;
         this.rootTools.tracks.delete(oldKey);
+        this.settledAliases.set(oldKey, track);
         track.callId = newKey;
         track.entry.toolCallId = newKey;
         this.rootTools.tracks.set(newKey, track);
@@ -545,10 +547,10 @@ export class TurnMachine {
     }
   }
 
-  #createInteractionController(id) {
+  #createInteractionController(id, kind = "permission") {
     const key = String(id ?? "");
     const controller = new AbortController();
-    const state = { controller, closedExternally: false };
+    const state = { controller, kind, closedExternally: false };
     const onTurnAbort = () => {
       const reason = this.turnSignal.reason !== undefined
         ? this.turnSignal.reason
@@ -579,6 +581,13 @@ export class TurnMachine {
       this.pendingInteractions.delete(key);
       state.closedExternally = true;
       try { state.controller.abort(reason); } catch {}
+      try {
+        if (state.kind === "elicitation") {
+          Promise.resolve(this.host?.resolveElicitation?.({ id: key, decision: "cancelled" })).catch(() => {});
+        } else {
+          Promise.resolve(this.host?.resolvePermission?.({ id: key, decision: "cancelled" })).catch(() => {});
+        }
+      } catch {}
     }
   }
 
@@ -616,7 +625,7 @@ export class TurnMachine {
       ? (owner.node.label || owner.node.name)
       : this.subagentRouter.labelForSession(event && event.sessionId, this.rootAcpSessionId);
 
-    const { state, signal, dispose } = this.#createInteractionController(event && event.id);
+    const { state, signal, dispose } = this.#createInteractionController(event && event.id, "permission");
     this.#beginPermissionWait();
     let task;
     task = (async () => {
@@ -653,7 +662,7 @@ export class TurnMachine {
   }
 
   #resolveElicitation(event) {
-    const { state, signal, dispose } = this.#createInteractionController(event && event.id);
+    const { state, signal, dispose } = this.#createInteractionController(event && event.id, "elicitation");
     this.#beginPermissionWait();
     let task;
     task = (async () => {
@@ -1497,6 +1506,25 @@ export class TurnMachine {
   }
 
   async awaitTool(callId, signal) {
+    const key = String(callId);
+    if (!this.rootTools.tracks.has(key) && this.settledAliases.has(key)) {
+      const track = this.settledAliases.get(key);
+      if (track && track.settled) return track.entry;
+      if (signal && signal.aborted) return { ...(track && track.entry ? track.entry : {}), status: "cancelled" };
+      if (track && track.gate) {
+        if (!signal) return track.gate.promise;
+        return new Promise((resolve) => {
+          const onAbort = () => {
+            resolve({ ...(track.entry ? track.entry : {}), status: "cancelled" });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          track.gate.promise.then((entry) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(entry);
+          });
+        });
+      }
+    }
     return this.rootTools.awaitSettlement(callId, signal);
   }
 
@@ -1538,6 +1566,20 @@ export class TurnMachine {
     this.#clearRetryTimer();
     this.#clearAllWeakSubagentTimers();
     if (this.signal !== undefined) this.signal.removeEventListener("abort", this._onAbort);
+    // Wait briefly for in-flight approvals that raced with normal turn end (e.g. already-resolved
+    // approvals finishing on the next microtask), then force-close any still-pending interactions
+    // so cleanup() never deadlocks and host.permissions/elicitations cannot leak.
+    if (this.permissionTasks.length > 0 && this.pendingInteractions.size > 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 250);
+        if (typeof timer.unref === "function") timer.unref();
+        Promise.allSettled([...this.permissionTasks]).then(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    this.#closeAllInteractions("cancelled");
     if (this.permissionTasks.length > 0) await Promise.allSettled([...this.permissionTasks]);
     try { await this.promptPromise; } catch {}
     this.finalized = true;

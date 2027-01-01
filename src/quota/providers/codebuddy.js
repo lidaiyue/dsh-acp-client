@@ -20,6 +20,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath, sep, win32 } from "node:path";
 
+import { resolveSpawnCommand, terminateProcessTree } from "../../protocol/launch-command.js";
 import { expandHome, parseFiniteNumber, parseInstant as parseSharedInstant, parseRetryAfterMs } from "../shared.js";
 import { directFetch, overseasFetch } from "../http.js";
 
@@ -287,11 +288,14 @@ async function atRestKey() {
           fn(value);
         };
         try {
-          child = execFile(executable, ["-e", source], {
-            env: atRestKeyEnv(process.env),
+          const execEnv = atRestKeyEnv(process.env);
+          const resolved = resolveSpawnCommand(executable, ["-e", source], execEnv);
+          child = execFile(resolved.command, resolved.args, {
+            env: execEnv,
             timeout: 0,
             windowsHide: true,
             maxBuffer: 1024 * 1024,
+            ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           }, (error, stdout, stderr) => {
             if (error !== null) {
               finish(reject, new Error(`WorkBuddy app did not provide its at-rest key (${stderr.trim() || error.message})`));
@@ -308,7 +312,7 @@ async function atRestKey() {
           const error = new Error("WorkBuddy app timed out providing its at-rest key");
           error.code = "ETIMEDOUT";
           error.killed = true;
-          try { child.kill("SIGKILL"); } catch {}
+          terminateProcessTree(child, { force: true, sync: false });
           finish(reject, error);
         }, 10_000);
         timer.unref?.();
@@ -500,6 +504,9 @@ async function currentCredential() {
     } catch (error) {
       if (credential.expiresAtMs !== 0 && Date.now() >= credential.expiresAtMs) {
         refreshedCredential = undefined;
+        if (error && (error.kind === "auth" || error.status === 400 || error.status === 401 || error.status === 403)) {
+          return { status: "signed-out" };
+        }
         throw error;
       }
     }

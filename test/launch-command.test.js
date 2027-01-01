@@ -223,6 +223,30 @@ test("resolveSpawnCommand falls back to cmd.exe for unparseable or dangling shim
     assert.throws(() => resolveSpawnCommand(customCmd, [bad], env, opts), (err) => err && err.code === "UNSAFE_ARG");
   }
 
+  // Batch delimiters (=, ,, ;) must be quoted for cmd.exe fallback.
+  assert.equal(quoteWinArg("--omit=dev"), '"--omit=dev"');
+  assert.equal(quoteWinArg("a,b"), '"a,b"');
+  assert.equal(quoteWinArg("a;b"), '"a;b"');
+
+  // Extensionless POSIX #!/bin/sh shim must not shadow .cmd/.exe on Windows.
+  const shimDir = "C:\\npm-global";
+  const realScript = `${shimDir}\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy`;
+  const shadowVfs = makeVirtualWinFs({
+    [`${shimDir}\\codebuddy`]: "#!/bin/sh\nexec node foo\n",
+    [`${shimDir}\\codebuddy.cmd`]: MODERN_CODEBUDDY_CMD,
+    [`${shimDir}\\node.exe`]: "",
+    [realScript]: "",
+  });
+  const shadowOpts = { platform: "win32", pathApi: path.win32, fs: shadowVfs };
+  assert.deepEqual(resolveSpawnCommand(`${shimDir}\\codebuddy`, ["--acp"], env, shadowOpts), {
+    command: `${shimDir}\\node.exe`,
+    args: [realScript, "--acp"],
+  });
+  assert.deepEqual(resolveSpawnCommand("codebuddy", ["--acp"], { PATH: `"${shimDir}"` }, shadowOpts), {
+    command: `${shimDir}\\node.exe`,
+    args: [realScript, "--acp"],
+  });
+
   // Parsed Node shim runs directly without cmd.exe, so special chars are safe as argv elements.
   const codebuddyScript = `${dir}\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy`;
   const safeVfs = makeVirtualWinFs({

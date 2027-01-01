@@ -85,8 +85,16 @@ export function agentEnv(source, extra) {
     if (ENV_PASSTHROUGH.some((re) => re.test(key))) env[key] = value;
   }
   if (isObject(extra)) {
+    const isWin = process.platform === "win32";
     for (const [key, value] of Object.entries(extra)) {
-      if (value !== undefined) env[key] = value;
+      if (value === undefined) continue;
+      if (isWin) {
+        const lower = key.toLowerCase();
+        for (const existing of Object.keys(env)) {
+          if (existing !== key && existing.toLowerCase() === lower) delete env[existing];
+        }
+      }
+      env[key] = value;
     }
   }
   return env;

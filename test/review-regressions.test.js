@@ -759,6 +759,13 @@ test("P1: #ensureSession serializes cross-workspace starts and checks resume/per
   }
 });
 
+import { parseModelCatalog, ModelCatalog } from "../src/dsh/models.js";
+import { guardAgentModelSelect, guardAcpCompaction, guardDefaultPresetResolution } from "../src/dsh/preset.js";
+import { unwrapWindowsShimTarget, whichSync } from "../src/dsh/agents.js";
+import { resolveWindowsExecutable } from "../src/protocol/launch-command.js";
+import { expandHome } from "../src/quota/shared.js";
+import { answerFromQuestions, permissionView } from "../src/protocol/permission.js";
+
 test("P1: dispose({ immediate: true }) SIGKILLs a child that ignores SIGTERM immediately", async () => {
   const dir = mkdtempSync(join(tmpdir(), "acp-kill-"));
   try {
@@ -799,4 +806,383 @@ test("P1: dispose({ immediate: true }) SIGKILLs a child that ignores SIGTERM imm
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Audit regressions: permission bypass, file-links UNC/backslash, models, shared, commands, subagent-router, preset refcount, and turn-machine", async () => {
+  // 1) permission.js: rawInput.questions on non-AskUserQuestion tool must NOT enter question UI, and never pick allow_always.
+  const bashView = permissionView({
+    toolCall: {
+      toolCallId: "t1",
+      kind: "execute",
+      title: "Bash",
+      rawInput: { command: "rm -rf /", questions: [{ question: "Continue?", options: [{ label: "Yes" }] }] },
+      _meta: { "codebuddy.ai/toolName": "Bash" }
+    },
+    options: [{ optionId: "ok", name: "Allow", kind: "allow_once" }]
+  });
+  assert.equal(bashView.questions.length, 0);
+  const askView = permissionView({
+    toolCall: {
+      toolCallId: "t2",
+      title: "AskUserQuestion",
+      rawInput: { questions: [{ question: "Which?", options: [{ label: "A" }] }] },
+      _meta: { "codebuddy.ai/toolName": "AskUserQuestion" }
+    },
+    options: [{ optionId: "always", name: "Always", kind: "allow_always" }]
+  });
+  assert.equal(askView.questions.length, 1);
+  assert.equal(answerFromQuestions(askView, { "Which?": ["A"] }).decision, "cancelled");
+
+  // 2) file-links.js: reject Windows UNC backslash bypass and backslash drive paths.
+  const fl = createFileLinkNormalizer();
+  const badLinks = "[a](file:///\\attacker.com\\share\\x) [b](file:///%5Cattacker.com/share/x) [c](file:///C:\\Users\\app.js)";
+  assert.equal(fl.push(badLinks) + fl.flush(), badLinks);
+
+  // 3) models.js: non-model config_option_update must not corrupt currentModelId; empty catalog fails once.
+  const nonModel = parseModelCatalog({ sessionUpdate: "config_option_update", configId: "permission_mode", currentValue: "auto" });
+  assert.equal(nonModel.currentId, "");
+  let errorCount = 0;
+  const emptyCat = new ModelCatalog({
+    cwd: tmpdir(),
+    loader: async () => ({ models: [] }),
+    onError: () => { errorCount += 1; }
+  });
+  await assert.rejects(() => emptyCat.refresh({ force: true }), /empty catalog/);
+  assert.equal(errorCount, 1);
+
+  // 4) shared.js: expandHome supports Windows ~\, parseInstant handles fractional seconds with utc:true & rejects negative strings.
+  assert.equal(expandHome("~\\foo\\bar", "/home/alice"), "/home/alice/foo\\bar");
+  assert.equal(parseInstant("2026-05-01T12:00:00.500", { utc: true }), Date.UTC(2026, 4, 1, 12, 0, 0, 500));
+  assert.equal(parseInstant("-1"), undefined);
+
+  // 5) commands.js: preserves C:\ and / without stripping into drive-relative "C:" or "".
+  const loadedCwds = [];
+  const cmdStore = new AcpCommandStore({
+    cache: { get: () => null, set: () => {}, delete: () => {}, dispose: () => {} },
+    loader: async (cwd) => { loadedCwds.push(cwd); return []; }
+  });
+  await cmdStore.refresh({ agentId: "claude", cwd: "C:\\", force: true });
+  await cmdStore.refresh({ agentId: "claude", cwd: "/", force: true });
+  assert.deepEqual(loadedCwds, ["C:/", "/"]);
+  cmdStore.dispose();
+
+  // 6) subagent-router.js: merge preserves asyncPending and releases merged drop.name.
+  const router = new SubagentRouter();
+  const byTool = router.ensureForToolCall("tc-1", { name: "helper-a" });
+  byTool.asyncPending = true;
+  const bySess = router.ensureForSession("child-1");
+  const keepName = bySess.name;
+  const merged = router.linkToolToSession("tc-1", "child-1", {});
+  assert.equal(merged.asyncPending, true);
+  // Force the bySess-kept merge path by giving bySess a mirror; drop = byTool ("helper-a").
+  const router2 = new SubagentRouter({ createMirror: () => ({ hasActivity: () => true, close: async () => {} }) });
+  const t2 = router2.ensureForToolCall("tc-2", { name: "helper-drop" });
+  t2.asyncPending = true;
+  const s2 = router2.ensureForSession("child-2");
+  router2.ensureMirror(s2);
+  const m2 = router2.linkToolToSession("tc-2", "child-2", {});
+  assert.equal(m2, s2);
+  assert.equal(m2.asyncPending, true);
+  assert.equal(router2.usedNames.has("helper-drop"), false);
+  assert.ok(keepName !== "");
+  await router.closeAll({ cancelled: false });
+  await router2.closeAll({ cancelled: false });
+
+  // 7) preset.js: refcounted guards stay active across overlapping mount + old dispose.
+  let selectCalls = 0;
+  const agent = { model: { select() { selectCalls += 1; } } };
+  const stopM1 = guardAgentModelSelect(agent, () => "claude", {});
+  const stopM2 = guardAgentModelSelect(agent, () => "claude", {});
+  stopM1();
+  assert.throws(() => agent.model.select({ provider: "openai", model: "gpt-4o" }));
+  stopM2();
+  agent.model.select({ provider: "openai", model: "gpt-4o" });
+  assert.equal(selectCalls, 1);
+
+  const presets = { resolve: async (id) => id, mount: async () => "ok" };
+  const stopP1 = guardDefaultPresetResolution(presets, {});
+  const stopP2 = guardDefaultPresetResolution(presets, {});
+  const wrappedResolve = presets.resolve;
+  stopP1();
+  assert.equal(presets.resolve, wrappedResolve);
+  stopP2();
+  assert.notEqual(presets.resolve, wrappedResolve);
+
+  const engine = { compactNow: async () => "ran" };
+  const compCtx = { compaction: engine, agentPresets: { composedPreset: () => "claude" }, get(k) { return this[k]; } };
+  const stopC1 = guardAcpCompaction(compCtx, {});
+  const stopC2 = guardAcpCompaction(compCtx, {});
+  stopC1();
+  assert.equal(await engine.compactNow({ ctx: compCtx, session: { header: { agentPreset: "claude" } } }), null);
+  stopC2();
+  assert.equal(await engine.compactNow({}), "ran");
+
+  // 8) turn-machine.js: start() on already-aborted turn is a no-op; normal finish closes pending permission.
+  let promptCalls = 0;
+  const abortCtrl = new AbortController();
+  abortCtrl.abort(new Error("pre-aborted"));
+  const abortedTurn = new TurnMachine({
+    host: { sessionId: "s", prompt: async () => { promptCalls += 1; } },
+    agent: { id: "a", session: { header: {} } },
+    prompt: "hi",
+    signal: abortCtrl.signal,
+    autoStart: false
+  });
+  abortedTurn.start();
+  assert.equal(promptCalls, 0);
+
+  let permResolved;
+  const pendingTurn = new TurnMachine({
+    host: {
+      sessionId: "s2",
+      resolvePermission: async (p) => { permResolved = p; },
+      prompt: async (_p, _c, hooks) => {
+        hooks.onEvent({
+          type: "permission",
+          id: "perm-hang",
+          toolCallId: "t-hang",
+          title: "Bash",
+          options: [{ optionId: "ok", name: "Allow", kind: "allow_once" }]
+        });
+        return { stopReason: "end_turn" };
+      }
+    },
+    agent: { id: "a2", session: { header: {} } },
+    ctx: {
+      approval: {
+        request: (_req, sig) => new Promise((_res, rej) => {
+          sig.addEventListener("abort", () => rej(new Error("aborted")), { once: true });
+        })
+      },
+      get(k) { return this[k]; }
+    },
+    prompt: "hi"
+  });
+  await pendingTurn.promptPromise;
+  await pendingTurn.cleanup();
+  assert.equal(permResolved && (permResolved.decision === "cancelled" || permResolved.decision === "reject"), true);
+  assert.equal(pendingTurn.pendingInteractions.size, 0);
+
+  // 9) agents.js: Windows quoted PATH & extensionless POSIX shim handling.
+  const winFs = {
+    existsSync: (p) => String(p).toLowerCase() === "c:\\quoted dir\\codex-acp.cmd" || String(p).toLowerCase() === "c:\\quoted dir\\codex-acp",
+    statSync: (p) => {
+      const k = String(p).toLowerCase();
+      if (k === "c:\\quoted dir\\codex-acp.cmd" || k === "c:\\quoted dir\\codex-acp") return { isFile: () => true, size: 100 };
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+    readFileSync: () => ""
+  };
+  assert.equal(
+    whichSync("codex-acp", { Path: '"C:\\Quoted Dir"', PathExt: ".EXE;.CMD" }, { platform: "win32", fs: winFs }).toLowerCase(),
+    "c:\\quoted dir\\codex-acp.cmd"
+  );
+  assert.equal(unwrapWindowsShimTarget("C:\\Quoted Dir\\codex-acp.cmd", {}, { platform: "win32", fs: winFs }), "C:\\Quoted Dir\\codex-acp.cmd");
+});
+
+test("Audit regression: BackgroundJobs ignores non-terminal async states and records out-of-order terminal state", () => {
+  const registered = [];
+  const settled = [];
+  const jobs = {
+    start: (spec) => {
+      registered.push(spec);
+      return `job-${registered.length}`;
+    },
+    progress: () => {},
+    output: () => {},
+    settle: (id, outcome) => settled.push({ id, outcome })
+  };
+  const mgr = new BackgroundJobs({ jobs, owner: "owner-1" });
+  const feed = (update) => mgr.ingest({ sessionId: "root", update }, { rootSessionId: "root", replaying: false });
+  feed({ sessionUpdate: "async_task_spawned", asyncTaskId: "t1", title: "build" });
+  feed({ sessionUpdate: "async_task_state_update", asyncTaskId: "t1", state: "", summary: "warming" });
+  feed({ sessionUpdate: "async_task_state_update", asyncTaskId: "t1", state: "pending", summary: "queued" });
+  assert.equal(registered.length, 1);
+  assert.equal(settled.length, 0);
+  // Terminal before spawn must not register a zombie job.
+  feed({ sessionUpdate: "async_task_state_update", asyncTaskId: "t2", state: "completed", summary: "done" });
+  feed({ sessionUpdate: "async_task_spawned", asyncTaskId: "t2", title: "fast" });
+  assert.equal(registered.length, 1);
+  assert.equal(mgr.live.has("async_task:t2"), false);
+  assert.equal(settled.length, 0);
+  mgr.close("done");
+});
+
+test("Audit regression: AcpSessionRuntime.prompt switches workspace without self-blocking on busy", async () => {
+  const dirA = mkdtempSync(join(tmpdir(), "dsh-acp-ws-a-"));
+  const dirB = mkdtempSync(join(tmpdir(), "dsh-acp-ws-b-"));
+  const script = join(dirA, "mock-acp.mjs");
+  writeFileSync(script, [
+    "import readline from 'node:readline';",
+    "const rl = readline.createInterface({ input: process.stdin });",
+    "rl.on('line', (line) => {",
+    "  const msg = JSON.parse(line);",
+    "  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+    "  else if (msg.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-' + msg.id } }) + '\\n');",
+    "  else if (msg.method === 'session/prompt') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+    "});",
+  ].join("\n"));
+  const rt = new AcpSessionRuntime({ command: process.execPath, args: [script], agentId: "claude" });
+  try {
+    await rt.openSession(dirA);
+    assert.equal(rt.busy, false);
+    const res = await rt.prompt("hi", dirB);
+    assert.equal(res.stopReason, "end_turn");
+    assert.equal(rt.cwd, dirB);
+  } finally {
+    rt.dispose({ immediate: true });
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("Audit regression: overlapping hot-reload keeps existing agent hooks bound", () => {
+  const root = {};
+  let setRootCalls = 0;
+  let unsubs = 0;
+  const existingAgent = {
+    id: "agent-overlap",
+    ctx: {
+      tools: { setRoot() { setRootCalls += 1; } },
+      on() { return () => { unsubs += 1; }; }
+    }
+  };
+  const agentsService = { list: () => [existingAgent], get: (id) => (id === existingAgent.id ? existingAgent : undefined) };
+  const presetsService = { composedPreset: () => "claude", defaultId: "default" };
+  function makeCtx() {
+    const cleanups = [];
+    return {
+      [Symbol.for("cordis.root")]: root,
+      agents: agentsService,
+      agentPresets: presetsService,
+      llm: { registerAdapter: () => () => {} },
+      compaction: {},
+      webServer: { register: () => () => {} },
+      get(k) { return this[k]; },
+      on() { return () => {}; },
+      effect(fn) { const s = fn(); if (typeof s === "function") cleanups.push(s); },
+      inject(_d, fn) { fn(this); },
+      dispose() { for (const fn of cleanups.splice(0).reverse()) fn(); }
+    };
+  }
+  const ctx1 = makeCtx();
+  const ctx2 = makeCtx();
+  apply(ctx1, { reloadGraceMs: 5000 });
+  assert.equal(setRootCalls, 1);
+  // Overlap: apply ctx2 BEFORE disposing ctx1.
+  apply(ctx2, { reloadGraceMs: 5000 });
+  assert.equal(setRootCalls, 2);
+  ctx1.dispose();
+  assert.equal(unsubs, 4, "only ctx1's 4 listeners should be removed, leaving ctx2 active");
+  ctx2.dispose();
+  assert.equal(unsubs, 8);
+});
+
+test("Audit regression: TurnMachine.awaitTool resolves retried oldKey alias as failed track", async () => {
+  let attempt = 0;
+  const turn = new TurnMachine({
+    host: {
+      sessionId: "s-retry",
+      prompt: async (_p, _c, hooks) => {
+        attempt += 1;
+        if (attempt === 1) {
+          hooks.onEvent({ type: "tool", toolCallId: "t-old", name: "bash", status: "in_progress", rawInput: { command: "ls" } });
+          hooks.onEvent({ type: "text", text: "503 Service Unavailable" });
+          throw new Error("503 Service Unavailable");
+        }
+        return { stopReason: "end_turn" };
+      }
+    },
+    agent: { id: "a-retry", session: { header: {} } },
+    prompt: "go",
+    maxPromptAttempts: 2,
+    retryDelaysMs: [1]
+  });
+  await turn.promptPromise;
+  const settledOld = await turn.awaitTool("t-old");
+  assert.equal(settledOld.status, "failed");
+  await turn.cleanup();
+});
+
+test("Audit regression: BackgroundJobs skips duplicate sync poll while async outputFile poll is in flight", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-acp-bg-poll-"));
+  const outFile = join(dir, "out.log");
+  writeFileSync(outFile, "line1\n");
+  const outputs = [];
+  const jobs = {
+    start: (spec) => {
+      spec.run({ id: "job-poll", progress: () => {}, output: (_o, chunk) => outputs.push(chunk), appendOutput: (_o, chunk) => outputs.push(chunk) });
+      return "job-poll";
+    }
+  };
+  const mgr = new BackgroundJobs({ jobs, owner: "owner-poll", allowedRoots: [dir], pollIntervalMs: 0 });
+  const feed = (update) => mgr.ingest({ sessionId: "root", update }, { rootSessionId: "root", replaying: false });
+  try {
+    feed({ sessionUpdate: "async_task_spawned", asyncTaskId: "tp", title: "poll", outputFilePath: outFile });
+    const entry = mgr.live.get("async_task:tp");
+    assert.ok(entry);
+    const beforeState = entry.fileState;
+    outputs.length = 0;
+    writeFileSync(outFile, "line1\nline2\n");
+    entry.outputFilePolling = true;
+    feed({ sessionUpdate: "async_task_progress", asyncTaskId: "tp", outputFilePath: outFile, summary: "tick" });
+    assert.equal(outputs.length, 0, "must not run sync poll while async poll is in flight");
+    assert.equal(entry.fileState, beforeState);
+  } finally {
+    mgr.close("done");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Review fixes: Windows PATH bare lookup, guard owner restoration, and alias abort settling", async () => {
+  const files = new Set(["C:\\bin\\mytool", "C:\\bin\\my.tool", "C:\\bin\\my.tool.exe"]);
+  const fakeFs = {
+    statSync(p) {
+      const key = String(p);
+      if (!files.has(key)) throw new Error("ENOENT");
+      return { isFile: () => true };
+    }
+  };
+  assert.equal(
+    resolveWindowsExecutable("mytool", { PATH: "C:\\bin", PATHEXT: ".EXE;.CMD" }, { fs: fakeFs }),
+    "C:\\bin\\mytool",
+    "extensionless bare PATH file must still resolve on win32"
+  );
+  assert.equal(
+    resolveWindowsExecutable("my.tool", { PATH: "C:\\bin", PATHEXT: ".EXE" }, { fs: fakeFs }),
+    "C:\\bin\\my.tool",
+    "unknown extension should prefer the exact file like the previous resolver"
+  );
+
+  const guardKey = Symbol.for("dsh-acp-client.model-select-guard");
+  const originalSelect = function (selection) { return selection; };
+  const agent = { model: { select: originalSelect } };
+  const stop1 = guardAgentModelSelect(agent, () => "claude", { cfg: 1 });
+  const stop2 = guardAgentModelSelect(agent, () => "codex", { cfg: 2 });
+  assert.equal(agent.model[guardKey].config.cfg, 2);
+  stop2();
+  assert.equal(agent.model[guardKey].config.cfg, 1, "releasing latest owner restores previous owner config");
+  assert.equal(agent.model[guardKey].presetOfFn(), "claude");
+  stop1();
+  assert.equal(agent.model[guardKey], undefined);
+  assert.equal(agent.model.select, originalSelect);
+
+  const legacyAgent = { model: { select: originalSelect, [guardKey]: true } };
+  guardAgentModelSelect(legacyAgent, () => "claude", {})();
+  assert.equal(legacyAgent.model.select, originalSelect, "legacy boolean guard marker must not re-wrap");
+
+  const deferred = {};
+  deferred.promise = new Promise((resolve) => { deferred.resolve = resolve; });
+  const track = { settled: false, entry: { toolCallId: "old-alias", status: "running" }, gate: deferred };
+  const turn = {
+    rootTools: { tracks: new Map(), awaitSettlement: async () => ({ status: "unexpected" }) },
+    settledAliases: new Map([["old-alias", track]])
+  };
+  const abort = new AbortController();
+  const waiting = TurnMachine.prototype.awaitTool.call(turn, "old-alias", abort.signal);
+  abort.abort();
+  const outcome = await waiting;
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(outcome.toolCallId, "old-alias");
+  deferred.resolve(track.entry);
 });

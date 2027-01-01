@@ -107,6 +107,7 @@ function connectTunnel(proxy, authority, signal) {
       method: "CONNECT",
       path: authority,
       headers,
+      agent: false,
       timeout: TIMEOUT_MS,
     });
     const unbind = bindSignal(signal, (error) => {
@@ -138,6 +139,7 @@ function connectTunnel(proxy, authority, signal) {
       }
       // 代理可能把 200 响应和后续隧道字节（如 TLS ServerHello）粘在同一个包里返回，
       // 必须先 pause 再立刻 unshift，防止在切入 exchange 之前丢字节或被提前到来的 FIN 截断。
+      socket.setTimeout(0);
       socket.pause();
       if (head && head.length > 0) socket.unshift(head);
       socket.__dshHandoff = {

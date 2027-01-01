@@ -77,6 +77,20 @@ function metaOfPermission(params) {
   };
 }
 
+const NON_QUESTION_TOOL_KINDS = new Set(["execute", "edit", "delete", "move", "fetch"]);
+
+function isAskUserQuestionTool(params, meta) {
+  const tc = isObject(params && params.toolCall) ? params.toolCall : {};
+  const kind = trimmed(tc.kind).toLowerCase();
+  if (NON_QUESTION_TOOL_KINDS.has(kind)) return false;
+  const candidates = [meta && meta["codebuddy.ai/toolName"], tc.name, tc.title];
+  for (const raw of candidates) {
+    const norm = trimmed(raw).toLowerCase().replace(/[\s_-]+/g, "");
+    if (norm === "askuserquestion" || norm === "askuserquestions") return true;
+  }
+  return false;
+}
+
 function askedQuestions(params) {
   const meta = metaOfPermission(params);
   const qwen = questionsFrom(meta.qwenQuestions);
@@ -90,7 +104,7 @@ function askedQuestions(params) {
   const rawInput = isObject(params && params.toolCall && params.toolCall.rawInput)
     ? params.toolCall.rawInput
     : null;
-  if (rawInput && Array.isArray(rawInput.questions)) {
+  if (rawInput && Array.isArray(rawInput.questions) && isAskUserQuestionTool(params, meta)) {
     const cb = questionsFrom(rawInput.questions);
     if (cb.length > 0) {
       const isCodeBuddy = trimmed(meta["codebuddy.ai/toolName"]) === "AskUserQuestion"
@@ -137,11 +151,10 @@ export function answerFromQuestions(view, answers) {
   if (view && (view.byIndex || view.questionProtocol === "codebuddy" || view.questionProtocol === "codebuddy-ext")) {
     const options = Array.isArray(view.options) ? view.options : [];
     const submit = options.find((o) => o && o.kind === ALLOW_ONCE)
-      || options.find((o) => o && o.kind === ALLOW_ALWAYS)
       || options.find((o) => {
         if (!o || typeof o.optionId !== "string" || o.optionId.trim() === "") return false;
         const k = normalizeDecisionKind(o.kind);
-        return k !== REJECT_ONCE && k !== REJECT_ALWAYS && k !== "cancelled" && trimmed(o.kind).toLowerCase() !== DECLINE;
+        return k !== ALLOW_ALWAYS && k !== REJECT_ONCE && k !== REJECT_ALWAYS && k !== "cancelled" && trimmed(o.kind).toLowerCase() !== DECLINE;
       });
     const optionId = view.questionProtocol === "codebuddy-ext"
       ? "submit"

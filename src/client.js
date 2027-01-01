@@ -1138,7 +1138,7 @@ window.__ModuleLoader__.load({
         if (entries.size <= MAX_COMMAND_ENTRIES) return;
         for (const [sid, entry] of Array.from(entries.entries())) {
           if (entries.size <= MAX_COMMAND_ENTRIES) break;
-          if (!entry.settled) continue;
+          if (entry.inflight) continue;
           const listeners = lexiconListeners.get(sid);
           if (listeners && listeners.size > 0) continue;
           entries.delete(sid);
@@ -1190,7 +1190,7 @@ window.__ModuleLoader__.load({
         const now = Date.now();
         const existing = entries.get(sessionId);
         if (existing && existing.preset === preset && existing.cwd === cwd) {
-          if (!existing.settled) return existing.promise;
+          if (existing.inflight) return existing.promise;
           if (!refresh && now - existing.fetchedAt < COMMAND_CLIENT_CACHE_TTL_MS) {
             return existing.promise;
           }
@@ -1216,6 +1216,7 @@ window.__ModuleLoader__.load({
           cwd,
           promise: null,
           settled: existing && existing.preset === preset ? existing.settled : null,
+          inflight: true,
           fetchedAt: 0,
           abort
         };
@@ -1250,6 +1251,7 @@ window.__ModuleLoader__.load({
             return entry.settled || { commands: [], agentName: acpAgentNames[preset] || preset };
           })
           .finally(() => {
+            entry.inflight = false;
             if (timeoutId && typeof clearTimeout === "function") clearTimeout(timeoutId);
           });
 
@@ -1811,6 +1813,7 @@ window.__ModuleLoader__.load({
       const inlineTpsTextRef = React.useRef(inlineTpsText);
       inlineTpsTextRef.current = inlineTpsText;
       const applyTpsPatchRef = React.useRef(null);
+      const rendered = Boolean(activeNeed && (showTpsPill || showCtxPill));
 
       React.useEffect(() => {
         const root = rootRef.current;
@@ -2024,7 +2027,7 @@ window.__ModuleLoader__.load({
           restoreDialogNode();
           root.removeAttribute("data-acp-tps-inlined");
         };
-      }, [isRollup, activeNeed]);
+      }, [isRollup, activeNeed, rendered, sessionId]);
 
       React.useEffect(() => {
         if (typeof applyTpsPatchRef.current === "function") {
@@ -2702,6 +2705,8 @@ window.__ModuleLoader__.load({
       quotaVisibilityLoaded = false;
       ensureQuotaVisibilityLoaded();
       notifyQuotaVisibility();
+      const missing = quotaEnabledIds.filter((id) => getQuotaVisibility(id) !== "hide" && !quotaStoreAt[id]);
+      if (missing.length > 0) void loadQuotaManyLimited(missing);
     }
 
     function ensureQuotaVisibilityStorageWatch() {

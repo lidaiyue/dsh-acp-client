@@ -10,6 +10,7 @@ import {
   decodeKeychainValue,
   loadAgy,
   loadFromCli,
+  loadFromResidentOrCli,
   parseAcpUsage,
   parseCliQuota,
   parseCredentialDocument,
@@ -439,6 +440,9 @@ function makeMockAcpSpawner({ onPrompt, onSpawn } = {}) {
   const spawner = (command, args, opts) => {
     spawnCount++;
     const child = new EventEmitter();
+    child.pid = 10000 + spawnCount;
+    child.exitCode = null;
+    child.signalCode = null;
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
@@ -448,7 +452,11 @@ function makeMockAcpSpawner({ onPrompt, onSpawn } = {}) {
       child.killedWith.push(signal);
       if (!child.closed) {
         child.closed = true;
-        setImmediate(() => child.emit("close", null, signal));
+        child.signalCode = signal;
+        setImmediate(() => {
+          child.emit("exit", null, signal);
+          child.emit("close", null, signal);
+        });
       }
       return true;
     };
@@ -499,7 +507,7 @@ function makeMockAcpSpawner({ onPrompt, onSpawn } = {}) {
   };
 }
 
-test("parseAcpUsage parses quota markdown, handles UTC/offsets, and rejects ambiguous CST", () => {
+test("parseAcpUsage parses quota markdown, numeric offsets, and host-disambiguated timezone labels", () => {
   const parsed = parseAcpUsage(ACP_USAGE_TEXT);
   assert.equal(parsed.status, "ok");
   assert.deepEqual(parsed.windows.map((w) => [w.group, w.kind, w.remainingPercent]), [
@@ -512,17 +520,156 @@ test("parseAcpUsage parses quota markdown, handles UTC/offsets, and rejects ambi
   assert.equal(parsed.windows[1].resetsAtMs, Date.parse("2027-01-01T09:27:00Z"));
   assert.equal(parsed.windows[3].resetsAtMs, undefined);
 
-  const tzTest = parseAcpUsage([
+  const offsets = parseAcpUsage([
     "### Quota",
     "- **Gemini Models**",
-    "  - Weekly Limit Remaining: 40% (resets 2027-01-04 10:31 CST)",
-    "  - Five Hour Limit Remaining: 80% (resets 2027-01-01 17:27 +08:00)",
+    "  - W1: 10% (resets 2027-01-04 10:31 GMT)",
+    "  - W2: 20% (resets 2027-01-04 10:31 +08:00)",
+    "  - W3: 30% (resets 2027-01-04 10:31 +0800)",
+    "  - W4: 40% (resets 2027-01-04 10:31 +08)",
+    "  - W5: 50% (resets 2027-01-04 10:31 UTC+8)",
+    "  - W6: 60% (resets 2027-01-04 10:31 GMT+8)",
+    "  - W7: 70% (resets 2027-01-04 10:31 GMT-5:30)",
   ].join("\n"));
-  assert.equal(tzTest.windows[0].resetsAtMs, undefined);
-  assert.equal(tzTest.windows[1].resetsAtMs, Date.parse("2027-01-01T09:27:00Z"));
+  assert.deepEqual(offsets.windows.map((w) => w.resetsAtMs), [
+    Date.parse("2027-01-04T10:31:00Z"),
+    Date.parse("2027-01-04T02:31:00Z"),
+    Date.parse("2027-01-04T02:31:00Z"),
+    Date.parse("2027-01-04T02:31:00Z"),
+    Date.parse("2027-01-04T02:31:00Z"),
+    Date.parse("2027-01-04T02:31:00Z"),
+    Date.parse("2027-01-04T16:01:00Z"),
+  ]);
+
+  const cstMarkdown = [
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 CST)",
+    "  - Five Hour Limit Remaining: 57% (resets 2027-01-01 17:27 CST)",
+  ].join("\n");
+
+  const shanghai = parseAcpUsage(cstMarkdown, { timeZone: "Asia/Shanghai" });
+  assert.equal(shanghai.windows[0].resetsAtMs, Date.parse("2027-01-04T02:31:00Z"));
+  assert.equal(shanghai.windows[1].resetsAtMs, Date.parse("2027-01-01T09:27:00Z"));
+
+  const chicago = parseAcpUsage(cstMarkdown, { timeZone: "America/Chicago" });
+  assert.equal(chicago.windows[0].resetsAtMs, Date.parse("2027-01-04T16:31:00Z"));
+
+  const utc = parseAcpUsage(cstMarkdown, { timeZone: "UTC" });
+  assert.equal(utc.windows[0].resetsAtMs, undefined);
+
+  // Asia/Shanghai is GMT+8; PST is also Philippine Standard Time (+08:00), so test a clear mismatch with GMT-5 (EST).
+  const shanghaiMismatched = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 EST)",
+    "  - Five Hour Limit Remaining: 57% (resets 2027-01-04 10:31 China Standard Time)",
+  ].join("\n"), { timeZone: "Asia/Shanghai" });
+  assert.equal(shanghaiMismatched.windows[0].resetsAtMs, undefined);
+  assert.equal(shanghaiMismatched.windows[1].resetsAtMs, Date.parse("2027-01-04T02:31:00Z"));
+
+  // Asia/Manila also uses PST (+08:00), and Asia/Dhaka uses BST (+06:00).
+  const manila = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 PST)",
+  ].join("\n"), { timeZone: "Asia/Manila" });
+  assert.equal(manila.windows[0].resetsAtMs, Date.parse("2027-01-04T02:31:00Z"));
+
+  const dhaka = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 BST)",
+  ].join("\n"), { timeZone: "Asia/Dhaka" });
+  assert.equal(dhaka.windows[0].resetsAtMs, Date.parse("2027-01-04T04:31:00Z"));
+
+  // DST fall-back repeated hour in America/Chicago: 01:30 CST is 07:30Z (standard time, NOT 06:30Z CDT).
+  const chicagoFallback = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2026-11-01 01:30 CST)",
+    "  - Five Hour Limit Remaining: 57% (resets 2026-11-01 01:30 CDT)",
+  ].join("\n"), { timeZone: "America/Chicago" });
+  assert.equal(chicagoFallback.windows[0].resetsAtMs, Date.parse("2026-11-01T07:30:00Z"));
+  assert.equal(chicagoFallback.windows[1].resetsAtMs, Date.parse("2026-11-01T06:30:00Z"));
+
+  // DST fall-back in New York (EST) and Berlin (CEST).
+  const nyFallback = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2026-11-01 01:30 EST)",
+  ].join("\n"), { timeZone: "America/New_York" });
+  assert.equal(nyFallback.windows[0].resetsAtMs, Date.parse("2026-11-01T06:30:00Z"));
+
+  const berlinFallback = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2026-10-25 02:30 CEST)",
+  ].join("\n"), { timeZone: "Europe/Berlin" });
+  assert.equal(berlinFallback.windows[0].resetsAtMs, Date.parse("2026-10-25T00:30:00Z"));
+
+  // Localized timezone name containing parentheses must not be truncated.
+  const jpParens = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 東京 (標準時))",
+  ].join("\n"), { timeZone: "Asia/Tokyo" });
+  // Even if ICU doesn't match the Windows string literally, ensure regex captured the full label without throwing.
+  assert.equal(jpParens.windows[0].remainingPercent, 25);
+
+  const tokyo = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 JST)",
+  ].join("\n"), { timeZone: "Asia/Tokyo" });
+  assert.equal(tokyo.windows[0].resetsAtMs, Date.parse("2027-01-04T01:31:00Z"));
+
+  const singapore = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 25% (resets 2027-01-04 10:31 SGT)",
+  ].join("\n"), { timeZone: "Asia/Singapore" });
+  assert.equal(singapore.windows[0].resetsAtMs, Date.parse("2027-01-04T02:31:00Z"));
 
   assert.throws(() => parseAcpUsage(""), /empty/);
   assert.throws(() => parseAcpUsage("### Session\n- Total tokens: 0"), /no quota windows/);
+});
+
+test("loadFromResidentOrCli falls back to CLI when reset time cannot be parsed and degrades gracefully if CLI fails", async () => {
+  const residentResult = { status: "ok", windows: [{ kind: "week", remainingPercent: 25, group: "Gemini" }] };
+  const cliResult = {
+    status: "ok",
+    windows: [{ kind: "week", remainingPercent: 25, resetsAtMs: Date.parse("2027-01-04T02:31:00Z"), group: "Gemini" }],
+  };
+  let disposed = 0;
+  let cliCalls = 0;
+  const fakeResident = {
+    queryDetailed: async () => ({ result: residentResult, hasUnparsedReset: true }),
+    query: async () => residentResult,
+    dispose: () => { disposed += 1; },
+  };
+
+  const recovered = await loadFromResidentOrCli(() => 100_000_000, true, {
+    residentClient: fakeResident,
+    cliLoader: async () => {
+      cliCalls += 1;
+      return cliResult;
+    },
+  });
+  assert.deepEqual(recovered, cliResult);
+  assert.equal(cliCalls, 1);
+  assert.equal(disposed, 1);
+
+  const degraded = await loadFromResidentOrCli(() => 110_000_000, true, {
+    residentClient: fakeResident,
+    cliLoader: async () => {
+      cliCalls += 1;
+      throw new Error("cli failed");
+    },
+  });
+  assert.deepEqual(degraded, residentResult);
+  assert.equal(cliCalls, 2);
+  assert.equal(disposed, 1);
 });
 
 test("createAgyResidentClient reuses process, coalesces calls, respawns on crash, and strips secrets", async () => {
@@ -559,10 +706,12 @@ test("createAgyResidentClient reuses process, coalesces calls, respawns on crash
     assert.equal(mock.spawnCount, 1);
     assert.equal(mock.promptCount, 1);
 
-    // 验证传递 TZ=UTC 且剥离了无关环境变量，同时在 darwin 下隔离 --gemini-dir。
+    // 验证传递 TZ=UTC 且剥离了无关环境变量，同时在 darwin 下隔离 --gemini-dir 并开启 detached/windowsHide。
     const spawned = mock.spawnArgs[0];
     assert.equal(spawned.opts.env.TZ, "UTC");
     assert.equal(spawned.opts.env.OPENAI_API_KEY, undefined);
+    assert.equal(spawned.opts.detached, true);
+    assert.equal(spawned.opts.windowsHide, true);
     assert.equal(spawned.args.includes("--gemini-dir"), true);
 
     const r3 = await client.query();
@@ -622,5 +771,160 @@ test("createAgyResidentClient auto-disposes on idle TTL and aborts on unexpected
     assert.equal(existsSync(badMock.spawnArgs[0].opts.cwd), false);
   } finally {
     badClient.dispose({ immediate: true });
+  }
+});
+
+test("createAgyResidentClient handles Windows process-tree disposal, timeout kill, and fresh parse errors without leaking", async () => {
+  // 1) Graceful dispose on win32 ends stdin without premature kill, then escalates to treeKiller after killGraceMs.
+  const winGraceCalls = [];
+  const winGraceMock = makeMockAcpSpawner();
+  const winGraceClient = createAgyResidentClient({
+    spawner: winGraceMock.spawner,
+    candidatesOf: () => ["agy"],
+    platform: "win32",
+    idleTtlMs: 0,
+    killGraceMs: 40,
+    treeKiller: (pid, opts) => {
+      winGraceCalls.push({ pid, ...opts });
+      const entry = winGraceMock.children.find((item) => item.child.pid === pid);
+      if (entry) entry.child.kill("SIGKILL");
+    },
+  });
+  try {
+    await winGraceClient.query();
+    assert.equal(winGraceMock.spawnArgs[0].opts.detached, false);
+    assert.equal(winGraceMock.spawnArgs[0].opts.windowsHide, true);
+    const pid = winGraceMock.children[0].child.pid;
+    winGraceClient.dispose();
+    assert.equal(winGraceMock.children[0].child.killedWith.length, 0);
+    assert.equal(winGraceCalls.length, 0);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.deepEqual(winGraceCalls, [{ pid, force: true, sync: false, platform: "win32" }]);
+  } finally {
+    winGraceClient.dispose({ immediate: true });
+  }
+
+  // 2) Graceful dispose followed immediately by dispose({ immediate: true, sync: true }) kills the pending child synchronously.
+  const winSyncCalls = [];
+  const winSyncMock = makeMockAcpSpawner();
+  const winSyncClient = createAgyResidentClient({
+    spawner: winSyncMock.spawner,
+    candidatesOf: () => ["agy"],
+    platform: "win32",
+    idleTtlMs: 0,
+    killGraceMs: 5_000,
+    treeKiller: (pid, opts) => {
+      winSyncCalls.push({ pid, ...opts });
+      const entry = winSyncMock.children.find((item) => item.child.pid === pid);
+      if (entry) entry.child.kill("SIGKILL");
+    },
+  });
+  try {
+    await winSyncClient.query();
+    const pid = winSyncMock.children[0].child.pid;
+    winSyncClient.dispose();
+    assert.equal(winSyncCalls.length, 0);
+    winSyncClient.dispose({ immediate: true, sync: true });
+    assert.deepEqual(winSyncCalls, [{ pid, force: true, sync: true, platform: "win32" }]);
+  } finally {
+    winSyncClient.dispose({ immediate: true });
+  }
+
+  // 3) Query timeout on win32 kills process tree asynchronously via treeKiller.
+  const winTimeoutCalls = [];
+  const winTimeoutMock = makeMockAcpSpawner({
+    onPrompt() {
+      // Intentionally never respond so queryTimeoutMs fires.
+    },
+  });
+  const winTimeoutClient = createAgyResidentClient({
+    spawner: winTimeoutMock.spawner,
+    candidatesOf: () => ["agy"],
+    platform: "win32",
+    idleTtlMs: 0,
+    queryTimeoutMs: 40,
+    treeKiller: (pid, opts) => {
+      winTimeoutCalls.push({ pid, ...opts });
+      const entry = winTimeoutMock.children.find((item) => item.child.pid === pid);
+      if (entry) entry.child.kill("SIGKILL");
+    },
+  });
+  try {
+    await assert.rejects(() => winTimeoutClient.query(), /timed out/);
+    const pid = winTimeoutMock.children[0].child.pid;
+    assert.deepEqual(winTimeoutCalls, [{ pid, force: true, sync: false, platform: "win32" }]);
+  } finally {
+    winTimeoutClient.dispose({ immediate: true });
+  }
+
+  // 4) Fresh startup parse error immediately disposes the spawned child instead of leaving it orphaned.
+  const parseErrCalls = [];
+  const parseErrMock = makeMockAcpSpawner({
+    onPrompt({ send, msg }) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "### Session\n- Total tokens: 0" } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    },
+  });
+  const parseErrClient = createAgyResidentClient({
+    spawner: parseErrMock.spawner,
+    candidatesOf: () => ["agy"],
+    platform: "win32",
+    idleTtlMs: 0,
+    treeKiller: (pid, opts) => {
+      parseErrCalls.push({ pid, ...opts });
+      const entry = parseErrMock.children.find((item) => item.child.pid === pid);
+      if (entry) entry.child.kill("SIGKILL");
+    },
+  });
+  try {
+    await assert.rejects(() => parseErrClient.query(), /no quota windows/);
+    const pid = parseErrMock.children[0].child.pid;
+    assert.deepEqual(parseErrCalls, [{ pid, force: true, sync: false, platform: "win32" }]);
+  } finally {
+    parseErrClient.dispose({ immediate: true });
+  }
+
+  // 5) Calling dispose() during a warm query must NOT respawn a zombie agy acp process.
+  let warmDisposeMock;
+  let warmDisposeClient;
+  warmDisposeMock = makeMockAcpSpawner({
+    onPrompt({ send, msg, promptIndex }) {
+      if (promptIndex === 1) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ACP_USAGE_TEXT } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+      if (promptIndex === 2) {
+        // Trigger dispose() while warm query #2 is in-flight.
+        setImmediate(() => warmDisposeClient.dispose({ immediate: true }));
+      }
+    },
+  });
+  warmDisposeClient = createAgyResidentClient({
+    spawner: warmDisposeMock.spawner,
+    candidatesOf: () => ["agy"],
+    platform: "win32",
+    idleTtlMs: 0,
+    treeKiller: (pid) => {
+      const entry = warmDisposeMock.children.find((item) => item.child.pid === pid);
+      if (entry) entry.child.kill("SIGKILL");
+    },
+  });
+  try {
+    const first = await warmDisposeClient.query();
+    assert.equal(first.status, "ok");
+    assert.equal(warmDisposeMock.spawnCount, 1);
+    await assert.rejects(() => warmDisposeClient.query(), /disposed/);
+    assert.equal(warmDisposeMock.spawnCount, 1);
+  } finally {
+    warmDisposeClient.dispose({ immediate: true });
   }
 });

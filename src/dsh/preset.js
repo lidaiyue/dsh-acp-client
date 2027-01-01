@@ -106,20 +106,43 @@ export function workspaceOf(agent) {
   return trimmed(agent && agent.session && agent.session.header && agent.session.header.cwd);
 }
 
+function addGuardOwner(state, owner, applyOwner) {
+  if (!Array.isArray(state.stack)) state.stack = [];
+  state.stack.push(owner);
+  applyOwner(state, owner);
+  return () => {
+    const idx = state.stack.indexOf(owner);
+    if (idx === -1) return;
+    state.stack.splice(idx, 1);
+    if (state.stack.length === 0) {
+      state.unwrap();
+      return;
+    }
+    applyOwner(state, state.stack[state.stack.length - 1]);
+  };
+}
+
 export function guardAgentModelSelect(agent, presetOfFn, config = {}) {
   if (!agent || !agent.model || typeof agent.model.select !== "function") return () => {};
-  if (agent.model[GUARDED]) return () => {};
+  const existing = agent.model[GUARDED];
+  if (existing && typeof existing !== "object") return () => {};
+  const applyOwner = (state, owner) => {
+    state.presetOfFn = owner.presetOfFn;
+    state.config = owner.config;
+  };
+  if (existing) {
+    return addGuardOwner(existing, { presetOfFn, config }, applyOwner);
+  }
   const hadOwn = Object.prototype.hasOwnProperty.call(agent.model, "select");
   const original = agent.model.select;
+  const state = { stack: [], presetOfFn, config, unwrap: () => {} };
   const guarded = function (selection) {
-    const preset = typeof presetOfFn === "function" ? presetOfFn() : undefined;
-    assertSelectionInScope(selection, preset, config);
+    const preset = typeof state.presetOfFn === "function" ? state.presetOfFn() : undefined;
+    assertSelectionInScope(selection, preset, state.config);
     return original.call(this, selection);
   };
   guarded[GUARDED] = true;
-  agent.model.select = guarded;
-  agent.model[GUARDED] = true;
-  return () => {
+  state.unwrap = () => {
     try {
       if (agent.model.select === guarded) {
         if (hadOwn) agent.model.select = original;
@@ -128,6 +151,9 @@ export function guardAgentModelSelect(agent, presetOfFn, config = {}) {
     } catch {}
     try { delete agent.model[GUARDED]; } catch {}
   };
+  agent.model.select = guarded;
+  agent.model[GUARDED] = state;
+  return addGuardOwner(state, { presetOfFn, config }, applyOwner);
 }
 
 function deferSelect(fn) {
@@ -352,26 +378,35 @@ export async function reconcileDefaultPreset(ctx, config = {}) {
  */
 export function guardDefaultPresetResolution(agentPresets, { onFallback, config = {} } = {}) {
   if (!agentPresets || typeof agentPresets !== "object") return () => {};
-  if (agentPresets[PRESET_GUARDED]) return () => {};
+  const existing = agentPresets[PRESET_GUARDED];
+  if (existing && typeof existing !== "object") return () => {};
+  const applyOwner = (state, owner) => {
+    state.onFallback = owner.onFallback;
+    state.config = owner.config;
+  };
+  if (existing) {
+    return addGuardOwner(existing, { onFallback, config }, applyOwner);
+  }
   const origResolve = typeof agentPresets.resolve === "function" ? agentPresets.resolve : undefined;
   const origMount = typeof agentPresets.mount === "function" ? agentPresets.mount : undefined;
   if (!origResolve && !origMount) return () => {};
   const hadOwnResolve = origResolve ? Object.prototype.hasOwnProperty.call(agentPresets, "resolve") : false;
   const hadOwnMount = origMount ? Object.prototype.hasOwnProperty.call(agentPresets, "mount") : false;
+  const state = { stack: [], onFallback, config, unwrap: () => {} };
 
   const fallbackIdOf = async () => {
     if (typeof agentPresets.list !== "function") return undefined;
     try {
       const roster = await agentPresets.list();
-      return pickFallbackPreset(roster, agentPresets.config && agentPresets.config.default, config);
+      return pickFallbackPreset(roster, agentPresets.config && agentPresets.config.default, state.config);
     } catch {
       return undefined;
     }
   };
 
   const notifyFallback = () => {
-    if (typeof onFallback === "function") {
-      try { onFallback(); } catch {}
+    if (typeof state.onFallback === "function") {
+      try { state.onFallback(); } catch {}
     }
   };
 
@@ -407,8 +442,7 @@ export function guardDefaultPresetResolution(agentPresets, { onFallback, config 
     agentPresets.mount = wrappedMount;
   }
 
-  agentPresets[PRESET_GUARDED] = true;
-  return () => {
+  state.unwrap = () => {
     try {
       if (wrappedResolve && agentPresets.resolve === wrappedResolve) {
         if (hadOwnResolve) agentPresets.resolve = origResolve;
@@ -423,6 +457,8 @@ export function guardDefaultPresetResolution(agentPresets, { onFallback, config 
     } catch {}
     try { delete agentPresets[PRESET_GUARDED]; } catch {}
   };
+  agentPresets[PRESET_GUARDED] = state;
+  return addGuardOwner(state, { onFallback, config }, applyOwner);
 }
 
 
@@ -437,11 +473,21 @@ export function guardDefaultPresetResolution(agentPresets, { onFallback, config 
  */
 export function guardAcpCompaction(ctx, config = {}) {
   const engine = serviceOf(ctx, "compaction");
-  if (!engine || typeof engine !== "object" || engine[COMPACTION_GUARDED]) return () => {};
+  if (!engine || typeof engine !== "object") return () => {};
+  const existing = engine[COMPACTION_GUARDED];
+  if (existing && typeof existing !== "object") return () => {};
+  const applyOwner = (state, owner) => {
+    state.ctx = owner.ctx;
+    state.config = owner.config;
+  };
+  if (existing) {
+    return addGuardOwner(existing, { ctx, config }, applyOwner);
+  }
+  const state = { stack: [], ctx, config, unwrap: () => {} };
   const isAcpAgent = (agent) => {
     if (!agent || typeof agent !== "object") return false;
-    const agentPresets = serviceOf(ctx, "agentPresets");
-    return isAcpPreset(presetOf(agent, agentPresets), config);
+    const agentPresets = serviceOf(state.ctx, "agentPresets");
+    return isAcpPreset(presetOf(agent, agentPresets), state.config);
   };
   const patches = [];
   for (const name of ["compactIfNeeded", "compactPressure", "compactNow"]) {
@@ -459,8 +505,7 @@ export function guardAcpCompaction(ctx, config = {}) {
     } catch {}
   }
   if (patches.length === 0) return () => {};
-  try { engine[COMPACTION_GUARDED] = true; } catch {}
-  return () => {
+  state.unwrap = () => {
     for (const patch of patches) {
       try {
         if (engine[patch.name] === patch.wrapped) {
@@ -471,4 +516,6 @@ export function guardAcpCompaction(ctx, config = {}) {
     }
     try { delete engine[COMPACTION_GUARDED]; } catch {}
   };
+  try { engine[COMPACTION_GUARDED] = state; } catch {}
+  return addGuardOwner(state, { ctx, config }, applyOwner);
 }

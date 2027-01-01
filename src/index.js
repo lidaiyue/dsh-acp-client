@@ -149,8 +149,9 @@ function acquireRuntime(ctx, config) {
   const updater = new AcpUpdater({ config, director });
   const boundAgents = new WeakSet();
   const onExit = () => {
-    try { disposeQuotaProviders({ immediate: true }); } catch {}
-    try { director.dispose({ immediate: true }); } catch {}
+    try { disposeQuotaProviders({ immediate: true, sync: true }); } catch {}
+    try { runtime.director?.dispose({ immediate: true, sync: true }); } catch {}
+    try { runtime.updater?.dispose({ immediate: true, sync: true }); } catch {}
   };
   try { process.once("exit", onExit); } catch {}
   runtime = {
@@ -373,7 +374,8 @@ function publishModelScope(ctx, catalogs, config) {
 
 export function apply(ctx, config = {}) {
   const { host: runtimeHost, runtime } = acquireRuntime(ctx, config);
-  const { director, turnRegistry, commandStore, updater, boundAgents } = runtime;
+  const { director, turnRegistry, commandStore, updater } = runtime;
+  const boundAgents = new WeakSet();
   const catalogCache = createCatalogCacheStore();
   const catalogs = new Map();
   if (updater) {

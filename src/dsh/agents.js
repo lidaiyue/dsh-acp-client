@@ -5,8 +5,8 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { resolveSpawnCommand } from "../protocol/launch-command.js";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { parseWindowsBatchShim, resolveSpawnCommand, resolveWindowsExecutable } from "../protocol/launch-command.js";
 import { isObject, trimmed } from "../util.js";
 
 export const CODEBUDDY_ID = "codebuddy";
@@ -185,25 +185,54 @@ function isExecutable(filePath) {
   }
 }
 
-function windowsCandidates(dir, name, env) {
-  if (process.platform !== "win32" || extname(name) !== "") return [join(dir, name)];
-  const raw = env && (env.PATHEXT || env.PathExt);
-  const exts = typeof raw === "string" && raw.trim() !== ""
-    ? raw.split(";").map((e) => e.trim()).filter(Boolean)
-    : [".COM", ".EXE", ".BAT", ".CMD"];
-  return [...exts.map((e) => join(dir, name + e)), join(dir, name)];
+function getEnvCaseInsensitive(env, name) {
+  if (!env || typeof env !== "object") return undefined;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && typeof v === "string") return v;
+  }
+  return undefined;
 }
 
-export function whichSync(command, env = process.env) {
+export function unwrapWindowsShimTarget(binPath, env = process.env, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const raw = trimmed(binPath);
+  if (platform !== "win32" || raw === "" || !/\.(?:cmd|bat)$/i.test(raw)) return binPath;
+  const parsed = parseWindowsBatchShim(raw, env, options);
+  if (!parsed) return binPath;
+  if (/^(?:node(?:\.exe)?|.*[/\\]node(?:\.exe)?)$/i.test(parsed.command)) {
+    const scriptArg = parsed.args.find((a) => typeof a === "string" && a !== "" && !a.startsWith("-"));
+    if (scriptArg) return scriptArg;
+  }
+  return parsed.command || binPath;
+}
+
+export function whichSync(command, env = process.env, options = {}) {
   const name = trimmed(command);
   if (name === "") return undefined;
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
+    const pathEnv = getEnvCaseInsensitive(env, "PATH") || "";
+    const pathext = getEnvCaseInsensitive(env, "PATHEXT") || "";
+    const isCustom = options.fs !== undefined || options.pathApi !== undefined || options.platform !== undefined;
+    const hasPath = name.includes("/") || name.includes("\\") || /^[A-Za-z]:/.test(name);
+    const cacheable = !isCustom && !hasPath;
+    const key = `win32\0${name}\0${pathEnv}\0${pathext}`;
+    const now = Date.now();
+    if (cacheable) {
+      const cached = whichCache.get(key);
+      if (cached && now - cached.at < CACHE_TTL_MS) return cached.value;
+    }
+    const found = resolveWindowsExecutable(name, env, options);
+    if (cacheable) cacheSet(whichCache, key, found, now);
+    return found;
+  }
   if (isAbsolute(name) || name.includes("/") || name.includes("\\")) {
     return isExecutable(name) ? name : undefined;
   }
-  const pathEnv = env && (env.PATH || env.Path);
+  const pathEnv = env && env.PATH;
   if (typeof pathEnv !== "string" || pathEnv === "") return undefined;
-  const pathext = process.platform === "win32" ? String((env && (env.PATHEXT || env.PathExt)) || "") : "";
-  const key = `${name}\0${pathEnv}\0${pathext}`;
+  const key = `${name}\0${pathEnv}\0`;
   const now = Date.now();
   const cached = whichCache.get(key);
   if (cached && now - cached.at < CACHE_TTL_MS) return cached.value;
@@ -211,10 +240,8 @@ export function whichSync(command, env = process.env) {
   let found;
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
-    for (const candidate of windowsCandidates(dir, name, env)) {
-      if (isExecutable(candidate)) { found = candidate; break; }
-    }
-    if (found !== undefined) break;
+    const candidate = join(dir, name);
+    if (isExecutable(candidate)) { found = candidate; break; }
   }
   cacheSet(whichCache, key, found, now);
   return found;
@@ -298,7 +325,8 @@ export function isOfficialCodexAcp(bin, hooks = {}) {
   let result = false;
   let decided = false;
   try {
-    const name = readName(realpath(bin) || bin);
+    const target = unwrapWindowsShimTarget(bin, process.env, hooks);
+    const name = readName(realpath(target) || target);
     if (name === OFFICIAL_CODEX_PACKAGE) { result = true; decided = true; }
     else if (typeof name === "string" && name !== "") { result = false; decided = true; }
   } catch {}

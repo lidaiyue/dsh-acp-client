@@ -3,6 +3,7 @@
  * (CVE-2024-27980 hardening) without spawning through `shell: true`.
  */
 
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
@@ -51,47 +52,124 @@ function hasPathSeparatorOrDrive(value) {
   return value.includes("/") || value.includes("\\") || DRIVE_PREFIX_RE.test(value);
 }
 
-function resolveWindowsFile(rawCmd, env, pathApi, fsApi) {
+export function resolveWindowsExecutable(rawCmd, env = process.env, options = {}) {
+  const pathApi = options.pathApi ?? path.win32;
+  const fsApi = options.fs ?? defaultFs();
   const exts = parsePathExt(env);
   const ext = pathApi.extname(rawCmd);
+  const lowerExt = ext.toLowerCase();
+  const hasKnownExt = lowerExt !== "" && exts.some((e) => e.toLowerCase() === lowerExt);
   if (hasPathSeparatorOrDrive(rawCmd)) {
-    if (isFile(fsApi, rawCmd)) return rawCmd;
-    if (ext === "") {
-      for (const candidateExt of exts) {
-        const candidate = rawCmd + candidateExt;
-        if (isFile(fsApi, candidate)) return candidate;
-      }
+    if (hasKnownExt) return isFile(fsApi, rawCmd) ? rawCmd : undefined;
+    for (const candidateExt of exts) {
+      const candidate = rawCmd + candidateExt;
+      if (isFile(fsApi, candidate)) return candidate;
     }
-    return undefined;
+    return isFile(fsApi, rawCmd) ? rawCmd : undefined;
   }
 
   const pathEnv = getEnvValue(env, "PATH");
   if (!pathEnv) return undefined;
-  const lowerExt = ext.toLowerCase();
-  const hasKnownExt = lowerExt !== "" && exts.some((e) => e.toLowerCase() === lowerExt);
+  const dirs = pathEnv
+    .split(";")
+    .map((rawDir) => rawDir.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
 
-  for (const rawDir of pathEnv.split(";")) {
-    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
-    if (!dir) continue;
-    if (ext === "") {
-      for (const candidateExt of exts) {
-        const candidate = pathApi.join(dir, rawCmd + candidateExt);
-        if (isFile(fsApi, candidate)) return candidate;
-      }
-      const bare = pathApi.join(dir, rawCmd);
-      if (isFile(fsApi, bare)) return bare;
-    } else {
+  if (hasKnownExt) {
+    for (const dir of dirs) {
       const exact = pathApi.join(dir, rawCmd);
       if (isFile(fsApi, exact)) return exact;
-      if (!hasKnownExt) {
-        for (const candidateExt of exts) {
-          const candidate = pathApi.join(dir, rawCmd + candidateExt);
-          if (isFile(fsApi, candidate)) return candidate;
-        }
-      }
+    }
+    return undefined;
+  }
+
+  for (const dir of dirs) {
+    if (ext !== "") {
+      const exact = pathApi.join(dir, rawCmd);
+      if (isFile(fsApi, exact)) return exact;
+    }
+    for (const candidateExt of exts) {
+      const candidate = pathApi.join(dir, rawCmd + candidateExt);
+      if (isFile(fsApi, candidate)) return candidate;
+    }
+    if (ext === "") {
+      const bare = pathApi.join(dir, rawCmd);
+      if (isFile(fsApi, bare)) return bare;
     }
   }
   return undefined;
+}
+
+/**
+ * Terminate a subprocess and its descendant tree.
+ * - On win32, graceful (`force: false`) is a no-op because Node maps `SIGTERM` to
+ *   `TerminateProcess` on only the wrapper PID, stranding descendants. Force kills
+ *   invoke `taskkill /PID <pid> /T /F` (via `execFileSync` when `sync: true` or
+ *   `spawn(..., { stdio: "ignore" })` so `unref()` works when async).
+ * - On POSIX, kills `-pid` when `detached: true` is set.
+ */
+export function terminateProcessTree(child, { force = true, sync = false, platform = process.platform, detached = false, treeKiller } = {}) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+  if (platform === "win32") {
+    if (!force) return;
+    if (pid !== undefined) {
+      if (typeof treeKiller === "function") {
+        try { treeKiller(pid, { force, sync, platform }); } catch {}
+        return;
+      }
+      if (sync) {
+        try {
+          execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+            timeout: 3_000,
+          });
+        } catch {}
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill("SIGKILL"); } catch {}
+        }
+        return;
+      }
+      try {
+        const tk = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        let settled = false;
+        const fallback = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (child.exitCode === null && child.signalCode === null) {
+            try { child.kill("SIGKILL"); } catch {}
+          }
+        };
+        const timer = setTimeout(() => {
+          try { tk.kill("SIGKILL"); } catch {}
+          fallback();
+        }, 5_000);
+        timer.unref?.();
+        tk.once("error", fallback);
+        tk.once("exit", fallback);
+        tk.unref?.();
+        return;
+      } catch {}
+    }
+    try { child.kill("SIGKILL"); } catch {}
+    return;
+  }
+  const sig = force ? "SIGKILL" : "SIGTERM";
+  if (pid !== undefined) {
+    if (typeof treeKiller === "function") {
+      try { treeKiller(pid, { force, sync, platform }); } catch {}
+      return;
+    }
+    if (detached) {
+      try { process.kill(-pid, sig); return; } catch {}
+    }
+  }
+  try { child.kill(sig); } catch {}
 }
 
 function expandBatchVars(text, vars) {
@@ -180,7 +258,7 @@ export function quoteWinArg(arg) {
     throw Object.assign(new Error("unsafe character in Windows command argument"), { code: "UNSAFE_ARG" });
   }
   if (s === "") return '""';
-  if (!/[\s&|<>^()]/.test(s)) return s;
+  if (!/[\s&|<>^(),;=]/.test(s)) return s;
   return `"${s.replace(/(\\+)$/, "$1$1")}"`;
 }
 
@@ -317,7 +395,7 @@ export function resolveSpawnCommand(command, args = [], env = process.env, optio
 
   const pathApi = options.pathApi ?? path.win32;
   const fsApi = options.fs ?? defaultFs();
-  const resolvedPath = resolveWindowsFile(rawCmd, env, pathApi, fsApi);
+  const resolvedPath = resolveWindowsExecutable(rawCmd, env, { pathApi, fs: fsApi });
   if (!resolvedPath || !/\.(?:cmd|bat)$/i.test(resolvedPath)) {
     return { command: rawCmd, args: argv };
   }

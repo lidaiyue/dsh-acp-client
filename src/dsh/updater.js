@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { resolveSpawnCommand } from "../protocol/launch-command.js";
+import { resolveSpawnCommand, terminateProcessTree } from "../protocol/launch-command.js";
 import { agentEnv } from "../protocol/runtime.js";
 import { isObject, redact, tailText, trimmed, writeJsonAtomic } from "../util.js";
 import {
@@ -26,6 +26,7 @@ import {
   isOfficialCodexAcp,
   overlayFor,
   readPackageJsonNear,
+  unwrapWindowsShimTarget,
   whichSync
 } from "./agents.js";
 
@@ -202,12 +203,18 @@ export function readNpmRegistry(env = process.env, npmrcPath = join(homedir(), "
   return DEFAULT_NPM_REGISTRY;
 }
 
+const UPDATER_ENV_PASSTHROUGH_RE = /^(?:PNPM_HOME|GIT_SSH|GIT_SSH_COMMAND|GIT_SSL_CAINFO|WINDIR|OS|NPM_CONFIG_(?:REGISTRY|PROXY|HTTPS_PROXY|PREFIX|CAFILE|USERCONFIG))$/i;
+
 function defaultExec(cmd, args = [], opts = {}) {
   const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(500, Number(opts.timeoutMs)) : CHECK_TIMEOUT_MS;
   const cwd = opts.cwd || undefined;
   const env = agentEnv(process.env, opts.env);
-  if (process.env.npm_config_registry && !env.npm_config_registry) {
-    env.npm_config_registry = process.env.npm_config_registry;
+  const explicitKeys = new Set(isObject(opts.env) ? Object.keys(opts.env).map((k) => k.toLowerCase()) : []);
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (UPDATER_ENV_PASSTHROUGH_RE.test(k) && !explicitKeys.has(k.toLowerCase())) {
+      env[k] = v;
+    }
   }
 
   if (opts.signal && opts.signal.aborted) {
@@ -223,8 +230,9 @@ function defaultExec(cmd, args = [], opts = {}) {
   return new Promise((resolvePromise) => {
     const isWin = process.platform === "win32";
     let child;
+    let resolved;
     try {
-      const resolved = resolveSpawnCommand(cmd, args, env);
+      resolved = resolveSpawnCommand(cmd, args, env);
       child = spawn(resolved.command, resolved.args, {
         cwd,
         env,
@@ -238,24 +246,33 @@ function defaultExec(cmd, args = [], opts = {}) {
       return;
     }
 
+    const detached = !isWin && !resolved.windowsVerbatimArguments;
+    const trackChild = opts.trackChild instanceof Set ? opts.trackChild : null;
+    if (trackChild) trackChild.add(child);
+
     let stdout = "";
     let stderr = "";
     let settled = false;
     let timedOut = false;
     let killTimer = null;
+    let exitFallbackTimer = null;
     let onAbort = null;
 
-    const killChild = (sig) => {
-      if (!child || !child.pid) return;
-      if (!isWin) {
-        try { process.kill(-child.pid, sig); return; } catch {}
-      }
-      try { child.kill(sig); } catch {}
+    const destroyPipes = () => {
+      try { child.stdout?.destroy(); } catch {}
+      try { child.stderr?.destroy(); } catch {}
+    };
+
+    const killChild = (force) => {
+      if (!child) return;
+      terminateProcessTree(child, { force, sync: false, detached });
     };
 
     const cleanup = () => {
       clearTimeout(timer);
       if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (exitFallbackTimer) { clearTimeout(exitFallbackTimer); exitFallbackTimer = null; }
+      if (trackChild) trackChild.delete(child);
       if (onAbort && opts.signal) {
         try { opts.signal.removeEventListener("abort", onAbort); } catch {}
         onAbort = null;
@@ -265,9 +282,13 @@ function defaultExec(cmd, args = [], opts = {}) {
     const triggerKill = (isTimeout) => {
       if (settled) return;
       if (isTimeout) timedOut = true;
-      killChild("SIGTERM");
+      killChild(false);
       if (!killTimer) {
-        killTimer = setTimeout(() => { killChild("SIGKILL"); }, 1000);
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          killChild(true);
+          destroyPipes();
+        }, 1000);
         if (typeof killTimer.unref === "function") killTimer.unref();
       }
     };
@@ -300,6 +321,15 @@ function defaultExec(cmd, args = [], opts = {}) {
       cleanup();
       resolvePromise({ status: null, stdout, stderr, error: err, timedOut });
     });
+    child.once("exit", (code) => {
+      if (settled || exitFallbackTimer) return;
+      exitFallbackTimer = setTimeout(() => {
+        exitFallbackTimer = null;
+        destroyPipes();
+        finish(code);
+      }, 250);
+      if (typeof exitFallbackTimer.unref === "function") exitFallbackTimer.unref();
+    });
     child.once("close", (code) => finish(code));
   });
 }
@@ -331,8 +361,9 @@ function resolveTargetBinary(target, config, hooks) {
         const scriptArg = overlay.args.find((a) => typeof a === "string" && !a.startsWith("-"));
         if (scriptArg) scriptOrBin = scriptArg;
       }
-      let resolvedPath = scriptOrBin;
-      try { resolvedPath = realpath(scriptOrBin); } catch {}
+      const unwrapped = unwrapWindowsShimTarget(scriptOrBin);
+      let resolvedPath = unwrapped;
+      try { resolvedPath = realpath(unwrapped); } catch {}
       return {
         found: cmd,
         execCommand: cmd,
@@ -347,8 +378,9 @@ function resolveTargetBinary(target, config, hooks) {
     const found = which(bin);
     if (trimmed(found) === "") continue;
     if (target.requireOfficialCodex && checkOfficial(found) !== true) continue;
-    let resolvedPath = found;
-    try { resolvedPath = realpath(found); } catch {}
+    const unwrapped = unwrapWindowsShimTarget(found);
+    let resolvedPath = unwrapped;
+    try { resolvedPath = realpath(unwrapped); } catch {}
     return { found, execCommand: found, execArgsPrefix: [], realpath: resolvedPath, source: "path" };
   }
 
@@ -515,6 +547,7 @@ export class AcpUpdater {
     this.ttlMs = Number.isFinite(rawTtl) ? Math.max(0, Number(rawTtl)) : DEFAULT_UPDATE_TTL_MS;
 
     this.updating = new Set();
+    this._activeChildren = new Set();
     this._inflightCheck = null;
     this._writeChain = Promise.resolve();
     this._abortController = new AbortController();
@@ -522,12 +555,23 @@ export class AcpUpdater {
     this._cachedReport = this.#hydrateCache();
   }
 
-  dispose() {
-    if (this._disposed) return;
+  dispose({ immediate = false, sync = false } = {}) {
+    if (this._disposed && !immediate) return;
     this._disposed = true;
     this._abortController.abort(new Error("updater disposed"));
     this._inflightCheck = null;
     this.updating.clear();
+    const isWin = process.platform === "win32";
+    for (const child of [...this._activeChildren]) {
+      if (immediate) {
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+      }
+      terminateProcessTree(child, { force: immediate, sync, detached: !isWin });
+      if (sync || child.exitCode !== null || child.signalCode !== null) {
+        this._activeChildren.delete(child);
+      }
+    }
   }
 
   updateConfig(config = {}) {
@@ -558,7 +602,11 @@ export class AcpUpdater {
 
   #exec(cmd, args, opts = {}) {
     const fn = typeof this.hooks.exec === "function" ? this.hooks.exec : defaultExec;
-    return fn(cmd, args, { ...opts, signal: opts.signal || this._abortController.signal });
+    return fn(cmd, args, {
+      ...opts,
+      trackChild: this._activeChildren,
+      signal: opts.signal || this._abortController.signal
+    });
   }
 
   async #fetchJson(url, timeoutMs = CHECK_TIMEOUT_MS, redirectsLeft = MAX_REDIRECTS) {
@@ -1014,7 +1062,10 @@ export class AcpUpdater {
     if (!force && fresh) {
       return this.#formatReport(this._cachedReport);
     }
-    if (!force && this.ttlMs === 0 && !this._cachedReport) {
+    if (!force && this.ttlMs === 0) {
+      if (this._cachedReport && this.#cacheMatchesTargets(this._cachedReport)) {
+        return this.#formatReport(this._cachedReport);
+      }
       // Passive check disabled by config updateCheckIntervalMs=0: return empty baseline without hitting network.
       return {
         checkedAt: 0,

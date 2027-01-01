@@ -401,8 +401,12 @@ export class SubagentRouter {
       if (drop.error && !keep.error) keep.error = drop.error;
       if (drop.cwd && !keep.cwd) keep.cwd = drop.cwd;
       if (drop.cancellable) keep.cancellable = true;
+      if (drop.asyncPending && !isTerminalNodeStatus(keep.status)) keep.asyncPending = true;
       if (drop.lastTodoSnapshot && !keep.lastTodoSnapshot) keep.lastTodoSnapshot = drop.lastTodoSnapshot;
       if (drop.taskBoard && !keep.taskBoard) keep.taskBoard = drop.taskBoard;
+      if (drop.name && drop.name !== keep.name && this.usedNames && typeof this.usedNames.delete === "function") {
+        this.usedNames.delete(drop.name);
+      }
       if (drop.tools && drop.tools.tracks && drop.tools.tracks.size > 0) {
         for (const [callId, track] of [...drop.tools.tracks.entries()]) {
           if (keep.tools && keep.tools.tracks && !keep.tools.tracks.has(callId)) {

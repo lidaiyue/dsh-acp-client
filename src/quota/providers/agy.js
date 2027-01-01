@@ -16,11 +16,11 @@
  * @module dsh-acp-client/quota/agy
  */
 
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveSpawnCommand } from "../../protocol/launch-command.js";
+import { resolveSpawnCommand, terminateProcessTree } from "../../protocol/launch-command.js";
 import { clampPercent, parseExpiresAt, parseRetryAfterMs, refreshError } from "../shared.js";
 
 /** cloudcode：第三方模型额度（周 + 5 小时）。 */
@@ -118,17 +118,22 @@ function minimalOsEnv(source = process.env) {
 
 /**
  * 跑一个短命令并保证在 `timeout` 后 settle：
- * execFile 自带的 timeout 只发 SIGTERM，且要等 stdio 全部关闭才回调；
- * 子进程忽略信号或留下继承管道的孙进程时会永远挂住，连带让 agy 永远 pending。
- * 这里超时直接 SIGKILL 并立即 reject。
+ * spawn 配合 `detached: true`（POSIX）/ `taskkill /T /F`（Windows）终止整棵进程树，
+ * 避免子进程忽略信号或留下继承管道的孙进程时永久挂住。
  */
 export function run(command, args, options = {}) {
   return new Promise((resolve, reject) => {
     const timeoutMs = typeof options.timeout === "number" && options.timeout > 0
       ? options.timeout
       : REQUEST_TIMEOUT_MS;
-    const { timeout: _timeout, ...execOptions } = options;
+    const maxBuffer = typeof options.maxBuffer === "number" && options.maxBuffer > 0
+      ? options.maxBuffer
+      : 1024 * 1024;
+    const { timeout: _timeout, maxBuffer: _maxBuffer, onClose: onCloseCb, ...spawnOptions } = options;
+    const detached = process.platform !== "win32";
     let settled = false;
+    let stdoutBytes = 0;
+    const chunks = [];
     let timer;
     let child;
     const finish = (fn, value) => {
@@ -137,32 +142,60 @@ export function run(command, args, options = {}) {
       clearTimeout(timer);
       fn(value);
     };
+    const killTree = () => {
+      try { child?.stdout?.destroy(); } catch {}
+      try { child?.stderr?.destroy(); } catch {}
+      terminateProcessTree(child, { force: true, sync: false, detached });
+    };
     try {
-      const execEnv = execOptions.env ?? agySubprocessEnv(process.env);
+      const execEnv = spawnOptions.env ?? agySubprocessEnv(process.env);
       const resolved = resolveSpawnCommand(command, args, execEnv);
-      child = execFile(resolved.command, resolved.args, {
-        maxBuffer: 1024 * 1024,
-        ...execOptions,
+      child = spawn(resolved.command, resolved.args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached,
+        windowsHide: true,
+        ...spawnOptions,
         env: execEnv,
-        timeout: 0,
         ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-      }, (error, stdout) => {
-        if (error !== null) {
-          finish(reject, error);
-          return;
-        }
-        finish(resolve, stdout);
       });
     } catch (error) {
+      if (typeof onCloseCb === "function") { try { onCloseCb(); } catch {} }
       finish(reject, error);
       return;
     }
+    child.stdout?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxBuffer) {
+        killTree();
+        finish(reject, Object.assign(new Error(`${command} stdout exceeded maxBuffer`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }));
+        return;
+      }
+      chunks.push(buf);
+    });
+    child.stderr?.resume?.();
+    child.once("error", (error) => {
+      if (typeof onCloseCb === "function") { try { onCloseCb(); } catch {} }
+      finish(reject, error);
+    });
+    child.once("close", (code, signal) => {
+      if (typeof onCloseCb === "function") { try { onCloseCb(); } catch {} }
+      if (settled) return;
+      if (code !== 0) {
+        const error = new Error(`${command} exited with ${signal ? `signal ${signal}` : `code ${code}`}`);
+        error.code = code;
+        error.signal = signal;
+        finish(reject, error);
+        return;
+      }
+      finish(resolve, Buffer.concat(chunks).toString("utf8"));
+    });
     timer = setTimeout(() => {
       if (settled) return;
       const error = new Error(`${command} timed out after ${timeoutMs}ms`);
       error.code = "ETIMEDOUT";
       error.killed = true;
-      try { child.kill("SIGKILL"); } catch {}
+      killTree();
       finish(reject, error);
     }, timeoutMs);
     timer.unref?.();
@@ -263,6 +296,7 @@ export async function loadFromCli(runner = run, candidates = agyCandidates()) {
         maxBuffer: 8 * 1024 * 1024,
         cwd: tmpdir(),
         env: agySubprocessEnv(process.env),
+        onClose: () => { try { rmSync(logDir, { recursive: true, force: true }); } catch {} },
       });
     } catch (error) {
       lastError = error;
@@ -281,38 +315,227 @@ export async function loadFromCli(runner = run, candidates = agyCandidates()) {
  * 常驻 ACP `/usage` 客户端
  * ---------------------------------------------------------------------- */
 
-function parseUsageResetTime(raw) {
+const TZ_ABBR_OFFSETS_MIN = {
+  UTC: [0],
+  GMT: [0],
+  Z: [0],
+  BST: [60, 360, 660],
+  IST: [330, 60, 120],
+  WET: [0],
+  WEST: [60],
+  CET: [60],
+  CEST: [120],
+  EET: [120],
+  EEST: [180],
+  MSK: [180],
+  CST: [480, -360, -300],
+  CDT: [-300, -240],
+  EST: [-300],
+  EDT: [-240],
+  MST: [-420],
+  MDT: [-360],
+  PST: [-480, 480],
+  PDT: [-420],
+  AKST: [-540],
+  AKDT: [-480],
+  HST: [-600],
+  AST: [-240, 180],
+  ADT: [-180],
+  NST: [-210],
+  NDT: [-150],
+  HKT: [480],
+  SGT: [480],
+  AWST: [480],
+  PHT: [480],
+  MYT: [480],
+  WITA: [480],
+  WIB: [420],
+  ICT: [420],
+  JST: [540],
+  KST: [540],
+  WIT: [540],
+  ACST: [570],
+  ACDT: [630],
+  AEST: [600],
+  AEDT: [660],
+  NZST: [720],
+  NZDT: [780],
+  BRT: [-180],
+  ART: [-180],
+};
+
+function defaultLocalTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
+function zonedParts(utcMs, timeZone) {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const map = {};
+  for (const part of formatter.formatToParts(new Date(utcMs))) {
+    if (part.type !== "literal") map[part.type] = Number(part.value);
+  }
+  return Date.UTC(map.year, map.month - 1, map.day, map.hour, map.minute, map.second);
+}
+
+function wallClockCandidatesInTimeZone(year, month, day, hour, minute, second, timeZone) {
+  const targetUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(targetUtc);
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour
+    || check.getUTCMinutes() !== minute
+    || check.getUTCSeconds() !== second
+  ) {
+    return [];
+  }
+  try {
+    let guess = targetUtc;
+    for (let i = 0; i < 2; i++) {
+      const localAsUtc = zonedParts(guess, timeZone);
+      const next = guess + (targetUtc - localAsUtc);
+      if (next === guess) break;
+      guess = next;
+    }
+    const probes = [guess, guess - 3_600_000, guess + 3_600_000, guess - 1_800_000, guess + 1_800_000];
+    const seen = new Set();
+    const out = [];
+    for (const candidate of probes) {
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (zonedParts(candidate, timeZone) === targetUtc) {
+        const offsetMin = Math.round((targetUtc - candidate) / 60_000);
+        out.push({ utcMs: candidate, offsetMin });
+      }
+    }
+    out.sort((a, b) => a.utcMs - b.utcMs);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function timeZoneNamePart(utcMs, timeZone, locale, style) {
+  try {
+    const formatter = new Intl.DateTimeFormat(locale, { timeZone, timeZoneName: style });
+    const part = formatter.formatToParts(new Date(utcMs)).find((item) => item.type === "timeZoneName");
+    return part ? part.value : "";
+  } catch {
+    return "";
+  }
+}
+
+function isGenericOffsetName(name) {
+  return /^(?:GMT|UTC)(?:[+-]\d{1,2}(?::\d{2})?)?$/i.test(name.trim());
+}
+
+function matchesTimeZoneLabel(label, timeZone, utcMs, offsetMin) {
+  const trimmed = label.trim();
+  const upper = trimmed.toUpperCase();
+  const lower = trimmed.toLowerCase();
+  const shortEn = timeZoneNamePart(utcMs, timeZone, "en-US", "short");
+  const shortGb = timeZoneNamePart(utcMs, timeZone, "en-GB", "short");
+  const longEn = timeZoneNamePart(utcMs, timeZone, "en-US", "long");
+  const probes = [
+    shortEn,
+    shortGb,
+    longEn,
+    timeZoneNamePart(utcMs, timeZone, undefined, "short"),
+    timeZoneNamePart(utcMs, timeZone, undefined, "long"),
+  ];
+  for (const value of probes) {
+    if (value !== "" && value.toLowerCase() === lower) return true;
+  }
+  const explicitShort = [shortEn, shortGb].find((v) => v !== "" && !isGenericOffsetName(v)) || "";
+  if (explicitShort !== "" && /^[A-Za-z]{2,5}$/.test(trimmed)) {
+    return false;
+  }
+  if (/^[A-Za-z]{2,5}$/.test(trimmed) && longEn !== "") {
+    const initials = longEn
+      .split(/\s+/)
+      .filter((word) => word !== "")
+      .map((word) => word[0].toUpperCase())
+      .join("");
+    if (initials === upper) return true;
+  }
+  const knownOffsets = Object.prototype.hasOwnProperty.call(TZ_ABBR_OFFSETS_MIN, upper)
+    ? TZ_ABBR_OFFSETS_MIN[upper]
+    : undefined;
+  if (knownOffsets !== undefined) {
+    return knownOffsets.includes(offsetMin);
+  }
+  return false;
+}
+
+function parseUsageResetTime(raw, options = {}) {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (trimmed === "") return undefined;
-  // 拒绝 CST 等有歧义的时区缩写，只接受 UTC/GMT/Z 或显式数字偏移。
   const utcMatch = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*(?:UTC|GMT|Z)$/i.exec(trimmed);
   if (utcMatch !== null) {
     const time = utcMatch[2].length === 5 ? `${utcMatch[2]}:00` : utcMatch[2];
     return resetToMs(`${utcMatch[1]}T${time}Z`);
   }
-  const offsetMatch = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*([+-]\d{2}:?\d{2})$/.exec(trimmed);
+  const offsetMatch = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)\s*(?:(?:UTC|GMT)\s*)?([+-])(?:(\d{2})(\d{2})|(\d{1,2})(?::(\d{2}))?)$/i.exec(trimmed);
   if (offsetMatch !== null) {
+    const hours = Number(offsetMatch[4] ?? offsetMatch[6]);
+    const minutes = Number(offsetMatch[5] ?? offsetMatch[7] ?? "0");
+    if (hours > 14 || minutes > 59) return undefined;
     const time = offsetMatch[2].length === 5 ? `${offsetMatch[2]}:00` : offsetMatch[2];
-    const offset = offsetMatch[3].includes(":")
-      ? offsetMatch[3]
-      : `${offsetMatch[3].slice(0, 3)}:${offsetMatch[3].slice(3)}`;
+    const offset = `${offsetMatch[3]}${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
     return resetToMs(`${offsetMatch[1]}T${time}${offset}`);
   }
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
     return resetToMs(trimmed);
   }
+  const namedMatch = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?\s+(.+)$/.exec(trimmed);
+  if (namedMatch !== null) {
+    const timeZone = options.timeZone ?? defaultLocalTimeZone();
+    if (!timeZone) return undefined;
+    const candidates = wallClockCandidatesInTimeZone(
+      Number(namedMatch[1]),
+      Number(namedMatch[2]),
+      Number(namedMatch[3]),
+      Number(namedMatch[4]),
+      Number(namedMatch[5]),
+      Number(namedMatch[6] ?? "0"),
+      timeZone,
+    );
+    const matched = candidates.filter((c) => matchesTimeZoneLabel(namedMatch[7], timeZone, c.utcMs, c.offsetMin));
+    if (matched.length !== 1) return undefined;
+    return matched[0].utcMs > Date.UTC(2000, 0, 1) ? matched[0].utcMs : undefined;
+  }
   return undefined;
 }
 
-/** 解析 `agy acp` 的 `/usage` Markdown 输出 → `{ status: "ok", windows }`。 */
-export function parseAcpUsage(text) {
+function makeUsageParseError(message) {
+  const err = new Error(message);
+  err.isParseError = true;
+  return err;
+}
+
+function parseAcpUsageDetailed(text, options = {}) {
   if (typeof text !== "string" || text.trim() === "") {
-    throw new Error("usage response is empty");
+    throw makeUsageParseError("usage response is empty");
   }
   const lines = text.split(/\r?\n/);
   let inQuota = false;
   let currentGroup = "";
+  let hasUnparsedReset = false;
   const windows = [];
   for (const line of lines) {
     const heading = /^###\s+(.+?)\s*$/.exec(line);
@@ -327,11 +550,15 @@ export function parseAcpUsage(text) {
       currentGroup = shortGroupName(groupMatch[1]);
       continue;
     }
-    const itemMatch = /^\s+-\s+([^:]+):\s*(\d+(?:\.\d+)?)%(?:\s*\(resets\s+([^)]+)\))?/i.exec(line);
+    const itemMatch = /^\s+-\s+([^:]+):\s*(\d+(?:\.\d+)?)%(?:\s*\(resets\s+(.+)\)\s*$)?/i.exec(line);
     if (itemMatch === null) continue;
     const percent = Number(itemMatch[2]);
     if (!Number.isFinite(percent)) continue;
-    const resetsAtMs = itemMatch[3] !== undefined ? parseUsageResetTime(itemMatch[3]) : undefined;
+    let resetsAtMs;
+    if (itemMatch[3] !== undefined && itemMatch[3].trim() !== "") {
+      resetsAtMs = parseUsageResetTime(itemMatch[3], options);
+      if (resetsAtMs === undefined) hasUnparsedReset = true;
+    }
     windows.push({
       kind: windowKind(itemMatch[1].trim()),
       remainingPercent: clampPercent(percent),
@@ -339,8 +566,13 @@ export function parseAcpUsage(text) {
       group: currentGroup,
     });
   }
-  if (windows.length === 0) throw new Error("usage response returned no quota windows");
-  return { status: "ok", windows };
+  if (windows.length === 0) throw makeUsageParseError("usage response returned no quota windows");
+  return { result: { status: "ok", windows }, hasUnparsedReset };
+}
+
+/** 解析 `agy acp` 的 `/usage` Markdown 输出 → `{ status: "ok", windows }`。 */
+export function parseAcpUsage(text, options = {}) {
+  return parseAcpUsageDetailed(text, options).result;
 }
 
 function makeTimeoutError(message) {
@@ -355,6 +587,8 @@ export function createAgyResidentClient(options = {}) {
   const candidatesOf = options.candidatesOf ?? (() => agyCandidates());
   const envOf = options.envOf ?? (() => ({ ...agySubprocessEnv(process.env), TZ: "UTC" }));
   const platform = options.platform ?? process.platform;
+  const treeKiller = options.treeKiller;
+  const timeZone = options.timeZone;
   const startupTimeoutMs = typeof options.startupTimeoutMs === "number" && options.startupTimeoutMs > 0
     ? options.startupTimeoutMs
     : CLI_TIMEOUT_MS;
@@ -376,23 +610,17 @@ export function createAgyResidentClient(options = {}) {
   let stdoutBuf = "";
   let stderrTail = "";
   let idleTimer = null;
-  let killTimer = null;
+  let disposeGen = 0;
   let startPromise = null;
   let queryPromise = null;
   let activeUsage = null;
   const pending = new Map();
+  const liveProcs = new Map();
 
   const clearIdleTimer = () => {
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
       idleTimer = null;
-    }
-  };
-
-  const clearKillTimer = () => {
-    if (killTimer !== null) {
-      clearTimeout(killTimer);
-      killTimer = null;
     }
   };
 
@@ -419,10 +647,40 @@ export function createAgyResidentClient(options = {}) {
     idleTimer.unref?.();
   };
 
+  const terminateEntry = (targetProc, entry, { immediate = false, sync = false } = {}) => {
+    if (entry.killTimer !== null) {
+      clearTimeout(entry.killTimer);
+      entry.killTimer = null;
+    }
+    try { targetProc.stdin?.end(); } catch {}
+    if (immediate) {
+      try { targetProc.stdin?.destroy(); } catch {}
+      try { targetProc.stdout?.destroy(); } catch {}
+      try { targetProc.stderr?.destroy(); } catch {}
+    }
+    if (entry.exited || targetProc.exitCode !== null || targetProc.signalCode !== null) {
+      liveProcs.delete(targetProc);
+      removeStateDir(entry.dir);
+      return;
+    }
+    const detached = platform !== "win32";
+    if (immediate) {
+      terminateProcessTree(targetProc, { force: true, sync, platform, detached, treeKiller });
+      removeStateDir(entry.dir);
+      if (sync) liveProcs.delete(targetProc);
+      return;
+    }
+    terminateProcessTree(targetProc, { force: false, sync: false, platform, detached, treeKiller });
+    entry.killTimer = setTimeout(() => {
+      entry.killTimer = null;
+      terminateEntry(targetProc, entry, { immediate: true, sync: false });
+    }, killGraceMs);
+    entry.killTimer.unref?.();
+  };
+
   const handleClose = (targetProc, targetDir, code, signal) => {
     if (proc === targetProc) {
       clearIdleTimer();
-      clearKillTimer();
       proc = null;
       stateDir = null;
       sessionId = null;
@@ -443,11 +701,10 @@ export function createAgyResidentClient(options = {}) {
     dispose({ immediate: true });
   };
 
-  function dispose({ immediate = false } = {}) {
+  function dispose({ immediate = false, sync = false } = {}) {
+    disposeGen += 1;
     clearIdleTimer();
-    clearKillTimer();
-    const targetProc = proc;
-    const targetDir = stateDir;
+    startPromise = null;
     proc = null;
     stateDir = null;
     sessionId = null;
@@ -456,22 +713,8 @@ export function createAgyResidentClient(options = {}) {
     stdoutBuf = "";
     stderrTail = "";
     rejectAllPending(new Error("agy acp client disposed"));
-    if (targetProc !== null) {
-      try { targetProc.stdin?.end(); } catch {}
-      if (immediate) {
-        try { targetProc.kill("SIGKILL"); } catch {}
-        removeStateDir(targetDir);
-      } else {
-        try { targetProc.kill("SIGTERM"); } catch {}
-        killTimer = setTimeout(() => {
-          killTimer = null;
-          try { targetProc.kill("SIGKILL"); } catch {}
-          removeStateDir(targetDir);
-        }, killGraceMs);
-        killTimer.unref?.();
-      }
-    } else if (targetDir) {
-      removeStateDir(targetDir);
+    for (const [targetProc, entry] of [...liveProcs.entries()]) {
+      terminateEntry(targetProc, entry, { immediate, sync });
     }
   }
 
@@ -559,7 +802,8 @@ export function createAgyResidentClient(options = {}) {
     });
   };
 
-  const spawnAndHandshake = async (command, deadlineMs) => {
+  const spawnAndHandshake = async (command, deadlineMs, gen) => {
+    if (gen !== disposeGen) throw new Error("agy acp client disposed");
     const dir = mkdtempSync(join(tmpdir(), "dsh-quota-agy-acp-"));
     try { chmodSync(dir, 0o700); } catch {}
     const args = [
@@ -574,17 +818,21 @@ export function createAgyResidentClient(options = {}) {
     let spawnErr;
     try {
       const execEnv = envOf();
-      const resolved = resolveSpawnCommand(command, args, execEnv);
+      const resolved = resolveSpawnCommand(command, args, execEnv, { platform });
       child = spawner(resolved.command, resolved.args, {
         cwd: dir,
         env: execEnv,
         stdio: ["pipe", "pipe", "pipe"],
+        detached: platform !== "win32",
+        windowsHide: true,
         ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
     } catch (error) {
       removeStateDir(dir);
       throw error;
     }
+    const entry = { dir, killTimer: null, exited: false };
+    liveProcs.set(child, entry);
     proc = child;
     stateDir = dir;
     sessionId = null;
@@ -595,6 +843,12 @@ export function createAgyResidentClient(options = {}) {
     const earlyError = new Promise((_, reject) => {
       child.once("error", (err) => {
         spawnErr = err;
+        entry.exited = true;
+        if (entry.killTimer !== null) {
+          clearTimeout(entry.killTimer);
+          entry.killTimer = null;
+        }
+        liveProcs.delete(child);
         reject(err);
         if (proc === child) {
           handleClose(child, dir, null, null);
@@ -603,6 +857,7 @@ export function createAgyResidentClient(options = {}) {
         }
       });
     });
+    earlyError.catch(() => {});
     child.stdin?.on("error", () => {});
     child.stdout?.on("data", (chunk) => {
       if (proc === child) handleStdout(chunk);
@@ -612,7 +867,31 @@ export function createAgyResidentClient(options = {}) {
       stderrTail += typeof chunk === "string" ? chunk : chunk.toString("utf8");
       if (stderrTail.length > 512) stderrTail = stderrTail.slice(-512);
     });
+    child.once("exit", () => {
+      if (entry.exitFallbackTimer) return;
+      entry.exitFallbackTimer = setTimeout(() => {
+        entry.exitFallbackTimer = null;
+        entry.exited = true;
+        if (entry.killTimer !== null) { clearTimeout(entry.killTimer); entry.killTimer = null; }
+        try { child.stdin?.destroy(); } catch {}
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        liveProcs.delete(child);
+        handleClose(child, dir, child.exitCode, child.signalCode);
+      }, 250);
+      entry.exitFallbackTimer.unref?.();
+    });
     child.once("close", (code, signal) => {
+      entry.exited = true;
+      if (entry.exitFallbackTimer) {
+        clearTimeout(entry.exitFallbackTimer);
+        entry.exitFallbackTimer = null;
+      }
+      if (entry.killTimer !== null) {
+        clearTimeout(entry.killTimer);
+        entry.killTimer = null;
+      }
+      liveProcs.delete(child);
       handleClose(child, dir, code, signal);
     });
 
@@ -622,10 +901,12 @@ export function createAgyResidentClient(options = {}) {
         earlyError,
         sendRpc("initialize", { protocolVersion: 1, clientCapabilities: {} }, remaining()),
       ]);
+      if (proc !== child || gen !== disposeGen) throw new Error("agy acp client disposed");
       const created = await Promise.race([
         earlyError,
         sendRpc("session/new", { cwd: dir, mcpServers: [] }, remaining()),
       ]);
+      if (proc !== child || gen !== disposeGen) throw new Error("agy acp client disposed");
       const sid = created && typeof created.sessionId === "string" ? created.sessionId : "";
       if (sid === "") throw new Error("agy acp session/new did not return sessionId");
       sessionId = sid;
@@ -633,6 +914,7 @@ export function createAgyResidentClient(options = {}) {
     } catch (error) {
       const err = spawnErr ?? error;
       if (proc === child) dispose({ immediate: true });
+      else if (liveProcs.has(child)) terminateEntry(child, liveProcs.get(child), { immediate: true });
       else removeStateDir(dir);
       throw err;
     }
@@ -641,15 +923,18 @@ export function createAgyResidentClient(options = {}) {
   const ensureReady = () => {
     if (ready && proc !== null && sessionId !== null) return Promise.resolve();
     if (startPromise !== null) return startPromise;
+    const gen = disposeGen;
     const deadlineMs = Date.now() + startupTimeoutMs;
     const pendingStart = (async () => {
       let lastError;
       for (const command of candidatesOf()) {
+        if (gen !== disposeGen) throw new Error("agy acp client disposed");
         try {
-          await spawnAndHandshake(command, deadlineMs);
+          await spawnAndHandshake(command, deadlineMs, gen);
           return;
         } catch (error) {
           lastError = error;
+          if (gen !== disposeGen) break;
           if (isMissingBinaryError(error)) continue;
           break;
         }
@@ -664,45 +949,56 @@ export function createAgyResidentClient(options = {}) {
 
   const runUsageOnce = async () => {
     clearIdleTimer();
+    const gen = disposeGen;
     const wasReady = ready && proc !== null && sessionId !== null;
     try {
       await ensureReady();
-      activeUsage = { chunks: [] };
+      if (gen !== disposeGen) throw new Error("agy acp client disposed");
+      const usage = { chunks: [] };
+      activeUsage = usage;
       await sendRpc("session/prompt", {
         sessionId,
         prompt: [{ type: "text", text: "/usage" }],
       }, queryTimeoutMs);
-      const text = activeUsage.chunks.join("");
-      activeUsage = null;
-      const parsed = parseAcpUsage(text);
+      if (gen !== disposeGen) throw new Error("agy acp client disposed");
+      const text = usage.chunks.join("");
+      if (activeUsage === usage) activeUsage = null;
+      const parsed = parseAcpUsageDetailed(text, { timeZone });
       scheduleIdleDispose();
       return parsed;
     } catch (error) {
       activeUsage = null;
-      if (wasReady && error && error.code !== "ETIMEDOUT") {
+      const canRetry = wasReady && gen === disposeGen && error && error.code !== "ETIMEDOUT" && error.isParseError !== true;
+      if (canRetry) {
         dispose({ immediate: true });
+        const retryGen = disposeGen;
         await ensureReady();
-        activeUsage = { chunks: [] };
+        if (retryGen !== disposeGen) throw new Error("agy acp client disposed");
+        const retryUsage = { chunks: [] };
+        activeUsage = retryUsage;
         try {
           await sendRpc("session/prompt", {
             sessionId,
             prompt: [{ type: "text", text: "/usage" }],
           }, queryTimeoutMs);
-          const text = activeUsage.chunks.join("");
-          activeUsage = null;
-          const parsed = parseAcpUsage(text);
+          if (retryGen !== disposeGen) throw new Error("agy acp client disposed");
+          const text = retryUsage.chunks.join("");
+          if (activeUsage === retryUsage) activeUsage = null;
+          const parsed = parseAcpUsageDetailed(text, { timeZone });
           scheduleIdleDispose();
           return parsed;
         } catch (retryError) {
           activeUsage = null;
+          if (proc !== null && retryGen === disposeGen) dispose({ immediate: true });
           throw retryError;
         }
       }
+      if (proc !== null && gen === disposeGen) dispose({ immediate: true });
       throw error;
     }
   };
 
-  const query = () => {
+  const queryDetailed = () => {
     if (queryPromise !== null) return queryPromise;
     const p = runUsageOnce().finally(() => {
       if (queryPromise === p) queryPromise = null;
@@ -711,7 +1007,9 @@ export function createAgyResidentClient(options = {}) {
     return p;
   };
 
-  return { query, dispose };
+  const query = () => queryDetailed().then((entry) => entry.result);
+
+  return { query, queryDetailed, dispose };
 }
 
 const defaultResidentClient = createAgyResidentClient();
@@ -721,7 +1019,7 @@ function bindResidentExitHook() {
   residentExitHookBound = true;
   try {
     process.once("exit", () => {
-      defaultResidentClient.dispose({ immediate: true });
+      defaultResidentClient.dispose({ immediate: true, sync: true });
     });
   } catch {}
 }
@@ -730,15 +1028,30 @@ export function disposeAgyResident(options) {
   defaultResidentClient.dispose(options);
 }
 
-async function loadFromResidentOrCli(now = () => Date.now(), force = false) {
+export async function loadFromResidentOrCli(now = () => Date.now(), force = false, deps = {}) {
+  const residentClient = deps.residentClient ?? defaultResidentClient;
+  const cliLoader = deps.cliLoader ?? loadFromCli;
   const t = now();
   const inCooldown = !force && residentFailedAt !== 0 && t >= residentFailedAt && t - residentFailedAt < RESIDENT_FAILURE_COOLDOWN_MS;
   if (!inCooldown) {
-    bindResidentExitHook();
+    if (residentClient === defaultResidentClient) bindResidentExitHook();
     try {
-      const value = await defaultResidentClient.query();
+      const detailed = typeof residentClient.queryDetailed === "function"
+        ? await residentClient.queryDetailed()
+        : { result: await residentClient.query(), hasUnparsedReset: false };
+      if (detailed.hasUnparsedReset) {
+        try {
+          const cliValue = await cliLoader();
+          residentFailedAt = now();
+          residentClient.dispose?.({ immediate: true });
+          return cliValue;
+        } catch {
+          residentFailedAt = 0;
+          return detailed.result;
+        }
+      }
       residentFailedAt = 0;
-      return value;
+      return detailed.result;
     } catch (error) {
       residentFailedAt = now();
       if ((error && error.code === "ETIMEDOUT") || isMissingBinaryError(error)) {
@@ -746,7 +1059,7 @@ async function loadFromResidentOrCli(now = () => Date.now(), force = false) {
       }
     }
   }
-  return loadFromCli();
+  return cliLoader();
 }
 
 /* -------------------------------------------------------------------------
