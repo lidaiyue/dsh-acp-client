@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { resolveSpawnCommand } from "../protocol/launch-command.js";
 import { agentEnv } from "../protocol/runtime.js";
 import { isObject, redact, tailText, trimmed, writeJsonAtomic } from "../util.js";
 import {
@@ -40,7 +41,6 @@ const UPDATE_TIMEOUT_MS = 180_000;
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const MAX_FETCH_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 3;
-const UNSAFE_WIN_CMD_CHARS = /["\0%!\r\n]/;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(HERE, "../..");
@@ -202,16 +202,6 @@ export function readNpmRegistry(env = process.env, npmrcPath = join(homedir(), "
   return DEFAULT_NPM_REGISTRY;
 }
 
-function quoteWinArg(arg) {
-  const s = String(arg);
-  if (UNSAFE_WIN_CMD_CHARS.test(s)) {
-    throw Object.assign(new Error("unsafe character in Windows command argument"), { code: "UNSAFE_ARG" });
-  }
-  if (s === "") return '""';
-  if (!/[\s&|<>^()]/.test(s)) return s;
-  return `"${s.replace(/(\\+)$/, "$1$1")}"`;
-}
-
 function defaultExec(cmd, args = [], opts = {}) {
   const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(500, Number(opts.timeoutMs)) : CHECK_TIMEOUT_MS;
   const cwd = opts.cwd || undefined;
@@ -232,27 +222,17 @@ function defaultExec(cmd, args = [], opts = {}) {
 
   return new Promise((resolvePromise) => {
     const isWin = process.platform === "win32";
-    const useShellShim = isWin && /\.(?:cmd|bat)$/i.test(cmd) || (isWin && /^(?:npm|pnpm|dsh|npx)$/i.test(cmd));
     let child;
     try {
-      if (useShellShim) {
-        const line = [quoteWinArg(cmd), ...args.map(quoteWinArg)].join(" ");
-        child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
-          cwd,
-          env,
-          stdio: ["ignore", "pipe", "pipe"],
-          windowsHide: true,
-          windowsVerbatimArguments: true
-        });
-      } else {
-        child = spawn(cmd, args, {
-          cwd,
-          env,
-          detached: !isWin,
-          stdio: ["ignore", "pipe", "pipe"],
-          windowsHide: true
-        });
-      }
+      const resolved = resolveSpawnCommand(cmd, args, env);
+      child = spawn(resolved.command, resolved.args, {
+        cwd,
+        env,
+        detached: !isWin && !resolved.windowsVerbatimArguments,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+      });
     } catch (err) {
       resolvePromise({ status: null, stdout: "", stderr: "", error: err, timedOut: false });
       return;

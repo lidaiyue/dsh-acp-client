@@ -6,6 +6,7 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { resolveSpawnCommand } from "../protocol/launch-command.js";
 import { isObject, trimmed } from "../util.js";
 
 export const CODEBUDDY_ID = "codebuddy";
@@ -263,27 +264,21 @@ function minimalVersionEnv(src = process.env) {
 
 function binaryReportsVersion(bin) {
   const rawBin = String(bin ?? "");
-  const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(rawBin);
   const env = minimalVersionEnv(process.env);
-  let res;
-  if (isWinBatch) {
-    if (/["\r\n&|<>^%!\0]/.test(rawBin)) return false;
-    const comspec = process.env.ComSpec || process.env.COMSPEC || "cmd.exe";
-    res = spawnSync(comspec, ["/d", "/s", "/c", `"${rawBin}" --version`], {
-      encoding: "utf8",
-      timeout: 5000,
-      env,
-      windowsHide: true,
-      windowsVerbatimArguments: true
-    });
-  } else {
-    res = spawnSync(rawBin, ["--version"], {
-      encoding: "utf8",
-      timeout: 5000,
-      env,
-      windowsHide: true
-    });
+  let resolved;
+  try {
+    resolved = resolveSpawnCommand(rawBin, ["--version"], env);
+  } catch (err) {
+    if (err && err.code === "UNSAFE_ARG") return false;
+    throw err;
   }
+  const res = spawnSync(resolved.command, resolved.args, {
+    encoding: "utf8",
+    timeout: 5000,
+    env,
+    windowsHide: true,
+    ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+  });
   if (res.error || res.status !== 0) return false;
   const text = String(res.stdout || "") + String(res.stderr || "");
   return !/unexpected argument/i.test(text) && text.trim() !== "";

@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
 import {
   agyCandidates,
+  createAgyResidentClient,
   decodeKeychainValue,
   loadAgy,
   loadFromCli,
+  parseAcpUsage,
   parseCliQuota,
   parseCredentialDocument,
   parseGeminiQuota,
@@ -409,4 +414,213 @@ test("loadAgy bounds HTTP fallback duration with budget timeout", async () => {
   assert.equal(res.status, "error");
   assert.match(res.message, /CLI: CLI timed out/);
   assert.equal(Date.now() - started < 1500, true);
+});
+
+const ACP_USAGE_TEXT = [
+  "### Session",
+  "- Context: 0 / 1048576 tokens (0%)",
+  "- Total tokens: 0",
+  "",
+  "### Quota",
+  "- **Gemini Models**",
+  "  - Weekly Limit Remaining: 32.5% (resets 2027-01-04 02:31 UTC)",
+  "  - Five Hour Limit Remaining: 86% (resets 2027-01-01 09:27 UTC)",
+  "- **Claude and GPT models**",
+  "  - Weekly Limit Remaining: 50% (resets 2027-01-02 06:14 UTC)",
+  "  - Five Hour Limit Remaining: 100%",
+  "  - Disabled Window: currently unavailable",
+].join("\n");
+
+function makeMockAcpSpawner({ onPrompt, onSpawn } = {}) {
+  let spawnCount = 0;
+  let promptCount = 0;
+  const children = [];
+  const spawnArgs = [];
+  const spawner = (command, args, opts) => {
+    spawnCount++;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killedWith = [];
+    child.closed = false;
+    child.kill = (signal = "SIGTERM") => {
+      child.killedWith.push(signal);
+      if (!child.closed) {
+        child.closed = true;
+        setImmediate(() => child.emit("close", null, signal));
+      }
+      return true;
+    };
+    const send = (msg) => {
+      if (!child.closed) child.stdout.write(JSON.stringify(msg) + "\n");
+    };
+    let inBuf = "";
+    child.stdin.on("data", (chunk) => {
+      inBuf += chunk.toString("utf8");
+      let idx;
+      while ((idx = inBuf.indexOf("\n")) >= 0) {
+        const line = inBuf.slice(0, idx).trim();
+        inBuf = inBuf.slice(idx + 1);
+        if (line === "") continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `sess-${spawnCount}` } });
+        } else if (msg.method === "session/prompt") {
+          promptCount++;
+          const ctx = { child, send, msg, spawnIndex: spawnCount, promptIndex: promptCount };
+          if (typeof onPrompt === "function") {
+            onPrompt(ctx);
+          } else {
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ACP_USAGE_TEXT } } },
+            });
+            send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    const entry = { command, args, opts, child };
+    children.push(entry);
+    spawnArgs.push(entry);
+    onSpawn?.(entry, spawnCount);
+    return child;
+  };
+  return {
+    spawner,
+    get spawnCount() { return spawnCount; },
+    get promptCount() { return promptCount; },
+    children,
+    spawnArgs,
+  };
+}
+
+test("parseAcpUsage parses quota markdown, handles UTC/offsets, and rejects ambiguous CST", () => {
+  const parsed = parseAcpUsage(ACP_USAGE_TEXT);
+  assert.equal(parsed.status, "ok");
+  assert.deepEqual(parsed.windows.map((w) => [w.group, w.kind, w.remainingPercent]), [
+    ["Gemini", "week", 32.5],
+    ["Gemini", "5h", 86],
+    ["Claude and GPT", "week", 50],
+    ["Claude and GPT", "5h", 100],
+  ]);
+  assert.equal(parsed.windows[0].resetsAtMs, Date.parse("2027-01-04T02:31:00Z"));
+  assert.equal(parsed.windows[1].resetsAtMs, Date.parse("2027-01-01T09:27:00Z"));
+  assert.equal(parsed.windows[3].resetsAtMs, undefined);
+
+  const tzTest = parseAcpUsage([
+    "### Quota",
+    "- **Gemini Models**",
+    "  - Weekly Limit Remaining: 40% (resets 2027-01-04 10:31 CST)",
+    "  - Five Hour Limit Remaining: 80% (resets 2027-01-01 17:27 +08:00)",
+  ].join("\n"));
+  assert.equal(tzTest.windows[0].resetsAtMs, undefined);
+  assert.equal(tzTest.windows[1].resetsAtMs, Date.parse("2027-01-01T09:27:00Z"));
+
+  assert.throws(() => parseAcpUsage(""), /empty/);
+  assert.throws(() => parseAcpUsage("### Session\n- Total tokens: 0"), /no quota windows/);
+});
+
+test("createAgyResidentClient reuses process, coalesces calls, respawns on crash, and strips secrets", async () => {
+  const prevSecret = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-should-not-leak";
+  const mock = makeMockAcpSpawner({
+    onPrompt({ send, msg, spawnIndex, promptIndex }) {
+      if (spawnIndex === 1 && promptIndex === 3) {
+        // 模拟外部进程意外崩溃，应自动重拉并重试一次。
+        mock.children[0].child.closed = true;
+        mock.children[0].child.emit("close", 1, null);
+        return;
+      }
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ACP_USAGE_TEXT } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 15);
+    },
+  });
+  const client = createAgyResidentClient({
+    spawner: mock.spawner,
+    candidatesOf: () => ["agy"],
+    platform: "darwin",
+    idleTtlMs: 0,
+  });
+  try {
+    const [r1, r2] = await Promise.all([client.query(), client.query()]);
+    assert.equal(r1.status, "ok");
+    assert.deepEqual(r2, r1);
+    assert.equal(mock.spawnCount, 1);
+    assert.equal(mock.promptCount, 1);
+
+    // 验证传递 TZ=UTC 且剥离了无关环境变量，同时在 darwin 下隔离 --gemini-dir。
+    const spawned = mock.spawnArgs[0];
+    assert.equal(spawned.opts.env.TZ, "UTC");
+    assert.equal(spawned.opts.env.OPENAI_API_KEY, undefined);
+    assert.equal(spawned.args.includes("--gemini-dir"), true);
+
+    const r3 = await client.query();
+    assert.equal(r3.status, "ok");
+    assert.equal(mock.spawnCount, 1);
+    assert.equal(mock.promptCount, 2);
+
+    // 第 3 次请求触发崩溃，客户端应重拉第 2 个进程并成功返回。
+    const r4 = await client.query();
+    assert.equal(r4.status, "ok");
+    assert.equal(mock.spawnCount, 2);
+    assert.equal(mock.promptCount, 4);
+  } finally {
+    client.dispose({ immediate: true });
+    if (prevSecret === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevSecret;
+  }
+});
+
+test("createAgyResidentClient auto-disposes on idle TTL and aborts on unexpected tool_call", async () => {
+  const idleMock = makeMockAcpSpawner();
+  const idleClient = createAgyResidentClient({
+    spawner: idleMock.spawner,
+    candidatesOf: () => ["agy"],
+    idleTtlMs: 40,
+    killGraceMs: 50,
+  });
+  try {
+    const res = await idleClient.query();
+    assert.equal(res.status, "ok");
+    const stateDir = idleMock.spawnArgs[0].opts.cwd;
+    assert.equal(existsSync(stateDir), true);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(idleMock.children[0].child.killedWith.length > 0, true);
+    assert.equal(existsSync(stateDir), false);
+  } finally {
+    idleClient.dispose({ immediate: true });
+  }
+
+  const badMock = makeMockAcpSpawner({
+    onPrompt({ send }) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { update: { sessionUpdate: "tool_call", toolCallId: "t1" } },
+      });
+    },
+  });
+  const badClient = createAgyResidentClient({
+    spawner: badMock.spawner,
+    candidatesOf: () => ["agy"],
+    idleTtlMs: 0,
+  });
+  try {
+    await assert.rejects(() => badClient.query(), /unexpected ACP update during \/usage: tool_call/);
+    assert.equal(badMock.children[0].child.killedWith.includes("SIGKILL"), true);
+    assert.equal(existsSync(badMock.spawnArgs[0].opts.cwd), false);
+  } finally {
+    badClient.dispose({ immediate: true });
+  }
 });

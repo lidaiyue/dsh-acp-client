@@ -195,7 +195,18 @@ window.__ModuleLoader__.load({
         quotaLocalMonth: "本月用量",
         quotaLocalToday: "今日用量",
         quotaLocalRequests: "本月请求",
-        quotaUpdatedAt: "{time} 更新"
+        quotaUpdatedAt: "{time} 更新",
+        quotaCardsGroup: "顶部额度卡片",
+        quotaCardsIntro: "默认「自动」只显示已登录或当前会话使用的 Agent 额度卡片；也可手动固定显示或隐藏。",
+        quotaModeAuto: "自动",
+        quotaModeShow: "显示",
+        quotaModeHide: "隐藏",
+        quotaResetAllAuto: "全部恢复自动",
+        quotaHideAll: "全部隐藏",
+        quotaSignedIn: "已登录",
+        quotaCardControlTitle: "顶部额度卡片显示",
+        showUninstalledAgents: "展开未安装 ({n})",
+        hideUninstalledAgents: "收起未安装"
       },
       en: {
         updatesTitle: "ACP Plugin & CLI Updates",
@@ -276,7 +287,18 @@ window.__ModuleLoader__.load({
         quotaLocalMonth: "This month",
         quotaLocalToday: "Today",
         quotaLocalRequests: "Requests",
-        quotaUpdatedAt: "Updated {time}"
+        quotaUpdatedAt: "Updated {time}",
+        quotaCardsGroup: "Header Quota Cards",
+        quotaCardsIntro: "Auto shows cards only for signed-in agents or the active session; pin or hide any card manually.",
+        quotaModeAuto: "Auto",
+        quotaModeShow: "Show",
+        quotaModeHide: "Hide",
+        quotaResetAllAuto: "Reset to Auto",
+        quotaHideAll: "Hide All",
+        quotaSignedIn: "Signed in",
+        quotaCardControlTitle: "Header quota card visibility",
+        showUninstalledAgents: "Show uninstalled ({n})",
+        hideUninstalledAgents: "Hide uninstalled"
       }
     };
 
@@ -386,11 +408,18 @@ window.__ModuleLoader__.load({
       ".dsh-acp-banner-warn { border-color: var(--dsw-alias-state-warning-primary, #d97a00); color: var(--dsw-alias-state-warning-primary, #d97a00); }",
       ".dsh-acp-banner-error { border-color: var(--dsw-alias-state-error-primary, #d93025); color: var(--dsw-alias-state-error-primary, #d93025); }",
       ".dsh-acp-group-title { margin: 4px 0 0; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-tertiary); text-transform: uppercase; letter-spacing: .02em; }",
+      ".dsh-acp-group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 4px 0 0; }",
+      ".dsh-acp-group-head .dsh-acp-group-title { margin: 0; }",
+      ".dsh-acp-group-actions { display: flex; align-items: center; gap: 6px; flex: none; }",
+      ".dsh-acp-seg { display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover)); gap: 2px; }",
+      ".dsh-acp-seg-btn { box-sizing: border-box; height: 24px; padding: 0 9px; border: none; border-radius: calc(var(--dsw-radius-md, 8px) - 2px); background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background-color .12s, color .12s; }",
+      ".dsh-acp-seg-btn:hover:not([data-active=true]) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }",
+      ".dsh-acp-seg-btn[data-active=true] { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); box-shadow: 0 1px 2px rgba(0,0,0,.1); }",
       ".dsh-acp-card-list { display: flex; flex-direction: column; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg, 10px); background: var(--dsw-alias-bg-layer-1); overflow: hidden; }",
       ".dsh-acp-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }",
       ".dsh-acp-row:last-child { border-bottom: none; }",
       ".dsh-acp-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }",
-      ".dsh-acp-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }",
+      ".dsh-acp-row-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; justify-content: flex-end; }",
       ".dsh-acp-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }",
       ".dsh-acp-row-name { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }",
       ".dsh-acp-tag {",
@@ -2073,9 +2102,66 @@ window.__ModuleLoader__.load({
       return { cls: "dsh-acp-tag", text: tr("unchecked") };
     }
 
+    function quotaCardStatusTag(id, data) {
+      if (!data || typeof data !== "object" || typeof data.status !== "string" || data.status === "" || data.status === "quota-loading") {
+        return null;
+      }
+      if (data.status === "ok") {
+        if (data.usage && typeof data.usage === "object" && typeof data.usage.monthTokens === "number") {
+          return { cls: "dsh-acp-tag dsh-acp-tag-ok", text: formatCompactTokens(data.usage.monthTokens) };
+        }
+        if (data.credits && typeof data.credits === "object" && typeof data.credits.total === "number") {
+          return { cls: "dsh-acp-tag dsh-acp-tag-ok", text: formatQuotaCredits(data.credits.total) };
+        }
+        const primary = primaryQuotaWindow(data.windows, id);
+        const pct = primary !== undefined ? formatQuotaPercent(primary.remainingPercent) : "";
+        return { cls: "dsh-acp-tag dsh-acp-tag-ok", text: pct || tr("quotaSignedIn") };
+      }
+      if (data.status === "signed-out") return { cls: "dsh-acp-tag", text: tr("quotaSignedOut") };
+      if (data.status === "no-key") return { cls: "dsh-acp-tag", text: tr("quotaNoKey") };
+      if (data.status === "error") return { cls: "dsh-acp-tag dsh-acp-tag-error", text: tr("quotaUnavailable") };
+      return null;
+    }
+
+    function partitionUpdateAgentItems(agentItems, quotaStoreMap, getVis) {
+      const list = Array.isArray(agentItems) ? agentItems.filter(Boolean) : [];
+      const isInstalled = (item) => item.installed !== false && item.status !== "not-installed";
+      const isQuotaActive = (agentId) => {
+        if (typeof agentId !== "string" || QUOTA_AGENT_IDS.indexOf(agentId) === -1) return false;
+        if (typeof getVis === "function" && getVis(agentId) !== "auto") return true;
+        const data = quotaStoreMap && quotaStoreMap[agentId];
+        return Boolean(data && (data.status === "ok" || data.status === "error"));
+      };
+      const activeAgentIds = new Set();
+      for (const item of list) {
+        if (isInstalled(item) || item.updateAvailable === true || item.status === "error" || isQuotaActive(item.agentId)) {
+          if (typeof item.agentId === "string" && item.agentId !== "") activeAgentIds.add(item.agentId);
+        }
+      }
+      const primary = [];
+      const secondary = [];
+      for (const item of list) {
+        if (
+          isInstalled(item)
+          || item.updateAvailable === true
+          || item.status === "error"
+          || (typeof item.agentId === "string" && activeAgentIds.has(item.agentId))
+        ) {
+          primary.push(item);
+        } else {
+          secondary.push(item);
+        }
+      }
+      return { primary, secondary };
+    }
+
     function AcpUpdatesPanel(props) {
       useLang();
       const state = useUpdatesStore();
+      const enabledQuotaIds = useQuotaEnabledIds();
+      useQuotaVisibility();
+      useQuotaStatusRevision();
+      const [showUninstalled, setShowUninstalled] = React.useState(false);
       const embeddedInPluginPage = Boolean(props && props.view === "page");
 
       React.useEffect(() => {
@@ -2088,11 +2174,90 @@ window.__ModuleLoader__.load({
       const refreshingAnyModels = state.refreshingModelIds.size > 0;
       const pluginItems = state.items.filter((i) => i && i.kind === "plugin");
       const agentItems = state.items.filter((i) => i && i.kind !== "plugin");
+      const quotaIds = enabledQuotaIds.length > 0 ? enabledQuotaIds : QUOTA_AGENT_IDS;
+      const quotaIdSet = new Set(quotaIds);
+      const { primary: primaryAgentItems, secondary: secondaryAgentItems } = partitionUpdateAgentItems(
+        agentItems,
+        quotaStore,
+        getQuotaVisibility
+      );
+      const hasCollapsible = primaryAgentItems.length > 0 && secondaryAgentItems.length > 0;
+      const visibleAgentItems = showUninstalled || primaryAgentItems.length === 0 ? agentItems : primaryAgentItems;
+      const coveredQuotaIds = new Set(
+        agentItems
+          .filter((i) => i && i.kind === "agent" && typeof i.agentId === "string" && i.agentId !== "")
+          .map((i) => i.agentId)
+      );
+      const extraQuotaIds = quotaIds.filter((id) => !coveredQuotaIds.has(id));
+      const hasCustomVisibility = quotaIds.some((id) => getQuotaVisibility(id) !== "auto");
+      const allHidden = quotaIds.length > 0 && quotaIds.every((id) => getQuotaVisibility(id) === "hide");
+      const modeOptions = [
+        { mode: "auto", label: tr("quotaModeAuto") },
+        { mode: "show", label: tr("quotaModeShow") },
+        { mode: "hide", label: tr("quotaModeHide") }
+      ];
+
+      const renderQuotaSeg = (id) => {
+        const currentMode = getQuotaVisibility(id);
+        return React.createElement(
+          "div",
+          {
+            className: "dsh-acp-seg",
+            role: "group",
+            title: tr("quotaCardControlTitle"),
+            "aria-label": acpAgentNames[id] || id
+          },
+          modeOptions.map((opt) => {
+            const active = currentMode === opt.mode;
+            return React.createElement(
+              "button",
+              {
+                key: opt.mode,
+                type: "button",
+                className: "dsh-acp-seg-btn",
+                "data-active": active ? "true" : "false",
+                "aria-pressed": active ? "true" : "false",
+                onClick: () => { setQuotaVisibility(id, opt.mode); }
+              },
+              opt.label
+            );
+          })
+        );
+      };
+
+      const renderQuotaFallbackRow = (id) => {
+        const tag = quotaCardStatusTag(id, quotaStore[id]);
+        return React.createElement(
+          "div",
+          { key: "quota-vis-" + id, className: "dsh-acp-row" },
+          React.createElement(
+            "div",
+            { className: "dsh-acp-row-main" },
+            React.createElement(
+              "div",
+              { className: "dsh-acp-row-head" },
+              React.createElement(QuotaMark, { id }),
+              React.createElement("span", { className: "dsh-acp-row-name" }, acpAgentNames[id] || id),
+              tag ? React.createElement("span", { className: tag.cls }, tag.text) : null
+            )
+          ),
+          React.createElement(
+            "div",
+            { className: "dsh-acp-row-actions" },
+            renderQuotaSeg(id)
+          )
+        );
+      };
 
       const renderRow = (item) => {
         const tag = statusTagProps(item);
         const updating = state.updatingIds.has(item.id);
         const rowResult = state.resultsById[item.id];
+        const hasQuota = item.kind === "agent" && typeof item.agentId === "string" && quotaIdSet.has(item.agentId);
+        const quotaData = hasQuota ? quotaStore[item.agentId] : undefined;
+        const quotaTag = hasQuota && (item.installed !== false || (quotaData && (quotaData.status === "ok" || quotaData.status === "error")))
+          ? quotaCardStatusTag(item.agentId, quotaData)
+          : null;
         const canRefreshModels = item.kind === "agent" && typeof item.agentId === "string" && item.agentId !== "" && item.installed !== false;
         const refreshingModels = canRefreshModels && (state.refreshingModelIds.has(item.agentId) || state.refreshingModelIds.has("__all__"));
         const modelResult = canRefreshModels ? state.modelResultsByAgentId[item.agentId] : null;
@@ -2117,8 +2282,10 @@ window.__ModuleLoader__.load({
             React.createElement(
               "div",
               { className: "dsh-acp-row-head" },
+              hasQuota ? React.createElement(QuotaMark, { id: item.agentId }) : null,
               React.createElement("span", { className: "dsh-acp-row-name" }, item.name || item.id),
-              React.createElement("span", { className: tag.cls }, tag.text)
+              React.createElement("span", { className: tag.cls }, tag.text),
+              quotaTag ? React.createElement("span", { className: quotaTag.cls }, quotaTag.text) : null
             ),
             verParts.length > 0
               ? React.createElement("div", { className: "dsh-acp-row-sub" }, verParts.join(" · "))
@@ -2142,10 +2309,11 @@ window.__ModuleLoader__.load({
               ? React.createElement("pre", { className: "dsh-acp-output" }, rowResult.output)
               : null
           ),
-          (canRefreshModels || canClick)
+          (hasQuota || canRefreshModels || canClick)
             ? React.createElement(
                 "div",
                 { className: "dsh-acp-row-actions" },
+                hasQuota ? renderQuotaSeg(item.agentId) : null,
                 canRefreshModels
                   ? React.createElement(
                       "button",
@@ -2240,11 +2408,62 @@ window.__ModuleLoader__.load({
         pluginItems.length > 0
           ? React.createElement("div", { className: "dsh-acp-card-list" }, pluginItems.map(renderRow))
           : null,
-        agentItems.length > 0
-          ? React.createElement("div", { className: "dsh-acp-group-title" }, tr("agentsGroup"))
+        (agentItems.length > 0 || extraQuotaIds.length > 0)
+          ? React.createElement(
+              "div",
+              { className: "dsh-acp-group-head" },
+              React.createElement("div", { className: "dsh-acp-group-title" }, tr("agentsGroup")),
+              React.createElement(
+                "div",
+                { className: "dsh-acp-group-actions" },
+                hasCollapsible
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-acp-btn dsh-acp-btn-sm",
+                        onClick: () => { setShowUninstalled((v) => !v); }
+                      },
+                      showUninstalled
+                        ? tr("hideUninstalledAgents")
+                        : tr("showUninstalledAgents", { n: secondaryAgentItems.length })
+                    )
+                  : null,
+                hasCustomVisibility
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-acp-btn dsh-acp-btn-sm",
+                        onClick: () => { setAllQuotaVisibility("auto", quotaIds); }
+                      },
+                      tr("quotaResetAllAuto")
+                    )
+                  : null,
+                !allHidden
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-acp-btn dsh-acp-btn-sm",
+                        onClick: () => { setAllQuotaVisibility("hide", quotaIds); }
+                      },
+                      tr("quotaHideAll")
+                    )
+                  : null
+              )
+            )
           : null,
-        agentItems.length > 0
-          ? React.createElement("div", { className: "dsh-acp-card-list" }, agentItems.map(renderRow))
+        (agentItems.length > 0 || extraQuotaIds.length > 0)
+          ? React.createElement("div", { className: "dsh-acp-row-note" }, tr("quotaCardsIntro"))
+          : null,
+        (agentItems.length > 0 || extraQuotaIds.length > 0)
+          ? React.createElement(
+              "div",
+              { className: "dsh-acp-card-list" },
+              visibleAgentItems.map(renderRow),
+              extraQuotaIds.map(renderQuotaFallbackRow)
+            )
           : null
       );
     }
@@ -2410,6 +2629,13 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const QUOTA_VISIBILITY_STORAGE_KEY = "dsh-acp-client:quota-visibility:v1";
+    const quotaVisibility = {};
+    let quotaVisibilityLoaded = false;
+    const quotaVisibilityListeners = new Set();
+    const quotaStatusListeners = new Set();
+    let quotaVisibilityStorageBound = false;
+
     const quotaStore = {};
     const quotaStoreAt = {};
     const quotaStoreFetchedAt = {};
@@ -2430,6 +2656,147 @@ window.__ModuleLoader__.load({
     let quotaEnabledIds = [];
     let quotaPresetLoaded = false;
     let quotaPresetInflight = null;
+
+    function readQuotaVisibilityStorage() {
+      const next = {};
+      try {
+        const storage = typeof window !== "undefined" ? window.localStorage : undefined;
+        if (!storage || typeof storage.getItem !== "function") return next;
+        const raw = storage.getItem(QUOTA_VISIBILITY_STORAGE_KEY);
+        if (!raw) return next;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          for (const id of QUOTA_AGENT_IDS) {
+            const val = parsed[id];
+            if (val === "show" || val === "hide") next[id] = val;
+          }
+        }
+      } catch {}
+      return next;
+    }
+
+    function writeQuotaVisibilityStorage() {
+      try {
+        const storage = typeof window !== "undefined" ? window.localStorage : undefined;
+        if (!storage || typeof storage.setItem !== "function") return;
+        const out = {};
+        for (const id of Object.keys(quotaVisibility)) {
+          if (quotaVisibility[id] === "show" || quotaVisibility[id] === "hide") out[id] = quotaVisibility[id];
+        }
+        if (Object.keys(out).length === 0 && typeof storage.removeItem === "function") {
+          storage.removeItem(QUOTA_VISIBILITY_STORAGE_KEY);
+        } else {
+          storage.setItem(QUOTA_VISIBILITY_STORAGE_KEY, JSON.stringify(out));
+        }
+      } catch {}
+    }
+
+    function ensureQuotaVisibilityLoaded() {
+      if (quotaVisibilityLoaded) return;
+      quotaVisibilityLoaded = true;
+      const loaded = readQuotaVisibilityStorage();
+      for (const id of Object.keys(quotaVisibility)) delete quotaVisibility[id];
+      for (const id of Object.keys(loaded)) quotaVisibility[id] = loaded[id];
+    }
+
+    function notifyQuotaVisibility() {
+      quotaVisibilityListeners.forEach((fn) => { try { fn(); } catch {} });
+    }
+
+    function onQuotaVisibilityStorage(event) {
+      if (event && event.key !== null && event.key !== QUOTA_VISIBILITY_STORAGE_KEY) return;
+      quotaVisibilityLoaded = false;
+      ensureQuotaVisibilityLoaded();
+      notifyQuotaVisibility();
+    }
+
+    function ensureQuotaVisibilityStorageWatch() {
+      if (quotaVisibilityStorageBound) return;
+      if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+      try {
+        window.addEventListener("storage", onQuotaVisibilityStorage);
+        quotaVisibilityStorageBound = true;
+      } catch {}
+    }
+
+    function getQuotaVisibility(id) {
+      ensureQuotaVisibilityLoaded();
+      const val = quotaVisibility[id];
+      return val === "show" || val === "hide" ? val : "auto";
+    }
+
+    function setQuotaVisibility(id, mode) {
+      if (QUOTA_AGENT_IDS.indexOf(id) === -1) return;
+      ensureQuotaVisibilityLoaded();
+      const normalized = mode === "show" || mode === "hide" ? mode : "auto";
+      const prev = quotaVisibility[id] || "auto";
+      if (prev === normalized) return;
+      if (normalized === "auto") delete quotaVisibility[id];
+      else quotaVisibility[id] = normalized;
+      writeQuotaVisibilityStorage();
+      notifyQuotaVisibility();
+      if (normalized !== "hide" && !quotaStoreAt[id]) {
+        void loadQuotaOne(id, false);
+      }
+    }
+
+    function setAllQuotaVisibility(mode, ids = QUOTA_AGENT_IDS) {
+      ensureQuotaVisibilityLoaded();
+      const targetIds = Array.isArray(ids) ? ids.filter((id) => QUOTA_AGENT_IDS.indexOf(id) !== -1) : QUOTA_AGENT_IDS;
+      let changed = false;
+      if (mode === "hide") {
+        for (const id of targetIds) {
+          if (quotaVisibility[id] !== "hide") {
+            quotaVisibility[id] = "hide";
+            changed = true;
+          }
+        }
+      } else {
+        for (const id of targetIds) {
+          if (quotaVisibility[id] !== undefined) {
+            delete quotaVisibility[id];
+            changed = true;
+          }
+        }
+      }
+      if (!changed) return;
+      writeQuotaVisibilityStorage();
+      notifyQuotaVisibility();
+      if (mode !== "hide") {
+        const missing = targetIds.filter((id) => !quotaStoreAt[id]);
+        if (missing.length > 0) void loadQuotaManyLimited(missing);
+      }
+    }
+
+    function useQuotaVisibility() {
+      ensureQuotaVisibilityLoaded();
+      const [, bump] = React.useState(0);
+      React.useEffect(() => {
+        ensureQuotaVisibilityStorageWatch();
+        const fn = () => bump((n) => n + 1);
+        quotaVisibilityListeners.add(fn);
+        return () => { quotaVisibilityListeners.delete(fn); };
+      }, []);
+      return quotaVisibility;
+    }
+
+    function useQuotaStatusRevision() {
+      const [, bump] = React.useState(0);
+      React.useEffect(() => {
+        const fn = () => bump((n) => n + 1);
+        quotaStatusListeners.add(fn);
+        return () => { quotaStatusListeners.delete(fn); };
+      }, []);
+    }
+
+    function shouldShowQuotaChip(id, mode, data, currentPreset) {
+      if (mode === "hide") return false;
+      if (mode === "show") return true;
+      const activePreset = typeof currentPreset === "string" ? currentPreset.trim() : "";
+      if (activePreset !== "" && activePreset === id) return true;
+      const status = data && typeof data.status === "string" ? data.status : "";
+      return status === "ok" || status === "error";
+    }
 
     function setQuotaEnabledIds(ids) {
       const next = QUOTA_AGENT_IDS.filter((id) => ids.indexOf(id) !== -1);
@@ -2532,28 +2899,32 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function emitQuotaStore(id) {
+    function emitQuotaStore(id, statusChanged) {
       const listeners = id !== undefined ? quotaProviderListeners[id] : undefined;
       if (listeners !== undefined) listeners.forEach((fn) => { try { fn(); } catch {} });
+      if (statusChanged) quotaStatusListeners.forEach((fn) => { try { fn(); } catch {} });
     }
 
     function applyQuotaProvider(id, value, meta, gen) {
-      if (quotaEpoch[id] !== gen) return;
+      if (quotaEpoch[id] !== gen) return false;
       const now = Date.now();
       const fetchedAt = meta && typeof meta.fetchedAt === "number" && isFinite(meta.fetchedAt) ? meta.fetchedAt : now;
       const next = value && typeof value === "object" ? value : { status: "error", message: "missing provider" };
       const refreshError = meta && typeof meta.refreshError === "string" && meta.refreshError !== "" ? meta.refreshError : undefined;
-      const hadOk = quotaStore[id] && quotaStore[id].status === "ok";
+      const prevStatus = quotaStore[id] && typeof quotaStore[id].status === "string" ? quotaStore[id].status : "";
+      const hadOk = prevStatus === "ok";
       if (next.status === "error" && hadOk) {
         quotaStoreAt[id] = now;
         quotaRefreshError[id] = refreshError ?? (typeof next.message === "string" && next.message !== "" ? next.message : "refresh failed");
-        return;
+        return false;
       }
       quotaStore[id] = next;
       quotaStoreAt[id] = now;
       quotaStoreFetchedAt[id] = fetchedAt;
       if (next.status === "ok" && refreshError !== undefined) quotaRefreshError[id] = refreshError;
       else delete quotaRefreshError[id];
+      const nextStatus = typeof next.status === "string" ? next.status : "";
+      return prevStatus !== nextStatus;
     }
 
     function startQuotaOne(id, fresh) {
@@ -2582,12 +2953,12 @@ window.__ModuleLoader__.load({
       }).then((value) => {
         const providers = value.providers && typeof value.providers === "object" ? value.providers : {};
         const meta = value.meta && typeof value.meta === "object" ? value.meta : {};
-        applyQuotaProvider(id, providers[id], meta[id], gen);
-        emitQuotaStore(id);
+        const statusChanged = applyQuotaProvider(id, providers[id], meta[id], gen);
+        emitQuotaStore(id, statusChanged);
       }).catch((error) => {
         const message = String(error && error.message ? error.message : error).slice(0, 120);
-        applyQuotaProvider(id, { status: "error", message }, undefined, gen);
-        emitQuotaStore(id);
+        const statusChanged = applyQuotaProvider(id, { status: "error", message }, undefined, gen);
+        emitQuotaStore(id, statusChanged);
       }).finally(() => {
         if (quotaInflight[id] === pending) {
           delete quotaInflight[id];
@@ -2628,6 +2999,7 @@ window.__ModuleLoader__.load({
     }
 
     function quotaAutoRefreshSkip(id) {
+      if (getQuotaVisibility(id) === "hide") return true;
       const value = quotaStore[id];
       return value !== undefined && (value.status === "signed-out" || value.status === "no-key");
     }
@@ -3369,6 +3741,8 @@ window.__ModuleLoader__.load({
     function AcpQuotaHeaderChips(props) {
       useLang();
       const ids = useQuotaEnabledIds();
+      useQuotaVisibility();
+      useQuotaStatusRevision();
       const key = ids.join(",");
       const sessionId = props && props.sessionId;
       const useSession = props && props.useSession;
@@ -3421,7 +3795,7 @@ window.__ModuleLoader__.load({
           if (typeof navigator !== "undefined" && navigator.onLine === false) online = false;
         } catch {}
         const loadMissing = () => {
-          const missing = ids.filter((id) => !quotaStoreAt[id]);
+          const missing = ids.filter((id) => getQuotaVisibility(id) !== "hide" && !quotaStoreAt[id]);
           if (missing.length === 0) return;
           const active = lastActiveIdsRef.current;
           const prioritized = [];
@@ -3482,10 +3856,12 @@ window.__ModuleLoader__.load({
       }, [sessionId, sessionsInfo, sessionRunning, currentPreset, key]);
 
       if (ids.length === 0) return null;
+      const visibleIds = ids.filter((id) => shouldShowQuotaChip(id, getQuotaVisibility(id), quotaStore[id], normalizedCurrentPreset));
+      if (visibleIds.length === 0) return null;
       return React.createElement(
         "span",
         { className: "dsh-acp-quota-row" },
-        ids.map((id) => React.createElement(QuotaChip, { key: id, id }))
+        visibleIds.map((id) => React.createElement(QuotaChip, { key: id, id }))
       );
     }
 
@@ -3589,7 +3965,17 @@ window.__ModuleLoader__.load({
           updateListeners.clear();
           langListeners.clear();
           quotaPresetListeners.clear();
+          quotaVisibilityListeners.clear();
+          quotaStatusListeners.clear();
           quotaClockListeners.clear();
+          if (quotaVisibilityStorageBound) {
+            try {
+              if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+                window.removeEventListener("storage", onQuotaVisibilityStorage);
+              }
+            } catch {}
+            quotaVisibilityStorageBound = false;
+          }
           if (quotaClockTimer !== 0) {
             window.clearInterval(quotaClockTimer);
             quotaClockTimer = 0;
@@ -3641,6 +4027,13 @@ window.__ModuleLoader__.load({
       formatQuotaRemain,
       computeQuotaTipPosition,
       QuotaChip,
+      AcpQuotaHeaderChips,
+      AcpUpdatesPanel,
+      partitionUpdateAgentItems,
+      shouldShowQuotaChip,
+      getQuotaVisibility,
+      setQuotaVisibility,
+      setAllQuotaVisibility,
       loadQuotaOne,
       quotaAutoRefreshSkip,
       resolveActiveQuotaIds,

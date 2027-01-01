@@ -53,6 +53,7 @@ import {
   createQuotaRoute,
   createSnapshotStore as createQuotaSnapshotStore,
   destroyProxyAgents,
+  disposeQuotaProviders,
   migrateGlmApiKey
 } from "./quota/index.js";
 import {
@@ -131,6 +132,7 @@ function acquireRuntime(ctx, config) {
     if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
     try { runtime.updater?.dispose(); } catch {}
     try { destroyProxyAgents(); } catch {}
+    try { disposeQuotaProviders(); } catch {}
     try { runtime.commandStore?.dispose(); } catch {}
     try { runtime.turnRegistry?.clear(); } catch {}
     try { runtime.director?.dispose(); } catch {}
@@ -146,7 +148,10 @@ function acquireRuntime(ctx, config) {
   });
   const updater = new AcpUpdater({ config, director });
   const boundAgents = new WeakSet();
-  const onExit = () => { try { director.dispose({ immediate: true }); } catch {} };
+  const onExit = () => {
+    try { disposeQuotaProviders({ immediate: true }); } catch {}
+    try { director.dispose({ immediate: true }); } catch {}
+  };
   try { process.once("exit", onExit); } catch {}
   runtime = {
     builtinKey: BUILTIN_RUNTIME_KEY,
@@ -177,6 +182,7 @@ function releaseRuntime(host, runtime, graceMs = RELOAD_GRACE_MS) {
     if (runtime.onExit) { try { process.removeListener("exit", runtime.onExit); } catch {} runtime.onExit = null; }
     try { runtime.updater?.dispose(); } catch {}
     try { destroyProxyAgents(); } catch {}
+    try { disposeQuotaProviders(); } catch {}
     try { runtime.commandStore?.dispose(); } catch {}
     try { runtime.turnRegistry.clear(); } catch {}
     try { runtime.director.dispose(); } catch {}

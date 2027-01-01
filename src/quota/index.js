@@ -6,7 +6,7 @@ import { loadGlm, migrateGlmApiKey } from "./providers/glm.js";
 import { loadGrok } from "./providers/grok.js";
 import { loadCodex } from "./providers/codex.js";
 import { loadCodebuddy } from "./providers/codebuddy.js";
-import { loadAgy } from "./providers/agy.js";
+import { disposeAgyResident, loadAgy } from "./providers/agy.js";
 import { loadClaude } from "./providers/claude.js";
 import { loadKimi } from "./providers/kimi.js";
 import { loadMiniMax } from "./providers/minimax.js";
@@ -229,6 +229,10 @@ export function createQuotaRoute(ctx, store = createSnapshotStore(), credentials
       safeJson(res, 500, { ok: false, error: safeMessage(error) });
     }
   };
+}
+
+export function disposeQuotaProviders(options) {
+  disposeAgyResident(options);
 }
 
 export { destroyProxyAgents, migrateGlmApiKey };

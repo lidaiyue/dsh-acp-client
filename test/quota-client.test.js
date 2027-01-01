@@ -466,3 +466,265 @@ test("quota tooltip portal CSS uses fixed positioning with high z-index", () => 
   assert.match(source, /\.dsh-acp-quota-tip\[data-portal=true\][\s\S]*?position:\s*fixed/);
   assert.match(source, /\.dsh-acp-quota-tip\[data-portal=true\][\s\S]*?z-index:\s*1200/);
 });
+
+function makeMockStorage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, String(v)); },
+    removeItem: (k) => { data.delete(k); },
+    dump: () => Object.fromEntries(data.entries())
+  };
+}
+
+function makeSimpleMockReact() {
+  return {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    memo: (fn) => fn,
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (init) => ({ current: init })
+  };
+}
+
+test("shouldShowQuotaChip handles auto/show/hide across statuses and active preset", () => {
+  const mod = loadClient();
+  const { shouldShowQuotaChip } = mod._quotaInternals;
+
+  assert.equal(shouldShowQuotaChip("codex", "hide", { status: "ok" }, "codex"), false);
+  assert.equal(shouldShowQuotaChip("codex", "show", { status: "signed-out" }, "standard"), true);
+  assert.equal(shouldShowQuotaChip("codex", "show", undefined, "standard"), true);
+
+  // Auto mode hides loading / signed-out / no-key when not active in current session.
+  assert.equal(shouldShowQuotaChip("codex", "auto", undefined, "standard"), false);
+  assert.equal(shouldShowQuotaChip("codex", "auto", { status: "signed-out" }, "standard"), false);
+  assert.equal(shouldShowQuotaChip("glm", "auto", { status: "no-key" }, "standard"), false);
+  assert.equal(shouldShowQuotaChip("codex", "auto", { status: "ok" }, "standard"), true);
+  assert.equal(shouldShowQuotaChip("codex", "auto", { status: "error" }, "standard"), true);
+
+  // Active session reveals even signed-out / loading cards so user can see sign-in guidance.
+  assert.equal(shouldShowQuotaChip("codex", "auto", { status: "signed-out" }, "codex"), true);
+  assert.equal(shouldShowQuotaChip("codex", "auto", undefined, "codex"), true);
+});
+
+test("quota visibility persists to localStorage, restores on reload, and skips hidden auto-refresh", () => {
+  const localStorage = makeMockStorage();
+  const mod1 = loadClient({ window: { localStorage } });
+  const i1 = mod1._quotaInternals;
+
+  assert.equal(i1.getQuotaVisibility("codex"), "auto");
+  i1.setQuotaVisibility("codex", "hide");
+  i1.setQuotaVisibility("glm", "show");
+  assert.equal(i1.getQuotaVisibility("codex"), "hide");
+  assert.equal(i1.getQuotaVisibility("glm"), "show");
+  assert.equal(i1.quotaAutoRefreshSkip("codex"), true);
+  assert.deepEqual(JSON.parse(localStorage.getItem("dsh-acp-client:quota-visibility:v1")), {
+    codex: "hide",
+    glm: "show"
+  });
+
+  // Reloading reads persisted overrides back.
+  const mod2 = loadClient({ window: { localStorage } });
+  const i2 = mod2._quotaInternals;
+  assert.equal(i2.getQuotaVisibility("codex"), "hide");
+  assert.equal(i2.getQuotaVisibility("glm"), "show");
+  assert.equal(i2.getQuotaVisibility("agy"), "auto");
+
+  i2.setAllQuotaVisibility("auto", ["codex", "glm"]);
+  assert.equal(i2.getQuotaVisibility("codex"), "auto");
+  assert.equal(i2.getQuotaVisibility("glm"), "auto");
+  assert.equal(localStorage.getItem("dsh-acp-client:quota-visibility:v1"), null);
+
+  i2.setAllQuotaVisibility("hide", ["codex", "agy"]);
+  assert.equal(i2.getQuotaVisibility("codex"), "hide");
+  assert.equal(i2.getQuotaVisibility("agy"), "hide");
+});
+
+test("AcpQuotaHeaderChips hides signed-out providers unless active or pinned, and returns null when empty", () => {
+  const localStorage = makeMockStorage();
+  const mockReact = makeSimpleMockReact();
+  const mod = loadClient({
+    window: { localStorage },
+    require: (id) => (id === "react" ? mockReact : null)
+  });
+  const { AcpQuotaHeaderChips, setQuotaEnabledIds, quotaStore, setQuotaVisibility } = mod._quotaInternals;
+  setQuotaEnabledIds(["codex", "claude", "glm"]);
+  quotaStore.codex = { status: "signed-out" };
+  quotaStore.claude = { status: "signed-out" };
+  quotaStore.glm = { status: "no-key" };
+
+  const renderFor = (preset) => AcpQuotaHeaderChips({
+    sessionId: "s1",
+    useProjection: () => preset
+  });
+
+  // All unconfigured on standard preset -> returns null (no empty container gap).
+  assert.equal(renderFor("standard"), null);
+
+  // Active signed-out preset temporarily shows its own chip.
+  let tree = renderFor("codex");
+  assert.deepEqual(Array.from(tree.children, (c) => c.props.id), ["codex"]);
+
+  // Signed-in provider always shows in auto mode; pinned show overrides signed-out; hide overrides ok.
+  quotaStore.claude = { status: "ok", windows: [{ kind: "5h", remainingPercent: 80 }] };
+  setQuotaVisibility("glm", "show");
+  tree = renderFor("standard");
+  assert.deepEqual(Array.from(tree.children, (c) => c.props.id), ["claude", "glm"]);
+
+  setQuotaVisibility("claude", "hide");
+  tree = renderFor("claude");
+  assert.deepEqual(Array.from(tree.children, (c) => c.props.id), ["glm"]);
+});
+
+test("AcpUpdatesPanel renders quota visibility controls and clicking Hide updates stored preference", () => {
+  const localStorage = makeMockStorage();
+  const mockReact = makeSimpleMockReact();
+  const mod = loadClient({
+    window: { localStorage },
+    require: (id) => (id === "react" ? mockReact : null)
+  });
+  const { AcpUpdatesPanel, setQuotaEnabledIds, getQuotaVisibility, quotaStore } = mod._quotaInternals;
+  setQuotaEnabledIds(["codex", "agy"]);
+  quotaStore.codex = { status: "ok", windows: [{ kind: "5h", remainingPercent: 60 }] };
+  quotaStore.agy = { status: "signed-out" };
+
+  const tree = AcpUpdatesPanel({});
+  const collect = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (pred(node)) out.push(node);
+    for (const c of node.children || []) collect(c, pred, out);
+    return out;
+  };
+  const groups = collect(tree, (n) => n.props && n.props.role === "group");
+  assert.equal(groups.length, 2);
+
+  const codexButtons = collect(groups[0], (n) => n.type === "button");
+  assert.deepEqual(codexButtons.map((b) => b.children.join("")), ["自动", "显示", "隐藏"]);
+  assert.equal(codexButtons[0].props["data-active"], "true");
+
+  codexButtons[2].props.onClick();
+  assert.equal(getQuotaVisibility("codex"), "hide");
+  assert.deepEqual(JSON.parse(localStorage.getItem("dsh-acp-client:quota-visibility:v1")), { codex: "hide" });
+});
+
+test("partitionUpdateAgentItems keeps installed, companion-active, logged-in, and pinned items primary", () => {
+  const mod = loadClient();
+  const { partitionUpdateAgentItems } = mod._quotaInternals;
+  const items = [
+    { id: "codebuddy", kind: "agent", agentId: "codebuddy", installed: true, status: "up-to-date" },
+    { id: "claude-acp", kind: "agent", agentId: "claude", installed: false, status: "not-installed" },
+    { id: "claude", kind: "companion", agentId: "claude", installed: true, status: "up-to-date" },
+    { id: "agy", kind: "agent", agentId: "agy", installed: false, status: "not-installed" },
+    { id: "glm", kind: "agent", agentId: "glm", installed: false, status: "not-installed" },
+    { id: "kimi", kind: "agent", agentId: "kimi", installed: false, status: "not-installed" },
+  ];
+  const quotaStoreMap = {
+    agy: { status: "ok", windows: [{ kind: "5h", remainingPercent: 80 }] },
+    kimi: { status: "signed-out" },
+  };
+  const vis = { glm: "show" };
+  const { primary, secondary } = partitionUpdateAgentItems(items, quotaStoreMap, (id) => vis[id] || "auto");
+  assert.deepEqual(Array.from(primary, (i) => i.id), ["codebuddy", "claude-acp", "claude", "agy", "glm"]);
+  assert.deepEqual(Array.from(secondary, (i) => i.id), ["kimi"]);
+});
+
+test("AcpUpdatesPanel merges quota controls into agent list and collapses uninstalled agents", async () => {
+  const localStorage = makeMockStorage();
+  const states = [];
+  let stateIdx = 0;
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    memo: (fn) => fn,
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+      return [
+        states[idx],
+        (next) => { states[idx] = typeof next === "function" ? next(states[idx]) : next; }
+      ];
+    },
+    useEffect: () => {},
+    useRef: (init) => ({ current: init })
+  };
+  const mod = loadClient({
+    window: { localStorage },
+    require: (id) => (id === "react" ? mockReact : null),
+    fetch: async (url) => {
+      if (String(url).includes("/updates")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            checkedAt: 2000,
+            availableCount: 0,
+            items: [
+              { id: "dsh-acp-client", kind: "plugin", agentId: null, name: "dsh-acp-client", installed: true, status: "up-to-date" },
+              { id: "codebuddy", kind: "agent", agentId: "codebuddy", name: "CodeBuddy", installed: true, status: "up-to-date" },
+              { id: "claude-acp", kind: "agent", agentId: "claude", name: "Claude ACP", installed: false, status: "not-installed" },
+              { id: "claude", kind: "companion", agentId: "claude", name: "Claude Code CLI", installed: true, status: "up-to-date" },
+              { id: "kimi", kind: "agent", agentId: "kimi", name: "Kimi Code CLI", installed: false, status: "not-installed" },
+              { id: "doubao", kind: "agent", agentId: "doubao", name: "Doubao", installed: true, status: "up-to-date" },
+            ]
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, providers: {}, meta: {} }) };
+    }
+  });
+  const { AcpUpdatesPanel, setQuotaEnabledIds, getQuotaVisibility, quotaStore } = mod._quotaInternals;
+  setQuotaEnabledIds(["codebuddy", "claude", "kimi"]);
+  quotaStore.codebuddy = { status: "ok", credits: { total: 100 } };
+  quotaStore.claude = { status: "signed-out" };
+  quotaStore.kimi = { status: "signed-out" };
+
+  const render = () => {
+    stateIdx = 0;
+    return AcpUpdatesPanel({});
+  };
+  const collect = (node, pred, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (pred(node)) out.push(node);
+    for (const c of node.children || []) collect(c, pred, out);
+    return out;
+  };
+  const textOf = (node) => {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    return (node.children || []).map(textOf).join("");
+  };
+
+  // Trigger /updates load via Check Updates button.
+  const firstTree = render();
+  const checkBtn = collect(firstTree, (n) => n.type === "button" && textOf(n) === "检查更新")[0];
+  assert.ok(checkBtn);
+  checkBtn.props.onClick();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const collapsedTree = render();
+  // Only one card list for agents (merged, no separate duplicate quota cards list).
+  const cardLists = collect(collapsedTree, (n) => n.props && n.props.className === "dsh-acp-card-list");
+  assert.equal(cardLists.length, 2, "plugin list + single unified agent/quota list");
+
+  // Segmented controls appear inline only for quota-backed agent rows (codebuddy, claude-acp), not companion claude or doubao.
+  const segGroups = collect(collapsedTree, (n) => n.props && n.props.role === "group");
+  assert.equal(segGroups.length, 2);
+  assert.deepEqual(segGroups.map((g) => g.props["aria-label"]), ["CodeBuddy", "Claude"]);
+
+  // Uninstalled kimi is collapsed behind "展开未安装 (1)".
+  assert.equal(textOf(cardLists[1]).includes("Kimi Code CLI"), false);
+  const expandBtn = collect(collapsedTree, (n) => n.type === "button" && textOf(n) === "展开未安装 (1)")[0];
+  assert.ok(expandBtn);
+
+  // Clicking inline Hide on CodeBuddy persists hide preference.
+  const cbButtons = collect(segGroups[0], (n) => n.type === "button");
+  cbButtons[2].props.onClick();
+  assert.equal(getQuotaVisibility("codebuddy"), "hide");
+
+  // Expanding reveals uninstalled Kimi Code CLI and its inline quota toggle.
+  expandBtn.props.onClick();
+  const expandedTree = render();
+  const expandedLists = collect(expandedTree, (n) => n.props && n.props.className === "dsh-acp-card-list");
+  assert.equal(textOf(expandedLists[1]).includes("Kimi Code CLI"), true);
+  assert.equal(collect(expandedTree, (n) => n.props && n.props.role === "group").length, 3);
+});

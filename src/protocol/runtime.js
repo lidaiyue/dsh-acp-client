@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 
 import { deferred, isObject, redact, sleep, textOf, trimmed } from "../util.js";
 import { FrameDecoder, MAX_FRAME_BYTES, StderrRing } from "./framing.js";
+import { resolveSpawnCommand } from "./launch-command.js";
 import { createUpdateNormalizer, negotiateInitialize } from "./dialect.js";
 import { PendingSessionUpdates, applyTerminalUpdate } from "./terminal-staging.js";
 import {
@@ -1382,12 +1383,14 @@ export class AcpSessionRuntime {
     const env = agentEnv(process.env, this.env);
     let child;
     try {
-      child = spawn(this.command, this.args, {
+      const resolved = resolveSpawnCommand(this.command, this.args, env);
+      child = spawn(resolved.command, resolved.args, {
         cwd: workspace,
         env,
         stdio: ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
-        windowsHide: true
+        windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
       });
     } catch (err) {
       throw new Error(explainAgentError(err, this.command, this.loginName));
