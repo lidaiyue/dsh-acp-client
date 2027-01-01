@@ -155,8 +155,6 @@ window.__ModuleLoader__.load({
         refreshModelsFailed: "刷新模型失败",
         quotaLoading: "读取额度…",
         quotaUnavailable: "额度不可用",
-        quotaRefreshing: "刷新中…",
-        quotaRefreshed: "已刷新",
         quotaRefreshFailed: "刷新失败",
         quotaResetSoon: "即将重置",
         quotaResetDH: "{d}天 {h}小时后重置",
@@ -184,7 +182,6 @@ window.__ModuleLoader__.load({
         quotaMinutes: "{n} 分钟",
         quotaLeft: "{label}剩 {pct}",
         quotaRefreshTitle: "点击刷新{name}额度",
-        quotaRefreshingTitle: "正在刷新{name}额度",
         quotaCreditsLeft: "剩余积分",
         quotaCreditsSoon: "{n} 分 3 天内到期",
         quotaNearestExpiry: "最近到期",
@@ -247,8 +244,6 @@ window.__ModuleLoader__.load({
         refreshModelsFailed: "Failed to refresh models",
         quotaLoading: "Loading quota…",
         quotaUnavailable: "Quota unavailable",
-        quotaRefreshing: "Refreshing…",
-        quotaRefreshed: "Refreshed",
         quotaRefreshFailed: "Refresh failed",
         quotaResetSoon: "Resets soon",
         quotaResetDH: "Resets in {d}d {h}h",
@@ -276,7 +271,6 @@ window.__ModuleLoader__.load({
         quotaMinutes: "{n}m",
         quotaLeft: "{label} {pct} left",
         quotaRefreshTitle: "Click to refresh {name} quota",
-        quotaRefreshingTitle: "Refreshing {name} quota",
         quotaCreditsLeft: "Credits left",
         quotaCreditsSoon: "{n} credits expire within 3 days",
         quotaNearestExpiry: "Expires",
@@ -561,7 +555,7 @@ window.__ModuleLoader__.load({
       "  right: auto;",
       "  z-index: 1200;",
       "}",
-      ".dsh-acp-quota-chip:hover .dsh-acp-quota-tip, .dsh-acp-quota-chip:focus .dsh-acp-quota-tip, .dsh-acp-quota-chip[data-busy=true] .dsh-acp-quota-tip { display: block; }",
+      ".dsh-acp-quota-chip:hover .dsh-acp-quota-tip, .dsh-acp-quota-chip:focus .dsh-acp-quota-tip { display: block; }",
       ".dsh-acp-quota-tip-row { display: flex; justify-content: flex-end; gap: 6px; }",
       ".dsh-acp-quota-tip-label { color: var(--dsw-alias-label-secondary); }",
       ".dsh-acp-quota-muted { color: var(--dsw-alias-label-secondary); font-weight: 500; }",
@@ -3125,6 +3119,15 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function formatQuotaRefreshFailure(raw) {
+      const base = tr("quotaRefreshFailed");
+      if (typeof raw !== "string") return base;
+      const reason = raw.replace(/\s+/g, " ").trim();
+      if (reason === "" || /^refresh failed$/i.test(reason) || reason === base) return base;
+      const compact = reason.length > 48 ? reason.slice(0, 47) + "…" : reason;
+      return base + " · " + compact;
+    }
+
     function formatQuotaCredits(value, exact) {
       const n = Number(value);
       if (!isFinite(n)) return "";
@@ -3415,20 +3418,18 @@ window.__ModuleLoader__.load({
       const langNow = useLang();
       const data = useQuotaProvider(id) || { status: "quota-loading" };
       const [busy, setBusy] = React.useState(false);
-      const [note, setNote] = React.useState("");
       const [hovered, setHovered] = React.useState(false);
       const [focused, setFocused] = React.useState(false);
       const [tipPos, setTipPos] = React.useState(null);
       const chipRef = React.useRef(null);
       const tipRef = React.useRef(null);
-      const noteTimer = React.useRef(0);
       const mountedRef = React.useRef(true);
       const [, setTick] = React.useState(0);
       const dataRef = React.useRef(data);
       dataRef.current = data;
       const tickLabel = React.useRef("");
       const canPortal = Boolean(ReactDOM && typeof ReactDOM.createPortal === "function" && typeof document !== "undefined" && document.body);
-      const tipOpen = hovered || focused || busy;
+      const tipOpen = hovered || focused;
 
       const syncTipPos = () => {
         if (!canPortal || !chipRef.current || typeof chipRef.current.getBoundingClientRect !== "function") return;
@@ -3459,8 +3460,6 @@ window.__ModuleLoader__.load({
         return () => {
           mountedRef.current = false;
           unsub();
-          window.clearTimeout(noteTimer.current);
-          noteTimer.current = 0;
           const remaining = (quotaChipMounts[id] || 1) - 1;
           if (remaining > 0) {
             quotaChipMounts[id] = remaining;
@@ -3517,8 +3516,7 @@ window.__ModuleLoader__.load({
         mainText = tr("quotaUnavailable");
         expireText = typeof data.message === "string" ? data.message : "";
       }
-      const tipNote = busy ? tr("quotaRefreshing") : note && status === "ok" ? note : "";
-      const title = busy ? tr("quotaRefreshingTitle", { name }) : tr("quotaRefreshTitle", { name });
+      const title = tr("quotaRefreshTitle", { name });
       const refreshFailure = status === "ok" ? quotaRefreshError[id] : undefined;
       const fetchedAt = quotaStoreFetchedAt[id];
       const updatedAt = status === "ok" && typeof fetchedAt === "number" && fetchedAt > 0 ? formatQuotaClock(fetchedAt) : "";
@@ -3526,7 +3524,7 @@ window.__ModuleLoader__.load({
       const ariaLabel = ariaDetail === "" ? title : title + " — " + ariaDetail;
       const okDisplay = status === "ok" && (credits !== undefined || usage !== undefined || windows.length > 0);
 
-      const tooltipMain = status === "ok" && !tipNote
+      const tooltipMain = status === "ok"
         ? usage !== undefined
           ? [
               React.createElement(
@@ -3589,7 +3587,7 @@ window.__ModuleLoader__.load({
                   typeof item.resetsAtMs === "number" && isFinite(item.resetsAtMs) ? formatQuotaRemain(item.resetsAtMs - Date.now()) : "",
                 ),
               ))
-        : tipNote || expireText;
+        : expireText;
 
       const tipBody = [
         tooltipMain,
@@ -3600,18 +3598,18 @@ window.__ModuleLoader__.load({
               React.createElement("span", { className: "dsh-acp-quota-tip-label" }, tr("quotaUpdatedAt", { time: updatedAt })),
             )
           : null,
-        status === "ok" && !tipNote && refreshFailure !== undefined
+        status === "ok" && refreshFailure !== undefined
           ? React.createElement(
               "span",
               { className: "dsh-acp-quota-tip-row", key: "refresh-error" },
-              React.createElement("span", { className: "dsh-acp-quota-tip-label", "data-tier": "warn" }, tr("quotaRefreshFailed")),
+              React.createElement("span", { className: "dsh-acp-quota-tip-label", "data-tier": "warn" }, formatQuotaRefreshFailure(refreshFailure)),
             )
           : null,
       ];
       const hasTipContent = Boolean(
         (Array.isArray(tooltipMain) ? tooltipMain.length > 0 : tooltipMain)
         || updatedAt !== ""
-        || (status === "ok" && !tipNote && refreshFailure !== undefined)
+        || (status === "ok" && refreshFailure !== undefined)
       );
 
       useIsoLayoutEffect(() => {
@@ -3635,7 +3633,7 @@ window.__ModuleLoader__.load({
             window.removeEventListener("blur", onWindowBlur);
           }
         };
-      }, [canPortal, tipOpen, hasTipContent, status, data, langNow, updatedAt, tipNote, refreshFailure]);
+      }, [canPortal, tipOpen, hasTipContent, status, data, langNow, updatedAt, refreshFailure]);
 
       const tipElement = canPortal
         ? (tipOpen && hasTipContent
@@ -3676,7 +3674,6 @@ window.__ModuleLoader__.load({
           "data-busy": busy ? "true" : "false",
           "aria-busy": busy ? "true" : undefined,
           "aria-disabled": busy ? "true" : undefined,
-          title,
           "aria-label": ariaLabel,
           onMouseEnter: () => {
             setHovered(true);
@@ -3697,25 +3694,16 @@ window.__ModuleLoader__.load({
               if (chipRef.current && typeof chipRef.current.blur === "function") chipRef.current.blur();
             }
           },
-          onMouseDown: (event) => { event.stopPropagation(); },
+          onMouseDown: (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+          },
           onClick: (event) => {
             event.preventDefault();
             event.stopPropagation();
             if (busy) return;
             setBusy(true);
-            setNote("");
-            loadQuotaOne(id, true).then(() => {
-              if (!mountedRef.current) return;
-              const next = quotaStore[id];
-              if (next && next.status === "ok") {
-                setNote(quotaRefreshError[id] !== undefined ? tr("quotaRefreshFailed") : tr("quotaRefreshed"));
-                window.clearTimeout(noteTimer.current);
-                noteTimer.current = window.setTimeout(() => {
-                  noteTimer.current = 0;
-                  if (mountedRef.current) setNote("");
-                }, 2000);
-              }
-            }).finally(() => {
+            loadQuotaOne(id, true).finally(() => {
               if (mountedRef.current) setBusy(false);
             });
           },
@@ -4025,6 +4013,7 @@ window.__ModuleLoader__.load({
       displayQuotaWindows,
       primaryQuotaWindow,
       formatQuotaRemain,
+      formatQuotaRefreshFailure,
       computeQuotaTipPosition,
       QuotaChip,
       AcpQuotaHeaderChips,

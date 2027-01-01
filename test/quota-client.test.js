@@ -467,6 +467,222 @@ test("quota tooltip portal CSS uses fixed positioning with high z-index", () => 
   assert.match(source, /\.dsh-acp-quota-tip\[data-portal=true\][\s\S]*?z-index:\s*1200/);
 });
 
+test("QuotaChip click refreshes with pulse only, keeps details visible, and appends error row on failure", async () => {
+  const body = { tag: "BODY" };
+  const portals = [];
+  const states = [];
+  const refs = [];
+  const layoutEntries = [];
+  let pendingLayout = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let layoutIdx = 0;
+  let dirty = false;
+  const requests = [];
+  let pendingFetch = null;
+  const depsChanged = (prev, next) => {
+    if (!prev || !next || prev.length !== next.length) return true;
+    for (let i = 0; i < prev.length; i++) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  };
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    memo: (fn) => fn,
+    useState: (init) => {
+      const idx = stateIdx++;
+      if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+      return [
+        states[idx],
+        (next) => {
+          const val = typeof next === "function" ? next(states[idx]) : next;
+          if (!Object.is(states[idx], val)) {
+            states[idx] = val;
+            dirty = true;
+          }
+        }
+      ];
+    },
+    useRef: (init) => {
+      const idx = refIdx++;
+      if (!(idx in refs)) refs[idx] = { current: init };
+      return refs[idx];
+    },
+    useEffect: () => {},
+    useLayoutEffect: (fn, deps) => {
+      const idx = layoutIdx++;
+      const prev = layoutEntries[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        pendingLayout.push({ idx, fn, deps });
+      }
+    }
+  };
+  const mockReactDOM = {
+    createPortal: (node, container) => {
+      const entry = { __portal: true, node, container };
+      portals.push(entry);
+      return entry;
+    }
+  };
+  const mod = loadClient({
+    document: { body },
+    window: { innerWidth: 1280, innerHeight: 800 },
+    require: (id) => {
+      if (id === "react") return mockReact;
+      if (id === "react-dom") return mockReactDOM;
+      return null;
+    },
+    fetch: (url, init) => {
+      requests.push({ url, init });
+      return new Promise((resolve, reject) => {
+        pendingFetch = { resolve, reject };
+      });
+    }
+  });
+  const { QuotaChip, quotaStore } = mod._quotaInternals;
+  quotaStore.agy = {
+    status: "ok",
+    windows: [
+      { kind: "5h", remainingPercent: 50, group: "Gemini", resetsAtMs: Date.now() + 3600_000 },
+      { kind: "week", remainingPercent: 80, group: "Gemini", resetsAtMs: Date.now() + 86400_000 }
+    ]
+  };
+  const textOf = (node) => {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    return (node.children || []).map(textOf).join("");
+  };
+  const renderOnce = () => {
+    stateIdx = 0;
+    refIdx = 0;
+    layoutIdx = 0;
+    pendingLayout = [];
+    portals.length = 0;
+    dirty = false;
+    const tree = QuotaChip({ id: "agy" });
+    tree.props.ref.current = {
+      getBoundingClientRect: () => ({ top: 10, bottom: 38, right: 200, width: 80, height: 28 }),
+      blur: () => {}
+    };
+    if (portals.length > 0 && portals[0].node.props.ref) {
+      portals[0].node.props.ref.current = {
+        getBoundingClientRect: () => ({ width: 220, height: 64 })
+      };
+    }
+    return tree;
+  };
+  const flushRender = () => {
+    let tree;
+    for (let i = 0; i < 4; i++) {
+      tree = renderOnce();
+      const batch = pendingLayout;
+      for (const item of batch) {
+        const prev = layoutEntries[item.idx];
+        if (prev && typeof prev.cleanup === "function") prev.cleanup();
+        const cleanup = item.fn();
+        layoutEntries[item.idx] = { deps: item.deps, cleanup };
+      }
+      if (!dirty) break;
+    }
+    return tree;
+  };
+  const makeEvent = () => {
+    const calls = { preventDefault: 0, stopPropagation: 0 };
+    return {
+      calls,
+      preventDefault: () => { calls.preventDefault += 1; },
+      stopPropagation: () => { calls.stopPropagation += 1; }
+    };
+  };
+
+  let tree = flushRender();
+  assert.equal(tree.props["data-busy"], "false");
+  assert.equal(portals.length, 0);
+
+  // Mouse down prevents focus so tooltip won't stick open after mouse leave.
+  const downEv = makeEvent();
+  tree.props.onMouseDown(downEv);
+  assert.deepEqual(downEv.calls, { preventDefault: 1, stopPropagation: 1 });
+
+  // Clicking while unhovered starts forced refresh and pulses chip without opening tooltip.
+  const clickEv = makeEvent();
+  tree.props.onClick(clickEv);
+  assert.deepEqual(clickEv.calls, { preventDefault: 1, stopPropagation: 1 });
+  tree = flushRender();
+  assert.equal(tree.props["data-busy"], "true");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].init.headers["x-dsh-acp-quota-refresh"], "1");
+  assert.equal(portals.length, 0);
+  assert.equal(tree.props.title, undefined);
+  assert.match(tree.props["aria-label"], /点击刷新Antigravity额度/);
+
+  // Hovering while refreshing keeps quota details visible without "刷新中…".
+  tree.props.onMouseEnter();
+  tree = flushRender();
+  assert.equal(portals.length, 1);
+  const busyTipText = textOf(portals[0].node);
+  assert.match(busyTipText, /5h剩 50%/);
+  assert.match(busyTipText, /周剩 80%/);
+  assert.equal(busyTipText.includes("刷新中"), false);
+
+  // Resolving refresh clears data-busy and renders updated numbers without "已刷新".
+  pendingFetch.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      providers: {
+        agy: {
+          status: "ok",
+          windows: [
+            { kind: "5h", remainingPercent: 42, group: "Gemini", resetsAtMs: Date.now() + 3600_000 },
+            { kind: "week", remainingPercent: 75, group: "Gemini", resetsAtMs: Date.now() + 86400_000 }
+          ]
+        }
+      },
+      meta: { agy: { fetchedAt: Date.now() } }
+    })
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  tree = flushRender();
+  assert.equal(tree.props["data-busy"], "false");
+  assert.equal(portals.length, 1);
+  const updatedTipText = textOf(portals[0].node);
+  assert.match(updatedTipText, /5h剩 42%/);
+  assert.match(updatedTipText, /周剩 75%/);
+  assert.equal(updatedTipText.includes("已刷新"), false);
+
+  // Failed refresh keeps cached quota rows and appends "刷新失败".
+  tree.props.onClick(makeEvent());
+  tree = flushRender();
+  assert.equal(tree.props["data-busy"], "true");
+  pendingFetch.reject(new Error("boom"));
+  await new Promise((r) => setTimeout(r, 0));
+  tree = flushRender();
+  assert.equal(tree.props["data-busy"], "false");
+  assert.equal(portals.length, 1);
+  const failedTipText = textOf(portals[0].node);
+  assert.match(failedTipText, /5h剩 42%/);
+  assert.match(failedTipText, /周剩 75%/);
+  assert.match(failedTipText, /刷新失败 · boom/);
+
+  // formatQuotaRefreshFailure collapses generic errors and truncates long reasons.
+  const { formatQuotaRefreshFailure } = mod._quotaInternals;
+  assert.equal(formatQuotaRefreshFailure(""), "刷新失败");
+  assert.equal(formatQuotaRefreshFailure("refresh failed"), "刷新失败");
+  assert.equal(formatQuotaRefreshFailure("  REFRESH   FAILED "), "刷新失败");
+  assert.equal(formatQuotaRefreshFailure("刷新失败"), "刷新失败");
+  assert.equal(formatQuotaRefreshFailure("Claude usage HTTP 429"), "刷新失败 · Claude usage HTTP 429");
+  const overlong = "x".repeat(60);
+  assert.equal(formatQuotaRefreshFailure(overlong), "刷新失败 · " + "x".repeat(47) + "…");
+
+  // CSS keeps busy pulse animation and no longer forces tooltip open on [data-busy=true].
+  const source = readFileSync(new URL("../src/client.js", import.meta.url), "utf8");
+  assert.match(source, /\.dsh-acp-quota-chip\[data-busy=true\][\s\S]*?animation:\s*dsh-acp-quota-pulse/);
+  assert.equal(source.includes(".dsh-acp-quota-chip[data-busy=true] .dsh-acp-quota-tip"), false);
+});
+
 function makeMockStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
   return {
